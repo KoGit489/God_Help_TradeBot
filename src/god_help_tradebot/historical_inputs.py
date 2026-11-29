@@ -4,7 +4,7 @@ import hashlib
 import json
 import math
 from collections import deque
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -34,7 +34,7 @@ def known_time(row: dict[str, Any], retrieved_at: datetime) -> datetime:
 class HistoricalInputArchive:
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root)
-        self._loaded = {}
+        self._loaded: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
     def ingest(self, symbol: str, kind: str, rows: list[dict[str, Any]], retrieved_at: datetime,
                *, source: str = "verified import") -> int:
@@ -155,6 +155,7 @@ class HistoricalInputArchive:
         with temporary.open("w", encoding="utf-8") as handle:
             for directory in sorted(bar_root.glob("*-M5")):
                 symbol = directory.name[:-3]
+                self._loaded.clear()
                 history = deque(maxlen=30)
                 previous_time = None
                 for path in sorted(directory.glob("*.json"), key=lambda path: int(path.stem)):
@@ -174,6 +175,7 @@ class HistoricalInputArchive:
                         features = self.features(symbol, list(history), completed_at)
                         handle.write(json.dumps({"time": completed_at.isoformat(), "historical_features": {symbol: features}}, allow_nan=False) + "\n")
                         count += 1
+        self._loaded.clear()
         temporary.replace(output)
         write_json(output.with_suffix(".coverage.json"), {"feature_rows": count, "source": "completed Webull M5 bars and dated input archive",
             "executable_quotes_synthesized": False, "promotion_eligible": False,
@@ -181,15 +183,30 @@ class HistoricalInputArchive:
         return count
 
     def overlay_steps(self, steps: list[dict[str, Any]], feature_file: Path) -> int:
-        timelines = {}
+        if not steps:
+            return 0
+        needed: dict[str, set[datetime]] = {}
+        for step in steps:
+            when = datetime.fromisoformat(step["time"])
+            symbols = {snapshot["symbol"] for snapshot in step.get("snapshots", [])} | set(step.get("confirmations", {}))
+            for symbol in symbols:
+                needed.setdefault(symbol, set()).add(when)
+        requested = {symbol: sorted(times) for symbol, times in needed.items()}
+        selected: dict[tuple[str, datetime], tuple[datetime, dict[str, Any]]] = {}
         if feature_file.exists():
             with feature_file.open(encoding="utf-8") as handle:
                 for line in handle:
                     row = json.loads(line)
                     stamp = datetime.fromisoformat(row["time"])
                     for symbol, features in row.get("historical_features", {}).items():
-                        timelines.setdefault(symbol, []).append((stamp, features))
-        indexed = {symbol: (sorted(values), sorted(stamp for stamp, _ in values)) for symbol, values in timelines.items()}
+                        times = requested.get(symbol, [])
+                        start = bisect_left(times, stamp)
+                        end = bisect_right(times, stamp + timedelta(seconds=300))
+                        for index in range(start, end):
+                            key = (symbol, times[index])
+                            previous = selected.get(key)
+                            if previous is None or stamp > previous[0]:
+                                selected[key] = (stamp, features)
         augmented = 0
         previous_time = None
         for step in steps:
@@ -220,11 +237,10 @@ class HistoricalInputArchive:
                         event = {"symbol": symbol, "type": action["type"], field: action[field]}
                         if event not in step.setdefault("corporate_actions", []):
                             step["corporate_actions"].append(event)
-                values, stamps = indexed.get(symbol, ([], []))
-                index = bisect_right(stamps, when) - 1
-                if index < 0 or (when - stamps[index]).total_seconds() > 300:
+                match = selected.get((symbol, when))
+                if match is None:
                     continue
-                feature = values[index][1]
+                feature = match[1]
                 sources = feature["sources"]
                 for direction in ("bullish", "bearish"):
                     report = step.setdefault("confirmations", {}).setdefault(symbol, {}).get(direction)

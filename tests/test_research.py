@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -267,7 +267,7 @@ def test_webull_history_handles_permissions_and_backoff_without_advancing_cursor
     assert collector.tick(now + timedelta(seconds=30))["status"] == "cooldown"
 
 
-def test_webull_history_targets_five_years_with_leap_day_safe_bounds(tmp_path):
+def test_webull_history_respects_minute_retention_and_daily_five_year_bounds(tmp_path):
     from god_help_tradebot.webull_history import WebullHistoryCollector
     from god_help_tradebot.research import read_json
 
@@ -277,8 +277,59 @@ def test_webull_history_targets_five_years_with_leap_day_safe_bounds(tmp_path):
     minute.seed(["TEST"], now)
     daily.seed(["TEST"], now)
     records = read_json(tmp_path / "collection.json")["symbols"]
-    assert records["TEST-M5"]["start_time"] == int(datetime(2023, 2, 28, tzinfo=EASTERN).timestamp() * 1000)
+    assert records["TEST-M5"]["start_time"] == int((now.astimezone(timezone.utc) - timedelta(days=180)).timestamp() * 1000)
     assert records["TEST-D"]["start_time"] == int(datetime(2023, 2, 28, tzinfo=EASTERN).timestamp() * 1000)
+
+
+def test_old_minute_cursor_stops_without_another_rejected_api_request(tmp_path):
+    from god_help_tradebot.webull_history import WebullHistoryCollector
+    from god_help_tradebot.research import read_json
+
+    now = datetime(2026, 11, 29, 12, tzinfo=EASTERN)
+    collector = WebullHistoryCollector(tmp_path, lambda *args, **kwargs: pytest.fail("expired cursor must not reach Webull"))
+    collector.seed(["TEST"], now)
+    state = read_json(collector.state_path)
+    item = state["symbols"]["TEST-M5"]
+    item.update(status="retry", start_time=int((now - timedelta(days=1900)).timestamp() * 1000),
+                end_time=int((now - timedelta(days=181)).timestamp() * 1000), bars=1200)
+    write_json(collector.state_path, state)
+    result = collector.tick(now)
+    assert result["status"] == "retention_limit_reached"
+    assert result["bars"] == 1200
+    saved = read_json(collector.state_path)["symbols"]["TEST-M5"]
+    assert saved["start_time"] == int((now.astimezone(timezone.utc) - timedelta(days=180)).timestamp() * 1000)
+    assert saved["end_time"] == item["end_time"]
+    assert collector.tick(now + timedelta(minutes=6))["status"] == "idle"
+    assert read_json(tmp_path / "coverage.json")["promotion_eligible"] is False
+
+
+def test_explicit_provider_retention_error_is_terminal_not_a_retry_loop(tmp_path):
+    from god_help_tradebot.webull_history import WebullHistoryCollector
+
+    now = datetime(2026, 11, 29, 12, tzinfo=EASTERN)
+    def get_bars(*args, **kwargs):
+        raise RuntimeError("end_time cannot be earlier than 180 days ago for minute-level timespan")
+    collector = WebullHistoryCollector(tmp_path, get_bars)
+    collector.seed(["TEST"], now)
+    assert collector.tick(now)["status"] == "retention_limit_reached"
+    assert collector.tick(now + timedelta(minutes=6))["status"] == "idle"
+
+
+@pytest.mark.parametrize("timespan, expected_status, expected_bars", [
+    ("M5", "retention_limit_reached", 1),
+    ("D", "collecting", 2),
+])
+def test_minute_boundary_finishes_collection_without_limiting_daily_history(tmp_path, timespan, expected_status, expected_bars):
+    from god_help_tradebot.webull_history import WebullHistoryCollector
+
+    now = datetime(2026, 11, 29, 12, tzinfo=timezone.utc)
+    floor = now - timedelta(days=180)
+    collector = WebullHistoryCollector(tmp_path, lambda *args, **kwargs:
+                                      historical_response([floor, floor - timedelta(days=1)]), timespan=timespan)
+    collector.seed(["TEST"], now)
+    result = collector.tick(now)
+    assert result["status"] == expected_status
+    assert result["bars"] == expected_bars
 
 
 def test_webull_history_defers_api_calls_while_managing_position(tmp_path):
@@ -392,3 +443,74 @@ def test_collected_bar_features_export_only_completed_unadjusted_bars(tmp_path):
     features = [json.loads(line) for line in output.read_text().splitlines()]
     assert all(datetime.fromisoformat(row["time"]) <= now for row in features)
     assert "orderflow_score" not in features[-1]["historical_features"]["TEST"]
+
+
+def test_feature_overlay_retains_only_rows_needed_by_replay(tmp_path):
+    import json
+    import tracemalloc
+    from god_help_tradebot.historical_inputs import HistoricalInputArchive
+
+    now = datetime(2026, 11, 25, 12, tzinfo=EASTERN)
+    path = tmp_path / "features.jsonl"
+    with path.open("w", encoding="utf-8") as handle:
+        for index in range(12000):
+            stamp = now - timedelta(minutes=index)
+            feature = {"sources": {"patterns": "x" * 512}, "missing": [], "pattern_score": 0.9}
+            handle.write(json.dumps({"time": stamp.isoformat(), "historical_features": {"TEST": feature}}) + "\n")
+    archive = HistoricalInputArchive(tmp_path / "archive")
+    step = {"time": now.isoformat(), "snapshots": [{"symbol": "TEST"}]}
+    tracemalloc.start()
+    try:
+        archive.overlay_steps([step], path)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert step["historical_features"]["TEST"]["pattern_score"] == 0.9
+    assert peak < 4 * 1024 * 1024, f"overlay retained {peak} bytes for one replay observation"
+
+
+def test_feature_overlay_selects_latest_nonfuture_row_and_rejects_stale_rows(tmp_path):
+    import json
+    from god_help_tradebot.historical_inputs import HistoricalInputArchive
+
+    now = datetime(2026, 11, 25, 12, tzinfo=EASTERN)
+    rows = []
+    for minutes, score in ((-1, 0.8), (1, 1.0), (-2, 0.6)):
+        rows.append({"time": (now + timedelta(minutes=minutes)).isoformat(),
+                     "historical_features": {"TEST": {"sources": {}, "missing": [], "pattern_score": score}}})
+    path = tmp_path / "features.jsonl"
+    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+    steps = [{"time": when.isoformat(), "snapshots": [{"symbol": "TEST"}]} for when in
+             (now - timedelta(minutes=3), now, now + timedelta(minutes=7))]
+    archive = HistoricalInputArchive(tmp_path / "archive")
+    archive.overlay_steps(steps, path)
+    assert "historical_features" not in steps[0]
+    assert steps[1]["historical_features"]["TEST"]["pattern_score"] == 0.8
+    assert "historical_features" not in steps[2]
+
+
+def test_empty_replay_does_not_read_feature_archive(tmp_path):
+    from god_help_tradebot.historical_inputs import HistoricalInputArchive
+
+    path = tmp_path / "features.jsonl"
+    path.write_text("not a replay feature\n")
+    assert HistoricalInputArchive(tmp_path / "archive").overlay_steps([], path) == 0
+
+
+def test_feature_export_releases_input_cache_between_symbols(tmp_path):
+    from god_help_tradebot.historical_inputs import HistoricalInputArchive
+
+    now = datetime(2026, 11, 25, 12, tzinfo=EASTERN)
+    row = dict(time=(now - timedelta(minutes=5)).isoformat(), open=100, high=101, low=99, close=100, volume=100)
+    archive = HistoricalInputArchive(tmp_path / "archive")
+    for symbol in ("AAA", "BBB", "CCC"):
+        archive.ingest(symbol, "analysts", [{"buy": 10, "sell": 1}], now - timedelta(days=1))
+        write_json(tmp_path / "bars" / f"{symbol}-M5" / "1000.json", {"adjustment": "unadjusted", "bars": [row]})
+    features = archive.features
+    def checked_features(symbol, bars, when):
+        result = features(symbol, bars, when)
+        assert {key[0] for key in archive._loaded} <= {symbol}
+        return result
+    archive.features = checked_features
+    assert archive.export_bar_features(tmp_path / "bars", tmp_path / "features.jsonl", now=now) == 3
+    assert not archive._loaded

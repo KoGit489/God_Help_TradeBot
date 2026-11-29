@@ -162,6 +162,12 @@ Research runs hourly in a separate low-priority process, with API credentials
 excluded from its environment. It can only use `ResearchBroker` and isolated
 simulation ledgers. It cannot place account orders or purchase data. The active
 paper bot keeps managing its orders; research failures do not halt it.
+The worker can run outside trading hours, including weekends; it is not a
+continuous CPU-saturation loop. The 384 MiB address-space ceiling is retained.
+Bar-feature export releases cached inputs between symbols, and replay overlays
+stream the feature archive, retaining only the latest nonfuture feature within
+five minutes of each requested observation. An empty replay does not load that
+archive. These memory improvements do not relax data-quality or promotion requirements.
 
 The approved, fixed policy permits ONLY:
 
@@ -204,6 +210,14 @@ The pipeline does NOT claim that five years of full-session data are currently
 available. Without them it reports `blocked_data` and does not promote anything.
 Supply licensed, point-in-time JSON/JSONL datasets under `research/history/`.
 No external download or paid subscription is performed automatically.
+
+Webull minute-bar collection respects its rolling 180-day retention window,
+calculated in UTC so DST cannot move a cursor outside the limit. Existing
+expired cursors and explicit retention-limit rejections are marked
+`retention_limit_reached`, not retried forever. Daily bars retain the five-year
+target. Collected price bars and reconstructed features alone are still not a
+complete executable strategy dataset; more frequent runs cannot replace
+missing historical quotes, signals, universe, or borrow evidence.
 
 The manifest must list dataset-local files and provenance:
 
@@ -314,9 +328,10 @@ symbol/interval series, and fetches one page per minute only when no position
 or pending order needs management. Minute and daily series share the same
 request cooldown. It does not place orders or purchase subscriptions.
 
-The collector targets five years. Webull's current reference documents maximum
-query ranges of 180 days for minute bars and five years for daily bars; these
-are not promises that every symbol has that much available history. The pager
+The collector targets at most 180 days for minute bars and five years for daily
+bars, matching Webull's limits. These are not promises that every symbol has
+that much available history. Expired minute cursors stop rather than retrying
+requests outside the rolling limit. The pager
 uses capped, end-bounded pages and moves backward until the target, an empty
 older page, or a no-progress/permission boundary. The coverage report records
 the oldest data actually returned. Each request is capped at 1,200 bars. The

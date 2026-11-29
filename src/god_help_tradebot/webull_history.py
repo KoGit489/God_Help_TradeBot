@@ -13,6 +13,14 @@ from .patterns import bars_from_response
 from .research import read_json, write_json
 
 
+def _history_start(now: datetime, timespan: str) -> int:
+    if timespan != "D":
+        floor = now.astimezone(timezone.utc) - timedelta(days=180)
+    else:
+        floor = now.replace(year=now.year - 5, day=min(now.day, calendar.monthrange(now.year - 5, now.month)[1]))
+    return int(floor.timestamp() * 1000)
+
+
 class WebullHistoryCollector:
     def __init__(self, root: str | Path, get_bars: Callable, *, timespan: str = "M5") -> None:
         self.root = Path(root)
@@ -32,10 +40,9 @@ class WebullHistoryCollector:
             key = f"{ticker}-{self.timespan}"
             if key not in state["symbols"] and len(state["symbols"]) >= 200:
                 continue
-            floor = now.replace(year=now.year - 5, day=min(now.day, calendar.monthrange(now.year - 5, now.month)[1]))
             state["symbols"].setdefault(key, {"symbol": ticker, "timespan": self.timespan,
                                                "end_time": int((now - timedelta(minutes=20)).timestamp() * 1000),
-                                               "start_time": int(floor.timestamp() * 1000),
+                                               "start_time": _history_start(now, self.timespan),
                                                "status": "pending", "pages": 0, "bars": 0})
         write_json(self.state_path, state)
 
@@ -44,14 +51,26 @@ class WebullHistoryCollector:
         next_attempt = state.get("next_attempt")
         if next_attempt and now < datetime.fromisoformat(next_attempt):
             return {"status": "cooldown", "next_attempt": next_attempt}
-        pending = [(key, item) for key, item in state["symbols"].items() if item["status"] in ("pending", "collecting", "rate_limited", "retry")]
+        pending: list[tuple[str, dict[str, Any]]] = [
+            (key, item) for key, item in state["symbols"].items()
+            if item["status"] in ("pending", "collecting", "rate_limited", "retry")
+        ]
         if not pending:
             return {"status": "idle", "symbols": len(state["symbols"])}
-        index = state["offset"] % len(pending)
+        index: int = state["offset"] % len(pending)
         key, item = pending[index]
         state["offset"] = index + 1
         state["next_attempt"] = (now + timedelta(seconds=60)).isoformat()
         end_time = item["end_time"]
+        if item["timespan"] != "D":
+            item["start_time"] = max(item["start_time"], _history_start(now, item["timespan"]))
+            if end_time < item["start_time"]:
+                item.update(status="retention_limit_reached", checked_at=now.isoformat(),
+                            reason="Minute-bar cursor is outside Webull's rolling 180-day window; older requests stopped")
+                write_json(self.state_path, state)
+                self.report(state, now)
+                return {"symbol": item["symbol"], "timespan": item["timespan"], "status": item["status"],
+                        "oldest": item.get("oldest"), "bars": item["bars"]}
         if sum(path.stat().st_size for path in (self.root / "bars").glob("**/*.json")) >= 512 * 1024 * 1024:
             item["status"] = "storage_budget_reached"
             write_json(self.state_path, state)
@@ -78,7 +97,10 @@ class WebullHistoryCollector:
                 self._accept_page(key, item, response.json(), end_time, now)
         except Exception as error:
             status = str(getattr(error, "http_status", getattr(error, "status_code", "")))
-            if status in ("401", "403"):
+            if item["timespan"] != "D" and "end_time cannot be earlier than 180 days ago for minute-level timespan" in str(error).lower():
+                item["status"] = "retention_limit_reached"
+                item["reason"] = "Webull rejected an older minute-bar cursor at its 180-day retention limit"
+            elif status in ("401", "403"):
                 item["status"] = "permission_blocked"
                 item["reason"] = "Webull API permission/subscription required; no subscription purchased"
             elif status == "417":
@@ -97,6 +119,7 @@ class WebullHistoryCollector:
                 "oldest": item.get("oldest"), "bars": item["bars"]}
 
     def _accept_page(self, key: str, item: dict[str, Any], payload: Any, end_time: int, now: datetime) -> None:
+        target_status = "five_year_target_reached" if item["timespan"] == "D" else "retention_limit_reached"
         bars = bars_from_response(payload)
         if not bars:
             item["status"] = "exhausted"
@@ -115,7 +138,7 @@ class WebullHistoryCollector:
                                         "open": bar.open, "high": bar.high, "low": bar.low, "close": bar.close, "volume": bar.volume}
         if not unique:
             reached_target = any((timestamp := market_time(bar.time)) is not None and int(timestamp.timestamp() * 1000) < item["start_time"] for bar in bars)
-            item["status"] = "five_year_target_reached" if reached_target else "no_progress"
+            item["status"] = target_status if reached_target else "no_progress"
             item["reason"] = "No usable bars beyond local target or cursor; pagination stopped safely"
             return
         earliest = min(unique)
@@ -148,7 +171,7 @@ class WebullHistoryCollector:
         item["future_low_close"] = future_low
         item["observed_close_drawdown_percent"] = drawdown
         item["max_bar_range_percent"] = bar_range
-        item["status"] = "five_year_target_reached" if cursor < item["start_time"] else "collecting"
+        item["status"] = target_status if cursor < item["start_time"] else "collecting"
 
     def report(self, state: dict[str, Any], now: datetime) -> None:
         write_json(self.root / "coverage.json", {
