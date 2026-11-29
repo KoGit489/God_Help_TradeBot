@@ -31,11 +31,46 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--log-file", default="bot.log", help="Path to the rotating log file")
     parser.add_argument("--backtest", metavar="TIMELINE.json", help="Replay a JSON timeline instead of live trading")
     parser.add_argument("--backtest-cash", type=float, default=100_000, help="Starting cash for backtests")
+    parser.add_argument("--check-account", action="store_true",
+                        help="Read-only: show the masked accounts and live buying power these credentials see, then exit")
     return parser
+
+
+def check_account() -> int:
+    from .broker import WebullSandboxBroker
+
+    try:
+        broker = WebullSandboxBroker.from_env().connect()
+    except Exception as error:
+        print(f"account check failed: {type(error).__name__}: {error}")
+        return 1
+    try:
+        broker._resolve_account_id()
+        selected_error = None
+    except Exception as error:
+        selected_error = f"{type(error).__name__}: {error}"
+    try:
+        accounts = broker.list_accounts()
+        buying_power = broker.get_buying_power() if selected_error is None else None
+    except Exception as error:
+        print(f"account check failed: {type(error).__name__}: {error}")
+        return 1
+    print("=== WEBULL SANDBOX ACCOUNTS (last four characters only) ===")
+    for item in accounts:
+        marker = "  <-- used by the bot" if item["selected"] else ""
+        print(f"account_id {item['account_id']}  account_number {item['account_number']}  type {item['account_type']}{marker}")
+    print(f"required suffix: {broker.config.account_suffix or 'not set (WEBULL_ACCOUNT_SUFFIX)'}")
+    if selected_error is not None:
+        print(f"account selection blocked: {selected_error}")
+        return 1
+    print("buying power: " + (f"${buying_power:,.2f}" if buying_power is not None else "unavailable"))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.check_account:
+        return check_account()
     config = load_bot_config(args.config_file)
     if args.backtest:
         from .backtest import load_timeline, run_backtest

@@ -412,11 +412,33 @@ pip install .
 export WEBULL_API_KEY="your_sandbox_app_key"
 export WEBULL_API_SECRET="your_sandbox_app_secret"
 export WEBULL_ACCOUNT_ID="your_individual_cash_account_id"
+export WEBULL_ACCOUNT_SUFFIX="M22A"                  # optional guard, see below
 export ALPHAVANTAGE_API_KEY="your_alpha_vantage_key"   # optional
 ```
 
 To make them survive reboots, add the same lines to `~/.bashrc` (or use a
 systemd `Environment=` file — see below).
+
+### Pin the bot to one account (`WEBULL_ACCOUNT_SUFFIX`)
+
+`WEBULL_ACCOUNT_SUFFIX` is optional. When set, the bot only runs against an
+account whose `account_id` **or** `account_number` ends with that text
+(case-insensitive). If `WEBULL_ACCOUNT_ID` is also set it must match; if it is
+not set, the bot picks the single account that matches. A mismatch (or zero or
+several matches) stops startup with a clear error instead of trading on the
+wrong account.
+
+Check what the credentials see before turning the guard on. This is read-only,
+places no orders, and prints only the last four characters of each account:
+
+```bash
+.venv/bin/god-help-tradebot --check-account
+```
+
+At startup the log also records `[account_ready]` (masked account, type, required
+suffix) and `[account_buying_power]` (live buying power after the protected
+profit reserve). Buying power is re-read from Webull before every scan and every
+follow-up order chunk; it is never cached.
 
 ## 5. Run it
 
@@ -443,6 +465,7 @@ WorkingDirectory=/root/God_Help_TradeBot
 Environment=WEBULL_API_KEY=your_sandbox_app_key
 Environment=WEBULL_API_SECRET=your_sandbox_app_secret
 Environment=WEBULL_ACCOUNT_ID=your_individual_cash_account_id
+Environment=WEBULL_ACCOUNT_SUFFIX=M22A
 Environment=ALPHAVANTAGE_API_KEY=your_alpha_vantage_key
 ExecStart=/root/God_Help_TradeBot/.venv/bin/god-help-tradebot
 Restart=on-failure

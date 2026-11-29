@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -47,6 +47,7 @@ class WebullSessionConfig:
     account_id: str | None = None
     sandbox_mode: bool = True
     live_mode: bool = False
+    account_suffix: str | None = None
 
     def __post_init__(self) -> None:
         if self.live_mode and self.sandbox_mode:
@@ -65,7 +66,22 @@ class WebullSessionConfig:
             account_id=merged.get("WEBULL_ACCOUNT_ID"),
             sandbox_mode=True,
             live_mode=False,
+            account_suffix=normalize_account_suffix(merged.get("WEBULL_ACCOUNT_SUFFIX")),
         )
+
+
+def normalize_account_suffix(value: str | None) -> str | None:
+    """Uppercase the required account-ending text; blank means no suffix is enforced."""
+    return (value or "").strip().upper() or None
+
+
+def _account_matches_suffix(account: Mapping[str, Any], suffix: str) -> bool:
+    return any(str(account.get(field) or "").upper().endswith(suffix) for field in ("account_id", "account_number"))
+
+
+def _tail(value: Any) -> str:
+    text = str(value or "")
+    return f"...{text[-4:]}" if text else "unavailable"
 
 
 WEBULL_REGION = "us"
@@ -107,6 +123,7 @@ class WebullSdkSession:
     trade_client: Any
     data_client: Any
     account_id: str | None = None
+    account_suffix: str | None = None
 
 
 @runtime_checkable
@@ -155,21 +172,9 @@ class WebullSandboxBroker:
     ) -> None:
         resolved_config = config or WebullSessionConfig.from_env()
         if live_mode:
-            resolved_config = WebullSessionConfig(
-                api_key=resolved_config.api_key,
-                api_secret=resolved_config.api_secret,
-                account_id=resolved_config.account_id,
-                sandbox_mode=False,
-                live_mode=True,
-            )
+            resolved_config = replace(resolved_config, sandbox_mode=False, live_mode=True)
         else:
-            resolved_config = WebullSessionConfig(
-                api_key=resolved_config.api_key,
-                api_secret=resolved_config.api_secret,
-                account_id=resolved_config.account_id,
-                sandbox_mode=sandbox_mode,
-                live_mode=False,
-            )
+            resolved_config = replace(resolved_config, sandbox_mode=sandbox_mode, live_mode=False)
 
         self.session = session
         self.config = resolved_config
@@ -201,6 +206,7 @@ class WebullSandboxBroker:
             account_id=account_id or self.config.account_id,
             sandbox_mode=sandbox_mode,
             live_mode=live_mode,
+            account_suffix=self.config.account_suffix,
         )
         self.sandbox_mode = self.config.sandbox_mode
         self.live_mode = self.config.live_mode
@@ -231,6 +237,7 @@ class WebullSandboxBroker:
             trade_client=TradeClient(api_client),
             data_client=DataClient(api_client),
             account_id=self.config.account_id,
+            account_suffix=self.config.account_suffix,
         )
 
     def _resolve_account_id(self) -> str:
@@ -241,21 +248,43 @@ class WebullSandboxBroker:
         response = self.session.trade_client.account_v2.get_account_list()
         accounts = _payload_records(response)
         configured = self.session.account_id
+        suffix = normalize_account_suffix(getattr(self.session, "account_suffix", None))
         chosen = next(
             (a for a in accounts if configured and str(a.get("account_id")) == str(configured)),
             None,
         )
         if configured and chosen is None:
             raise RuntimeError("Configured Webull sandbox account ID is not available for these API credentials")
-        if not configured and len(accounts) > 1:
+        if not configured and suffix:
+            matches = [a for a in accounts if _account_matches_suffix(a, suffix)]
+            if len(matches) != 1:
+                raise RuntimeError(f"Expected exactly one Webull sandbox account ending in {suffix}; found {len(matches)}")
+            chosen = matches[0]
+        elif not configured and len(accounts) > 1:
             raise RuntimeError("Multiple sandbox accounts; set WEBULL_ACCOUNT_ID explicitly")
         if chosen is None and accounts:
             chosen = accounts[0]
+        if chosen and suffix and not _account_matches_suffix(chosen, suffix):
+            raise RuntimeError(f"Webull sandbox account does not end with the required {suffix}; trading blocked")
         account_id = str(chosen.get("account_id")) if chosen else ""
         if not account_id:
             raise RuntimeError("No sandbox accounts are available for this API key")
         self._resolved_account_id = account_id
         return account_id
+
+    def list_accounts(self) -> list[dict[str, Any]]:
+        """Masked descriptions (last four characters only) of every account these credentials can see."""
+        self._require_session()
+        accounts = _payload_records(self.session.trade_client.account_v2.get_account_list())
+        return [
+            {
+                "account_id": _tail(item.get("account_id")),
+                "account_number": _tail(item.get("account_number")),
+                "account_type": str(item.get("account_type") or "UNKNOWN").upper(),
+                "selected": self._resolved_account_id is not None and str(item.get("account_id")) == self._resolved_account_id,
+            }
+            for item in accounts
+        ]
 
     def assert_margin_account(self) -> None:
         self._require_session()

@@ -315,6 +315,80 @@ def test_webull_positions_reject_stale_configured_account() -> None:
     assert account_v2.requested_account_id is None
 
 
+_SUFFIX_ACCOUNTS = [
+    {"account_id": "id-aaaa-3CQB", "account_number": "5NN1AAAA", "account_type": "MARGIN"},
+    {"account_id": "id-bbbb-0042", "account_number": "5MQ6M22A", "account_type": "MARGIN"},
+]
+
+
+def _suffix_adapter(configured, suffix, accounts=None):
+    from god_help_tradebot.broker import WebullSessionConfig
+
+    account_v2 = _FakeAccountV2(accounts=_SUFFIX_ACCOUNTS if accounts is None else accounts)
+    return WebullSandboxBroker(
+        session=WebullSdkSession(
+            trade_client=_FakeTradeClient(account_v2), data_client=_FakeDataClient([]),
+            account_id=configured, account_suffix=suffix,
+        ),
+        config=WebullSessionConfig(account_id=configured, account_suffix=suffix),
+    )
+
+
+def test_account_suffix_selects_the_matching_account_by_number_or_id() -> None:
+    assert _suffix_adapter(None, "m22a")._resolve_account_id() == "id-bbbb-0042"
+    assert _suffix_adapter(None, "3cqb")._resolve_account_id() == "id-aaaa-3CQB"
+    assert _suffix_adapter("id-bbbb-0042", "M22A")._resolve_account_id() == "id-bbbb-0042"
+    assert _suffix_adapter("", "M22A")._resolve_account_id() == "id-bbbb-0042"
+
+
+@pytest.mark.parametrize("configured, suffix", [("id-aaaa-3CQB", "M22A"), (None, "ZZZZ"), (None, "A")])
+def test_account_suffix_mismatch_blocks_the_account(configured, suffix) -> None:
+    adapter = _suffix_adapter(configured, suffix)
+    with pytest.raises(RuntimeError, match="required|ending in"):
+        adapter._resolve_account_id()
+    with pytest.raises(RuntimeError):
+        adapter.get_positions()
+
+
+def test_account_without_suffix_keeps_previous_selection_rules() -> None:
+    with pytest.raises(RuntimeError, match="Multiple"):
+        _suffix_adapter(None, None)._resolve_account_id()
+    assert _suffix_adapter("id-aaaa-3CQB", "  ")._resolve_account_id() == "id-aaaa-3CQB"
+
+
+def test_account_suffix_is_read_from_the_environment(monkeypatch, tmp_path) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("WEBULL_ACCOUNT_SUFFIX", raising=False)
+    assert load_webull_config(env={}).account_suffix is None
+    assert load_webull_config(env={"WEBULL_ACCOUNT_SUFFIX": " m22a "}).account_suffix == "M22A"
+    assert WebullSandboxBroker.from_env({"WEBULL_ACCOUNT_SUFFIX": "m22a"}).config.account_suffix == "M22A"
+
+
+def test_check_account_shows_masked_accounts_and_live_buying_power(monkeypatch, capsys) -> None:
+    from god_help_tradebot import cli
+
+    adapter = _suffix_adapter(None, "M22A")
+    adapter.session.trade_client.account_v2.get_account_balance = lambda account_id: _FakeResponse(
+        {"account_currency_assets": [{"buying_power": "1234.5"}]}
+    )
+    adapter.connect = lambda: adapter
+    monkeypatch.setattr(WebullSandboxBroker, "from_env", classmethod(lambda cls, env=None: adapter))
+
+    assert cli.main(["--check-account"]) == 0
+    output = capsys.readouterr().out
+    assert "account_id ...0042  account_number ...M22A  type MARGIN  <-- used by the bot" in output
+    assert "account_id ...3CQB" in output
+    assert "required suffix: M22A" in output
+    assert "buying power: $1,234.50" in output
+    assert "5MQ6M22A" not in output and "id-bbbb-0042" not in output
+
+    adapter = _suffix_adapter(None, "ZZZZ")
+    adapter.connect = lambda: adapter
+    monkeypatch.setattr(WebullSandboxBroker, "from_env", classmethod(lambda cls, env=None: adapter))
+    assert cli.main(["--check-account"]) == 1
+    assert "account selection blocked" in capsys.readouterr().out
+
+
 def test_webull_submit_order_places_sandbox_order_with_correct_payload() -> None:
     order_v3 = _FakeOrderV3()
     session = WebullSdkSession(

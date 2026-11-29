@@ -246,6 +246,43 @@ def test_startup_reports_account_buying_power_before_polling(monkeypatch, tmp_pa
     assert expected in caplog.text
 
 
+def test_startup_reports_masked_account_and_balance_for_full_account_allocation(monkeypatch, tmp_path, caplog):
+    from types import SimpleNamespace
+
+    class AccountBroker(_Broker):
+        config = SimpleNamespace(account_suffix="M22A")
+
+        @classmethod
+        def from_env(cls):
+            return cls()
+
+        def get_buying_power(self):
+            return 5_000
+
+        def _resolve_account_id(self):
+            return "test-account"
+
+        def assert_no_remote_open_orders(self, **kwargs):
+            pass
+
+        def list_accounts(self):
+            return [
+                {"account_id": "...0042", "account_number": "...M22A", "account_type": "MARGIN", "selected": True},
+                {"account_id": "...3CQB", "account_number": "...AAAA", "account_type": "MARGIN", "selected": False},
+            ]
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(runner, "WebullSandboxBroker", AccountBroker)
+    monkeypatch.setattr(runner, "_setup_logging", lambda path: logging.getLogger("test-account-ready"))
+    monkeypatch.setattr(runner.signal, "signal", lambda signum, handler: None)
+    with caplog.at_level(logging.INFO):
+        runner.run_bot(config=BotConfig(full_account_allocation=True, trade_review_enabled=True),
+                       state_file=tmp_path / "state.json", record_data=False, stop_flag=lambda: True)
+    assert "[account_ready] sandbox: account_id=...0042 account_number=...M22A type=MARGIN required_suffix=M22A" in caplog.text
+    assert "startup buying power $5000.00" in caplog.text
+    assert "3CQB" not in caplog.text
+
+
 def test_continuous_review_runner_bounds_recent_events(monkeypatch, tmp_path):
     class AccountBroker(_Broker):
         @classmethod

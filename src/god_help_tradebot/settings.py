@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from typing import Mapping
 
-from .broker import WebullSessionConfig
+from .broker import WebullSessionConfig, normalize_account_suffix
 
 
 def _load_dotenv_file(env_file: str | Path | None = None) -> dict[str, str]:
@@ -44,6 +44,7 @@ def load_webull_config(
         account_id=merged.get("WEBULL_ACCOUNT_ID"),
         sandbox_mode=True,
         live_mode=False,
+        account_suffix=normalize_account_suffix(merged.get("WEBULL_ACCOUNT_SUFFIX")),
     )
 
 

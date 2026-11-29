@@ -128,6 +128,13 @@ def run_bot(
             broker.get_positions()
 
         _retry_account_read(verify_startup_account, logger, stop_flag)
+        list_accounts = getattr(broker, "list_accounts", None)
+        if callable(list_accounts):
+            selected = next((item for item in _retry_account_read(list_accounts, logger, stop_flag) if item["selected"]), None)
+            if selected is not None:
+                logger.info("[account_ready] sandbox: account_id=%s account_number=%s type=%s required_suffix=%s",
+                            selected["account_id"], selected["account_number"], selected["account_type"],
+                            broker.config.account_suffix or "not set")
     except _StartupStopped:
         logger.info("stopping during startup account verification")
         return LoopSummary()
@@ -188,10 +195,12 @@ def run_bot(
             webull_history = WebullHistoryResearch(root / "webull", broker.session.data_client.market_data.get_batch_history_bar,
                                                   broker.session.data_client)
 
-    if config.account_price_priority:
+    if config.account_price_priority or config.full_account_allocation:
         buying_power = loop._account_value()
         if buying_power is not None and Decimal(str(buying_power)).is_finite() and buying_power >= 0:
-            logger.info("[account_buying_power] sandbox: startup buying power $%.2f", buying_power)
+            reserve = performance_store.data["profit_reserve_usd"] if performance_store is not None and config.daily_peak_mode else "0.00"
+            logger.info("[account_buying_power] sandbox: startup buying power $%.2f (after $%s protected profit reserve)",
+                        buying_power, reserve)
         else:
             logger.warning("[account_buying_power] sandbox: startup buying power unavailable; entry scans blocked until it recovers")
 
