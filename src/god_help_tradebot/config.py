@@ -71,8 +71,8 @@ class BotConfig:
     study_auto_improve: bool = True
     trade_review_enabled: bool = True
     daily_peak_mode: bool = False
-    # Daily peak mode opens at most this many positions per Eastern calendar
-    # day (00:00-23:59), main and fallback combined. 0 removes the cap.
+    # Peak-mode entry cap per Eastern period, main and fallback combined.
+    # Sunday night shares Monday's cap; other days reset at midnight. 0 disables.
     max_trades_per_day: int = 1
     peak_reversal_percent: float = 1.0
     peak_review_tolerance_percent: float = 1.0

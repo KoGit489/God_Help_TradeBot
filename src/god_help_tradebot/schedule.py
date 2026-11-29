@@ -29,6 +29,21 @@ def extended_close(session: "TradingSession") -> time:
     return time(17) if session.market_close.time() < time(16) else time(20)
 
 
+def trading_period_day(day: date) -> date:
+    """Label a peak-trading period; an open Monday includes Sunday night."""
+    next_day = day + timedelta(days=1)
+    if day.weekday() == 6 and get_trading_session(next_day) is not None:
+        return next_day
+    return day
+
+
+def trading_period_start(day: date) -> datetime:
+    day = trading_period_day(day)
+    if day.weekday() == 0 and get_trading_session(day) is not None:
+        return datetime.combine(day - timedelta(days=1), time(20), EASTERN)
+    return datetime.combine(day, time(), EASTERN)
+
+
 def last_trading_minute(day: date) -> datetime | None:
     """Final tradable minute of an Eastern calendar day, derived from the exchange calendar."""
     if get_trading_session(day + timedelta(days=1)) is not None:

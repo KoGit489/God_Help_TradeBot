@@ -10,7 +10,7 @@ from __future__ import annotations
 import dataclasses
 import time
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from typing import Callable
 
@@ -19,7 +19,7 @@ from .config import BotConfig
 from .confirm import confirm_candidate, confirm_candidate_bearish
 from .paper import OrderSide, OrderStatus, OrderType, PaperOrder, Position, Quote
 from .risk import TradePlan, build_short_plan, build_trade_plan
-from .schedule import EASTERN, TradingSession, equity_order_session, get_trading_session, last_trading_minute
+from .schedule import EASTERN, TradingSession, equity_order_session, get_trading_session, last_trading_minute, trading_period_day
 from .screen import (
     MarketSnapshot,
     ProfiledCandidate,
@@ -730,7 +730,7 @@ class MonitorLoop:
         return "CLOSED"
 
     def _maybe_flatten(self, positions: dict[str, Position], summary: LoopSummary) -> None:
-        """Close all open positions at the end-of-day cutoff (no overnight holds)."""
+        """Close all open positions at the trading-period cutoff."""
         at_cutoff = self._at_flatten_time()
         if at_cutoff:
             self._stop_allocation(summary, "daily liquidation deadline")
@@ -799,9 +799,10 @@ class MonitorLoop:
         now = self._now()
         if self.config.daily_peak_mode:
             now = now.astimezone(EASTERN)
-            deadline = last_trading_minute(now.date())
+            day = trading_period_day(now.date())
+            deadline = last_trading_minute(day)
             return (deadline is not None and now >= deadline) or any(
-                plan.opened_day is not None and plan.opened_day < now.date().isoformat()
+                plan.opened_day is not None and trading_period_day(date.fromisoformat(plan.opened_day)) < day
                 for plan in self.exit_plans.values()
             )
         session = get_trading_session(now.date())
@@ -827,14 +828,14 @@ class MonitorLoop:
             return
         pending = [trade for trade in self.performance_store.data["trades"][daily["trade_offset"]:]
                    if trade.get("daily_peak") and trade["trade_id"] not in daily["peak_results"]
-                   and datetime.fromisoformat(trade["closed_at"]).astimezone(EASTERN).date() < now.date()]
+                   and trading_period_day(datetime.fromisoformat(trade["closed_at"]).astimezone(EASTERN).date()) < now.date()]
         if not pending:
             return
         offset = self._peak_review_offset % len(pending)
         rotated = pending[offset:] + pending[:offset]
         self._peak_review_offset = (offset + min(4, len(pending))) % len(pending)
         for trade in rotated[:4]:
-            day = datetime.fromisoformat(trade["closed_at"]).astimezone(EASTERN).date()
+            day = trading_period_day(datetime.fromisoformat(trade["closed_at"]).astimezone(EASTERN).date())
             extrema = full_day_extremes(self.broker, trade["symbol"], day)
             if extrema is None:
                 summary.events.append(LoopEvent("peak_review_wait", trade["symbol"], "validated full-day bars unavailable; left ungraded"))
@@ -979,16 +980,16 @@ class MonitorLoop:
         self._enter(chosen, summary)
 
     def _daily_trade_limit_reached(self, summary: LoopSummary) -> bool:
-        """True once ledger trades opened this Eastern day reach max_trades_per_day."""
+        """Count main and fallback entries in the same Eastern trading period."""
         limit = self.config.max_trades_per_day
         if not self.config.daily_peak_mode or limit <= 0 or self.performance_store is None:
             return False
         from datetime import datetime
 
-        today = self._now().astimezone(EASTERN).date()
+        today = trading_period_day(self._now().astimezone(EASTERN).date())
         data = self.performance_store.data
         opened = sum(
-            datetime.fromisoformat(trade["opened_at"]).astimezone(EASTERN).date() == today
+            trading_period_day(datetime.fromisoformat(trade["opened_at"]).astimezone(EASTERN).date()) == today
             for trade in [*data["trades"], *data["active"].values()]
         )
         if opened < limit:
@@ -997,7 +998,8 @@ class MonitorLoop:
             self._daily_limit_reported = today
             summary.events.append(LoopEvent(
                 "daily_trade_limit", "account",
-                f"{opened} trade(s) opened on {today.isoformat()} (limit {limit}); next entry after 00:00 Eastern",
+                f"{opened} trade(s) opened in period ending {today.isoformat()} (limit {limit}); "
+                f"next entry no earlier than {(today + timedelta(days=1)).isoformat()} 00:00 Eastern",
             ))
         return True
 

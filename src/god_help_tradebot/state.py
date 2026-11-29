@@ -19,7 +19,7 @@ from typing import Any
 from .config import BotConfig
 from .monitor import ExitPlan
 from .paper import PaperOrder, Position
-from .schedule import EASTERN, get_trading_session
+from .schedule import EASTERN, get_trading_session, trading_period_day
 
 DEFAULT_STATE_FILE = Path("bot_state.json")
 
@@ -423,7 +423,7 @@ class EquityPerformanceStore:
         if daily is None or not trade.get("daily_peak") or trade["trade_id"] in daily["peak_results"]:
             return []
         closed = datetime.fromisoformat(trade["closed_at"]).astimezone(EASTERN)
-        if now.astimezone(EASTERN).date() <= closed.date():
+        if now.astimezone(EASTERN).date() <= trading_period_day(closed.date()):
             return []
         if any(not value.is_finite() or value <= 0 for value in (high, low)) or low > high:
             return []

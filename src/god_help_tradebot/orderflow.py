@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Any
 
 from .broker import US_STOCK_CATEGORY, is_rate_limit_error
-from .schedule import EASTERN
+from .schedule import EASTERN, trading_period_day, trading_period_start
 
 
 def market_time(value: Any) -> datetime | None:
@@ -62,10 +62,12 @@ def orderflow_score(broker: Any, symbol: str, now: datetime | None = None) -> fl
 
 
 def full_day_extremes(broker: Any, symbol: str, day: date) -> tuple[Decimal, Decimal] | None:
+    """Validated period extrema, including Sunday from 20:00 for Monday."""
     from .patterns import bars_from_response
 
-    start = datetime.combine(day, time(), EASTERN)
-    end = start + timedelta(days=1)
+    day = trading_period_day(day)
+    start = trading_period_start(day)
+    end = datetime.combine(day + timedelta(days=1), time(), EASTERN)
     cursor = int(end.timestamp() * 1000) - 1
     valid = {}
     covered = False

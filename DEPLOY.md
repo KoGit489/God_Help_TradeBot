@@ -34,20 +34,32 @@ check. Exits still use quotes, and outside-hours entries still require
 executable quotes for limit pricing. Market fills can differ from the scan
 price; this fallback does not guarantee execution price or profitability.
 
-## Calendar-Day Peak Workflow
+## Trading-Period Peak Workflow
 
 The installed `god-help-tradebot` command now enables `daily_peak_mode`.
 Direct library callers retain the legacy brackets unless they explicitly
 enable this mode. Backtests retain their selected configuration.
 
-- The day is midnight through 23:59 America/New_York, including DST.
-  Starting mid-day scans immediately; there is no invented wait for a
-  midnight that has already passed. The liquidation deadline is the last
-  tradable minute of that Eastern day, derived yearly from the exchange
-  calendar (plus `exchange_calendar.json` overrides): 23:59 when overnight
-  trading continues into a next-day session; 19:59 when the next day is a
-  weekend or holiday; 16:59 on 1:00 p.m. early-close days, whose late
-  session ends at 5:00 p.m. No new entry is allowed at or after it.
+- Periods use America/New_York, including DST. When Monday is a trading
+  day, scanning opens Sunday at 20:00 and Sunday night belongs to Monday's
+  period, ending Monday at 23:59 (or its earlier calendar deadline).
+  There is no forced Sunday 23:59 exit or Monday midnight reset.
+  Other days start at midnight. Starting mid-period scans immediately,
+  subject to session availability and entry gates. The liquidation deadline
+  is the last tradable minute of the period's final day, derived yearly from
+  the exchange calendar (plus `exchange_calendar.json` overrides): 23:59 when
+  overnight trading continues into a next-day session; 19:59 on normal Fridays
+  or when the next day is a weekend or holiday; 16:59 on early-close days with
+  a 1:00 p.m. close, whose late
+  session ends at 5:00 p.m. No new entry is allowed at or after it. A Monday
+  holiday does not create a Sunday overnight session.
+- `max_trades_per_day` defaults to 1 per trading period: Sunday 20:00
+  through Monday shares one entry allowance, main and fallback combined.
+  Closing early does not grant another entry that period. The ledger count
+  survives restarts; one position at a time and pending-order reconciliation
+  still apply. Allocation chunks remain one trade. A value of 0 disables
+  the period cap. Exit management, completion logging, and reviews continue
+  after the cap is reached.
 - Every losing completed trade tightens entry gates one bounded step
   (relative volume, required signals, spread, confirmation score). These
   `loss_adaptive` gates persist across restarts and review resets, never
@@ -94,18 +106,20 @@ pauses are never deleted. Subsequent starts do not reset the new reviews.
 Back up `equity_performance.json` and `bot_state.json` before deployment.
 Do not erase the ledger or use `git clean` to deploy.
 
-`trade_accuracy.log` records all completed trades and each independent
-batch of five; four positive-gross-P&L trades pass. Misses persistently
+`trade_accuracy.log` records all completed trades, each loss refinement, and
+each independent batch of five; four positive-gross-P&L trades pass. Misses persistently
 tighten volume, spread, signal quorum, and confirmation gates; a miss
 at all bounds pauses entries, never exit management. Batch and cumulative
 P&L are logged separately; a 4/5 win rate can still lose money.
 
-`main_peak.log` and `fallback_peak.log` record their own after-day grades
+`main_peak.log` and `fallback_peak.log` record their own after-period grades
 and independent batches of five. A hit means the average exit fill is
-within 1% of the full Eastern day's high (long) or low (short). Grading
-waits until the CLOSED trade's day ends and pages timestamped M5 bars backward
-through the day's boundary (at most four 1,200-bar pages), with a consistent
-fill/day range. It grades traded bars rather than requiring activity in every
+within 1% of the full Eastern period's high (long) or low (short). Grading
+waits until midnight after the CLOSED trade's period ends and pages timestamped
+M5 bars backward through the period's boundary (at most four 1,200-bar pages).
+Monday's range includes Sunday from 20:00, even if the trade closed Sunday.
+The fill must be consistent with the period's range.
+It grades traded bars rather than requiring activity in every
 five-minute slot. Zero-volume slots do not create extrema. Empty/non-progressing,
 malformed or demonstrably truncated responses cannot invent a peak; unavailable
 day ranges stay pending. Full-session permissions still need verification.
@@ -121,7 +135,7 @@ these are bounded heuristics, not proven accuracy improvements or promises
 of finding tomorrow's exact extrema. Keep backups through upgrades.
 
 The legacy review sections below describe direct callers with peak mode
-disabled. The calendar-day workflow replaces their bracket, close-time,
+disabled. The trading-period workflow replaces their bracket, close-time,
 fallback win-review, and 30%-session behaviors in the server command.
 
 ## Score-First Allocation and Research
