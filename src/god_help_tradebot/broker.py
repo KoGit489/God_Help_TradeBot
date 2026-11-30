@@ -379,7 +379,10 @@ class WebullSandboxBroker:
         )
         status = getattr(response, "status_code", None)
         if status != 200:
-            raise RuntimeError(f"Webull sandbox order placement failed with HTTP {status}")
+            error = response.json()
+            code = error.get("error_code", "") if isinstance(error, dict) else ""
+            message = error.get("message", "") if isinstance(error, dict) else ""
+            raise RuntimeError(f"Webull sandbox order placement failed with HTTP {status}; Code: {code}; Message: {message}")
 
         order = PaperOrder(
             order_id=self._next_order_id,

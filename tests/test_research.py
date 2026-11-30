@@ -8,7 +8,7 @@ from god_help_tradebot import BotConfig
 from god_help_tradebot.backtest import ExecutionStress, ResearchBroker, run_research_backtest
 from god_help_tradebot.paper import OrderSide, OrderType, Quote, OrderStatus
 from god_help_tradebot.schedule import EASTERN
-from god_help_tradebot.research import BOUNDS, POLICY, ResearchPipeline, ExecutionController, acceptable, fixed_fingerprint, valid_promotion, write_json
+from god_help_tradebot.research import BOUNDS, POLICY, EXECUTION_RULES, ResearchPipeline, ExecutionController, acceptable, fixed_fingerprint, valid_promotion, write_json
 from god_help_tradebot import MonitorLoop, PaperBroker
 from god_help_tradebot.monitor import LoopSummary
 from god_help_tradebot.state import EquityPerformanceStore
@@ -24,9 +24,9 @@ def sample_day():
         steps.append(dict(time=(now + timedelta(seconds=index * 5)).isoformat(), snapshots=[snapshot],
                           quotes=[dict(symbol="TEST", bid=price, ask=price, last=price, bid_volume=100000, ask_volume=100000)],
                           confirmations={"TEST": {"bullish": report, "bearish": report}}))
-    steps.append(dict(time=now.replace(hour=23, minute=59).isoformat(), snapshots=[],
+    steps.append(dict(time=now.replace(hour=19, minute=59).isoformat(), snapshots=[],
                       quotes=[dict(symbol="TEST", bid=12.6, ask=12.6, last=12.6, bid_volume=100000, ask_volume=100000)]))
-    steps.append(dict(time=now.replace(hour=23, minute=59, second=10).isoformat(), snapshots=[],
+    steps.append(dict(time=now.replace(hour=19, minute=59, second=10).isoformat(), snapshots=[],
                       quotes=[dict(symbol="TEST", bid=12.6, ask=12.6, last=12.6, bid_volume=100000, ask_volume=100000)]))
     return steps
 
@@ -80,7 +80,7 @@ def artifact(config):
     parameters = {key: getattr(config, key) for key in BOUNDS}
     parameters["entry_chase_polls"] = 1
     fingerprint = "verified-dataset"
-    version = hashlib.sha256(json.dumps(parameters, sort_keys=True).encode() + fingerprint.encode()).hexdigest()[:16]
+    version = hashlib.sha256(json.dumps(parameters, sort_keys=True).encode() + fingerprint.encode() + EXECUTION_RULES.encode()).hexdigest()[:16]
     pair = {"baseline": metrics(100), "candidate": metrics(110)}
     return {"version": version, "parameters": parameters, "previous": {key: getattr(config, key) for key in BOUNDS},
             "policy": POLICY, "fixed_fingerprint": fixed_fingerprint(config), "training": pair,
@@ -97,6 +97,35 @@ def test_promotion_requires_evidence_and_exact_approved_bounds():
     assert not acceptable(metrics(), metrics(110, trades=4), 30)
     assert not acceptable(metrics(), {**metrics(110), "open_exposure": True}, 30)
     assert not acceptable(metrics(), {**metrics(110), "drawdown": 0.06}, 30)
+
+
+def test_previous_trading_rules_cannot_authorize_new_promotion():
+    import hashlib
+    import json
+
+    promotion = artifact(BotConfig())
+    promotion["version"] = hashlib.sha256(
+        json.dumps(promotion["parameters"], sort_keys=True).encode()
+        + promotion["evidence"]["audit"]["fingerprint"].encode()
+    ).hexdigest()[:16]
+    assert not valid_promotion(promotion)
+
+
+def test_rule_change_archives_candidate_without_reusing_old_holdout(tmp_path, monkeypatch):
+    import god_help_tradebot.research as research
+
+    pipeline = ResearchPipeline(tmp_path / "research", tmp_path / "data")
+    pipeline.initialize(BotConfig())
+    old = {"version": 1, "experiments": ["old-dataset"], "candidate": {"version": "old"},
+           "tested_through": "2026-11-27"}
+    write_json(pipeline.root / "state.json", old)
+    monkeypatch.setattr(research, "audit_dataset", lambda *args: ({"ready": False}, []))
+    state = pipeline.run()
+    assert state["status"] == "blocked_data"
+    assert "candidate" not in state
+    assert state["experiments"] == ["old-dataset"]
+    assert state["prior_holdout_end"] == "2026-11-27"
+    assert research.read_json(pipeline.root / "reports" / "old-previous-rules.json") == old
 
 
 def test_controller_promotes_only_when_flat_and_rolls_back_persistently(tmp_path):

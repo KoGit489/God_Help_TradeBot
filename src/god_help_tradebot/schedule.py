@@ -17,10 +17,6 @@ def equity_order_session(now: datetime) -> str:
             return "CORE"
         if time(4) <= now.time() < extended_close(today):
             return "ALL"
-        if now.time() < time(4):
-            return "NIGHT"
-    if now.time() >= time(20) and get_trading_session(now.date() + timedelta(days=1)) is not None:
-        return "NIGHT"
     return "CLOSED"
 
 
@@ -30,24 +26,16 @@ def extended_close(session: "TradingSession") -> time:
 
 
 def trading_period_day(day: date) -> date:
-    """Label a peak-trading period; an open Monday includes Sunday night."""
-    next_day = day + timedelta(days=1)
-    if day.weekday() == 6 and get_trading_session(next_day) is not None:
-        return next_day
+    """Each Eastern calendar date has its own entry allowance."""
     return day
 
 
 def trading_period_start(day: date) -> datetime:
-    day = trading_period_day(day)
-    if day.weekday() == 0 and get_trading_session(day) is not None:
-        return datetime.combine(day - timedelta(days=1), time(20), EASTERN)
-    return datetime.combine(day, time(), EASTERN)
+    return datetime.combine(day, time(4), EASTERN)
 
 
 def last_trading_minute(day: date) -> datetime | None:
     """Final tradable minute of an Eastern calendar day, derived from the exchange calendar."""
-    if get_trading_session(day + timedelta(days=1)) is not None:
-        return datetime.combine(day, time(23, 59), EASTERN)
     session = get_trading_session(day)
     if session is None:
         return None

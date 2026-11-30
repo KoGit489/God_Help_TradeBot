@@ -353,10 +353,6 @@ class EquityPerformanceStore:
                       "exit_average_price": str(Decimal(trade["exit_notional"]) / trade["exit_quantity"]),
                       "outcome": "win" if pnl > 0 else "loss" if pnl < 0 else "flat"}
             self.data["trades"].append(record)
-            if trade.get("daily_peak") is True and pnl > 0:
-                self.data["profit_reserve_usd"] = str(
-                    Decimal(self.data["profit_reserve_usd"]) + (pnl / 2).quantize(Decimal("0.01"))
-                )
             if pnl < 0:
                 record["loss_refinement"] = self._refine_after_loss(record, now, config, min_confirmation)
             completed.append(record)

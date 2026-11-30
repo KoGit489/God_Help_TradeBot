@@ -17,6 +17,7 @@ from .config import BotConfig
 
 BOUNDS = {"max_limit_slippage_percent": (0.1, 0.5), "entry_chase_polls": (1, 4), "exit_chase_polls": (1, 4)}
 MINIMUMS = {"training": 100, "validation": 50, "holdout": 30, "shadow": 30}
+EXECUTION_RULES = "eastern-0400-2000-full-buying-power-v1"
 POLICY = {"version": 1, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
           "minimum_trades": MINIMUMS, "requires_positive_net_pnl": True, "no_worse_drawdown": True,
           "execution_only": True, "requires_flat_promotion": True}
@@ -42,6 +43,7 @@ def valid_parameters(parameters: Any) -> bool:
 
 def fixed_fingerprint(config: BotConfig) -> str:
     fixed = {key: value for key, value in asdict(config).items() if key not in BOUNDS}
+    fixed["execution_rules"] = EXECUTION_RULES
     return hashlib.sha256(json.dumps(fixed, sort_keys=True).encode()).hexdigest()
 
 
@@ -216,6 +218,11 @@ class ResearchPipeline:
     def _run(self, now: datetime) -> dict[str, Any]:
         config = BotConfig(**read_json(self.root / "baseline.json"))
         state = read_json(self.root / "state.json", {"version": 1, "experiments": []})
+        if state.get("candidate") and state.get("execution_rules") != EXECUTION_RULES:
+            write_json(self.root / "reports" / f"{state['candidate']['version']}-previous-rules.json", state)
+            state = {"version": 1, "experiments": state["experiments"],
+                     "prior_holdout_end": state.get("tested_through")}
+        state["execution_rules"] = EXECUTION_RULES
         if read_json(self.root / "policy.json") != POLICY:
             return self.save(state, "blocked_policy", reason="approved execution bounds/gates do not match")
         from .historical_inputs import HistoricalInputArchive
@@ -235,7 +242,8 @@ class ResearchPipeline:
             previous_holdout = state["tested_through"]
             config = BotConfig(**read_json(self.root / "active-baseline.json", asdict(config)))
             write_json(self.root / "baseline.json", asdict(config))
-            state = {"version": 1, "experiments": state["experiments"], "audit": audit, "prior_holdout_end": previous_holdout}
+            state = {"version": 1, "experiments": state["experiments"], "audit": audit, "prior_holdout_end": previous_holdout,
+                     "execution_rules": EXECUTION_RULES}
             selected = None
         elif selected and state["status"].startswith("blocked_") and state.get("stage"):
             state["status"] = state["stage"]
@@ -271,7 +279,8 @@ class ResearchPipeline:
                 return self.save(state, "no_supported_refinement")
             _, parameters, training_result = max(candidates, key=lambda item: item[0])
             selected = {"parameters": parameters, "selected_at": now.isoformat(), "dataset_fingerprint": audit["fingerprint"],
-                        "version": hashlib.sha256(json.dumps(parameters, sort_keys=True).encode() + audit["fingerprint"].encode()).hexdigest()[:16],
+                        "version": hashlib.sha256(json.dumps(parameters, sort_keys=True).encode() + audit["fingerprint"].encode()
+                                                  + EXECUTION_RULES.encode()).hexdigest()[:16],
                         "training": training_result, "holdout_start": str(holdout_day), "validation_start": str(validation_start)}
             state["candidate"] = selected
             state["tested_through"] = audit["last_day"]
@@ -354,7 +363,8 @@ def valid_promotion(promotion: Any) -> bool:
         minimum_days = 90 if audit.get("coverage_mode") == "maximum_available" else 1000
         if audit["ready"] is not True or audit["trading_days"] < minimum_days or audit.get("coverage_sufficient", minimum_days == 1000) is not True:
             return False
-        expected = hashlib.sha256(json.dumps(promotion["parameters"], sort_keys=True).encode() + evidence["audit"]["fingerprint"].encode()).hexdigest()[:16]
+        expected = hashlib.sha256(json.dumps(promotion["parameters"], sort_keys=True).encode()
+                                  + evidence["audit"]["fingerprint"].encode() + EXECUTION_RULES.encode()).hexdigest()[:16]
         if promotion["version"] != expected or not acceptable(**promotion["training"], minimum=MINIMUMS["training"]):
             return False
         if len(evidence["walk_forward"]) != 3 or not all(acceptable(**fold, minimum=MINIMUMS["validation"]) for fold in evidence["walk_forward"]):
@@ -432,7 +442,7 @@ class ExecutionController:
         if ledger is None:
             return
         refinements = ledger.data["execution_refinements"]
-        if ledger.data["paused"] or ledger.data["active"] or ledger.data["orders"] or ledger.data.get("allocation") or loop._pending_limit or loop._pending_exits:
+        if ledger.data["paused"] or ledger.data.get("submission_uncertain") or ledger.data["active"] or ledger.data["orders"] or ledger.data.get("allocation") or loop._pending_limit or loop._pending_exits:
             return
         if any(position.quantity for position in loop.broker.get_positions().values()):
             return

@@ -13,12 +13,14 @@ from god_help_tradebot.orderflow import orderflow_score, full_day_extremes
 
 
 @pytest.mark.parametrize("timestamp, expected", [
-    ("2026-11-24T00:00", "NIGHT"),
+    ("2026-11-24T00:00", "CLOSED"),
+    ("2026-11-30T03:59", "CLOSED"),
+    ("2026-11-30T04:00", "ALL"),
     ("2026-11-24T04:00", "ALL"),
     ("2026-11-24T09:30", "CORE"),
     ("2026-11-24T16:00", "ALL"),
-    ("2026-11-24T20:00", "NIGHT"),
-    ("2026-11-24T23:59", "NIGHT"),
+    ("2026-11-24T20:00", "CLOSED"),
+    ("2026-11-24T23:59", "CLOSED"),
     ("2026-11-27T12:59", "CORE"),
     ("2026-11-27T13:00", "ALL"),
     ("2026-11-27T20:00", "CLOSED"),
@@ -26,22 +28,22 @@ from god_help_tradebot.orderflow import orderflow_score, full_day_extremes
     ("2026-11-20T19:59", "ALL"),
     ("2026-11-20T20:00", "CLOSED"),
     ("2026-11-29T19:59", "CLOSED"),
-    ("2026-11-29T20:00", "NIGHT"),
+    ("2026-11-29T20:00", "CLOSED"),
     ("2027-01-17T20:00", "CLOSED"),  # Monday is MLK Day
 ])
 def test_full_day_session_boundaries(timestamp, expected):
     assert equity_order_session(datetime.fromisoformat(timestamp).replace(tzinfo=EASTERN)) == expected
 
 
-@pytest.mark.parametrize("timestamp", ["2026-11-24T00:00", "2026-11-24T20:00", "2026-11-24T23:59", "2026-11-29T20:00"])
-def test_scheduler_overnight_session_builds_valid_broker_limit_payload(timestamp):
+@pytest.mark.parametrize("timestamp", ["2026-11-30T04:00", "2026-11-30T09:29", "2026-11-30T16:00", "2026-11-30T19:59"])
+def test_scheduler_extended_session_builds_valid_broker_limit_payload(timestamp):
     from god_help_tradebot.broker import WebullSandboxBroker
 
     session = equity_order_session(datetime.fromisoformat(timestamp).replace(tzinfo=EASTERN))
     broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
     payload = broker._build_order_payload("TEST", OrderSide.BUY, 1, OrderType.LIMIT,
                                           limit_price=100, trading_session=session)
-    assert payload["support_trading_session"] == "NIGHT"
+    assert payload["support_trading_session"] == "ALL"
     assert payload["order_type"] == "LIMIT"
 
 
@@ -55,11 +57,11 @@ def test_allocation_quantity_caps_orders_and_buys_exact_remainder():
         allocation_quantity(Decimal("NaN"), Decimal("1"), Decimal("100"))
 
 
-def test_full_allocation_submits_two_caps_then_exact_remainder(tmp_path):
+def test_full_allocation_spends_all_power_in_capped_chunks_and_limit_tail(tmp_path):
     from god_help_tradebot.screen import MarketSnapshot, RankedCandidate, ProfiledCandidate
 
     target = Decimal(199999 * 2 + 1245)
-    broker = PaperBroker(target / Decimal("0.98"))
+    broker = PaperBroker(target)
     broker.get_buying_power = lambda: broker.cash
     quote = Quote("TEST", Decimal("1"), Decimal("1"), Decimal("1"))
     broker.last_quotes["TEST"] = quote
@@ -75,18 +77,21 @@ def test_full_allocation_submits_two_caps_then_exact_remainder(tmp_path):
     assert len(summary.entries) == 1
     broker.process_quote(quote)
     loop.run_once(summary)
-    assert [order.quantity for order in summary.entries] == [199999, 199999]
+    assert [order.quantity for order in summary.entries] == [199999, 197219]
     broker.process_quote(quote)
     loop.run_once(summary)
-    assert [order.quantity for order in summary.entries] == [199999, 199999, 1245]
-    broker.process_quote(quote)
-    loop.run_once(summary)
+    for _ in range(5):
+        broker.process_quote(quote)
+        loop.run_once(summary)
+    assert [order.quantity for order in summary.entries] == [199999, 197219, 3944, 79, 1, 1]
+    assert summary.entries[-1].order_type is OrderType.LIMIT
+    assert broker.cash == 0
     assert ledger.data["allocation"] is None
     assert ledger.data["active"]["TEST"]["entry_quantity"] == int(target)
     assert ledger.data["trades"] == []
     assert loop._entry_fills["TEST"] == Decimal("1")
     assert loop.exit_plans["TEST"].quantity == int(target)
-    loop._now = lambda: datetime(2026, 11, 24, 23, 59, tzinfo=EASTERN)
+    loop._now = lambda: datetime(2026, 11, 24, 19, 59, tzinfo=EASTERN)
     for _ in range(4):
         loop.run_once(summary)
         broker.process_quote(quote)
@@ -149,7 +154,7 @@ def test_peak_exit_ignores_brackets_and_requires_profitable_confirmed_reversal(t
 
 
 @pytest.mark.parametrize("day, deadline", [
-    ("2026-11-24", "23:59"),
+    ("2026-11-24", "19:59"),
     ("2026-11-20", "19:59"),
     ("2026-11-27", "16:59"),
 ])
@@ -180,7 +185,7 @@ def test_loss_is_held_until_deadline_then_limit_exit_intent_survives_restart(tmp
 
 
 @pytest.mark.parametrize("day, deadline", [
-    ("2026-11-24", "23:59"),  # Tuesday; overnight continues into Wednesday
+    ("2026-11-24", "19:59"),  # No overnight trading, including midweek
     ("2026-11-25", "19:59"),  # Thanksgiving eve; no overnight into the holiday
     ("2026-11-27", "16:59"),  # early close; late trading ends at 5 p.m.
     ("2026-12-24", "16:59"),  # early close before Christmas
@@ -195,8 +200,8 @@ def test_daily_peak_liquidation_deadline_follows_exchange_calendar(day, deadline
     assert loop._at_flatten_time()
 
 
-@pytest.mark.parametrize("sunday, opens", [("2026-11-29", True), ("2027-01-17", False)])
-def test_sunday_scanning_starts_at_8pm_only_when_monday_is_tradable(sunday, opens):
+@pytest.mark.parametrize("sunday", ["2026-11-29", "2027-01-17"])
+def test_sunday_never_scans(sunday):
     now = [datetime.fromisoformat(f"{sunday}T19:59").replace(tzinfo=EASTERN)]
     scans = []
     loop = MonitorLoop(PaperBroker(1000), BotConfig(daily_peak_mode=True),
@@ -207,23 +212,23 @@ def test_sunday_scanning_starts_at_8pm_only_when_monday_is_tradable(sunday, open
     for clock in ("20:00", "23:59"):
         now[0] = datetime.fromisoformat(f"{sunday}T{clock}").replace(tzinfo=EASTERN)
         loop.run_once()
-    assert len(scans) == (2 if opens else 0)
+    assert scans == []
 
 
-@pytest.mark.parametrize("sunday, monday, deadline", [
-    ("2026-11-29", "2026-11-30", "23:59"),
-    ("2026-03-08", "2026-03-09", "23:59"),  # DST begins
-    ("2026-11-01", "2026-11-02", "23:59"),  # DST ends
-    ("2028-07-02", "2028-07-03", "16:59"),  # early close before Independence Day
+@pytest.mark.parametrize("sunday, monday", [
+    ("2026-11-29", "2026-11-30"),
+    ("2026-03-08", "2026-03-09"),  # DST begins
+    ("2026-11-01", "2026-11-02"),  # DST ends
+    ("2028-07-02", "2028-07-03"),  # early close before Independence Day
 ])
-def test_sunday_loss_survives_midnight_and_restart_until_monday_deadline(tmp_path, sunday, monday, deadline):
+def test_legacy_sunday_position_liquidates_at_monday_4am_after_restart(tmp_path, sunday, monday):
     broker = PaperBroker(1000)
     broker.positions["TEST"] = Position(2, Decimal("100"))
     quote = Quote("TEST", Decimal("80"), Decimal("80.1"), Decimal("80"))
     broker.last_quotes["TEST"] = quote
     store = StateStore(tmp_path / "state.json")
     store.save({"TEST": ExitPlan("TEST", 2, Decimal("130"), Decimal("90"), opened_day=sunday)})
-    cutoff = datetime.fromisoformat(f"{monday}T{deadline}").replace(tzinfo=EASTERN)
+    cutoff = datetime.fromisoformat(f"{monday}T04:00").replace(tzinfo=EASTERN)
     times = [
         datetime.fromisoformat(f"{sunday}T23:59").replace(tzinfo=EASTERN),
         datetime.fromisoformat(f"{monday}T00:00").replace(tzinfo=EASTERN),
@@ -234,7 +239,6 @@ def test_sunday_loss_survives_midnight_and_restart_until_monday_deadline(tmp_pat
                            now_provider=lambda: now)
         summary = loop.run_once()
         assert not summary.exits
-        assert not store.load()["TEST"].liquidation_requested
         assert not any(event.kind == "error" for event in summary.events)
 
     loop._now = lambda: cutoff
@@ -292,7 +296,7 @@ def test_each_loss_tightens_and_persists_entry_gates_across_daily_reset(tmp_path
     assert len(restored.data["loss_refinement_history"]) == 2
 
 
-def test_review_reset_preserves_execution_history_and_reserves_half_new_profits(tmp_path):
+def test_reviews_preserve_history_and_reinvest_all_profits_and_old_reserve(tmp_path):
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
     old = _close(ledger, 1, 10)
     ledger.data["adaptive"] = {"min_relative_volume": 3}
@@ -303,18 +307,20 @@ def test_review_reset_preserves_execution_history_and_reserves_half_new_profits(
     assert ledger.data["review_archives"][0]["adaptive"] == {"min_relative_volume": 3}
     first = _close(ledger, 2, 20, fallback=True)
     assert first["daily_peak"]
-    assert ledger.data["profit_reserve_usd"] == "10.00"
+    assert ledger.data["profit_reserve_usd"] == "0.00"
     _close(ledger, 3, -5)
     ledger = EquityPerformanceStore(ledger.path, "account")
     ledger.start_daily_reviews(_now())
     assert len(ledger.data["review_archives"]) == 1
-    assert ledger.data["profit_reserve_usd"] == "10.00"
+    ledger.data["profit_reserve_usd"] = "10.00"  # existing deployment's reserve
+    ledger.save()
     broker = PaperBroker(1000)
     broker.get_buying_power = lambda: Decimal("1000")
     loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), performance_store=ledger)
-    assert loop._account_value() == 990
+    assert loop._account_value() == 1000
+    assert EquityPerformanceStore(ledger.path, "account").data["profit_reserve_usd"] == "0.00"
     broker.get_buying_power = lambda: Decimal("5")
-    assert loop._account_value() == 0
+    assert loop._account_value() == 5
 
 
 def test_main_and_fallback_peak_batches_grade_after_day_once_and_persist(tmp_path):
@@ -338,24 +344,24 @@ def test_main_and_fallback_peak_batches_grade_after_day_once_and_persist(tmp_pat
     assert ledger.fallback_tightening_level == 1
 
 
-def test_sunday_peak_grade_waits_until_monday_period_has_ended(tmp_path):
+def test_monday_peak_grade_waits_until_its_day_has_ended(tmp_path):
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
-    sunday = datetime(2026, 11, 29, 21, tzinfo=EASTERN)
+    sunday = datetime(2026, 11, 30, 11, tzinfo=EASTERN)
     ledger.start_daily_reviews(sunday)
     trade = _close(ledger, 1, 10, now=sunday)
-    monday = sunday + timedelta(days=1)
+    monday = sunday + timedelta(hours=8)
     ledger.grade_peak(trade, monday, Decimal("110"), Decimal("90"), 1)
     assert not ledger.data["daily_reviews"]["peak_results"]
     ledger.grade_peak(trade, monday + timedelta(days=1), Decimal("110"), Decimal("90"), 1)
     assert ledger.data["daily_reviews"]["peak_results"][trade["trade_id"]]["win"]
 
 
-def test_sunday_review_requests_monday_period_after_it_ends(tmp_path, monkeypatch):
+def test_review_requests_same_trading_date_after_it_ends(tmp_path, monkeypatch):
     from god_help_tradebot.broker import WebullSandboxBroker
     import god_help_tradebot.orderflow as flow
 
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
-    sunday = datetime(2026, 11, 29, 21, tzinfo=EASTERN)
+    sunday = datetime(2026, 11, 30, 11, tzinfo=EASTERN)
     ledger.start_daily_reviews(sunday)
     trade = _close(ledger, 1, 10, now=sunday)
     broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
@@ -363,13 +369,13 @@ def test_sunday_review_requests_monday_period_after_it_ends(tmp_path, monkeypatc
     requests = []
     monkeypatch.setattr(flow, "full_day_extremes",
                         lambda broker, symbol, day: requests.append(day) or (Decimal("110"), Decimal("90")))
-    for days in (1, 2):
+    for days in (0, 1):
         loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), performance_store=ledger,
                            now_provider=lambda: sunday + timedelta(days=days))
         summary = LoopSummary()
         loop._review_daily_peaks(summary)
-        assert len(requests) == days - 1
-    assert requests == [(sunday + timedelta(days=1)).date()]
+        assert len(requests) == days
+    assert requests == [sunday.date()]
     assert any(event.kind == "main_peak_result" for event in summary.events)
     assert trade["trade_id"] in ledger.data["daily_reviews"]["peak_results"]
 
@@ -389,16 +395,16 @@ def test_orderflow_uses_only_recent_known_side_prints_and_full_day_request():
         {"time": now.isoformat(), "side": "UNKNOWN", "volume": 999},
     ]
     calls = []
-    start = now.replace(hour=0, minute=0)
+    start = now.replace(hour=4, minute=0)
     day_bars = [{"time": (start + timedelta(minutes=5 * index)).isoformat(), "high": 120, "low": 90, "volume": 1}
-                for index in range(288)]
+                for index in range(192)]
     market = SimpleNamespace(get_tick=lambda *args, **kwargs: Response({"result": rows}),
                              get_batch_history_bar=lambda *args, **kwargs: (
                                  calls.append(kwargs) or Response({"result": [{"result": day_bars}]})))
     broker = SimpleNamespace(session=SimpleNamespace(data_client=SimpleNamespace(market_data=market)))
     assert orderflow_score(broker, "TEST", now) == 0.75
     assert full_day_extremes(broker, "TEST", now.date()) == (Decimal("120.0"), Decimal("90.0"))
-    assert len(calls[0]["trading_sessions"]) == 4
+    assert calls[0]["trading_sessions"] == ["PRE", "RTH", "ATH"]
     assert "start_time" not in calls[0]
     day_bars.pop()
     assert full_day_extremes(broker, "TEST", now.date()) == (Decimal("120.0"), Decimal("90.0"))
@@ -417,8 +423,7 @@ def test_sparse_full_day_bars_can_be_graded_when_query_covers_day_boundary():
     assert full_day_extremes(broker, "TEST", day) == (Decimal("120"), Decimal("90"))
 
 
-@pytest.mark.parametrize("day_offset", [0, 1])
-def test_monday_peak_range_includes_sunday_from_8pm_only(day_offset):
+def test_monday_peak_range_excludes_sunday_and_pre_4am():
     sunday = datetime(2026, 11, 29, 20, tzinfo=EASTERN)
     rows = [
         dict(time=(sunday + timedelta(hours=15)).isoformat(), high=120, low=90, volume=10),
@@ -428,7 +433,8 @@ def test_monday_peak_range_includes_sunday_from_8pm_only(day_offset):
     market = SimpleNamespace(get_batch_history_bar=lambda *args, **kwargs:
                              SimpleNamespace(status_code=200, json=lambda: {"result": [{"symbol": "TEST", "result": rows}]}))
     broker = SimpleNamespace(session=SimpleNamespace(data_client=SimpleNamespace(market_data=market)))
-    assert full_day_extremes(broker, "TEST", (sunday + timedelta(days=day_offset)).date()) == (Decimal("150"), Decimal("80"))
+    assert full_day_extremes(broker, "TEST", sunday.date()) is None
+    assert full_day_extremes(broker, "TEST", (sunday + timedelta(days=1)).date()) == (Decimal("120"), Decimal("90"))
 
 
 def test_full_day_review_rejects_endpoint_that_ignores_backward_cursor():
@@ -492,7 +498,7 @@ def test_limit_chase_never_duplicates_cancel_raced_fill(monkeypatch):
     assert len(broker.orders) == 1
 
 
-def test_limit_chase_respects_original_cap_and_partial_quantity(tmp_path):
+def test_limit_chase_reprices_past_original_anchor_and_only_replaces_unfilled_quantity(tmp_path):
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
     broker = PaperBroker(1000)
     broker.get_buying_power = lambda: Decimal("1000")
@@ -512,7 +518,10 @@ def test_limit_chase_respects_original_cap_and_partial_quantity(tmp_path):
     assert ledger.data["orders"][ledger.key(summary.entries[0])]["chase_anchor"] == "100.5"
     broker.last_quotes["TEST"] = Quote("TEST", Decimal("120"), Decimal("121"), Decimal("120"))
     loop._chase_limit_entry({"anchor": Decimal("100.5")}, summary.entries[0], summary)
-    assert len(summary.entries) == 1
+    assert len(summary.entries) == 2
+    assert summary.entries[-1].quantity == 2
+    assert summary.entries[-1].limit_price == Decimal("121.61")
+    assert summary.entries[0].status is OrderStatus.CANCELED
 
 
 @pytest.mark.parametrize("short", [False, True])
@@ -582,11 +591,11 @@ def test_short_deadline_defers_to_next_core_session_with_persisted_intent(tmp_pa
     assert summary.exits[0].order_type is OrderType.MARKET
 
 
-def test_missing_overnight_quote_keeps_deadline_intent_without_loop_error(tmp_path):
+def test_missing_extended_quote_keeps_deadline_intent_without_loop_error(tmp_path):
     broker = PaperBroker(1000)
     broker.positions["TEST"] = Position(2, Decimal("100"))
     loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), state_store=StateStore(tmp_path / "state.json"),
-                       now_provider=lambda: datetime(2026, 11, 24, 23, 59, tzinfo=EASTERN))
+                       now_provider=lambda: datetime(2026, 11, 24, 19, 59, tzinfo=EASTERN))
     summary = LoopSummary()
     loop._maybe_flatten(broker.positions, summary)
     assert not summary.exits
@@ -620,8 +629,8 @@ def test_review_loggers_route_only_their_own_events():
 
 
 @pytest.mark.parametrize("opened_at, blocked_times, resumes_at", [
-    ("2026-11-24T00:30:00-05:00", ["2026-11-24T23:00", "2026-11-24T23:30"], "2026-11-25T00:01"),
-    ("2026-11-30T01:30:00+00:00", ["2026-11-29T23:00", "2026-11-30T00:00", "2026-11-30T23:58"], "2026-12-01T00:00"),
+    ("2026-11-24T04:30:00-05:00", ["2026-11-24T10:00", "2026-11-24T19:58"], "2026-11-25T04:00"),
+    ("2026-11-30T01:30:00+00:00", ["2026-11-30T04:00", "2026-11-30T19:58"], "2026-12-01T04:00"),
 ])
 @pytest.mark.parametrize("fallback", [False, True])
 def test_one_trade_per_period_still_reviews_close_and_survives_restart(tmp_path, opened_at, blocked_times, resumes_at, fallback):
@@ -654,3 +663,220 @@ def test_one_trade_per_period_still_reviews_close_and_survives_restart(tmp_path,
     clock["now"] = datetime.fromisoformat(resumes_at).replace(tzinfo=EASTERN)
     loop.run_once(summary)
     assert scans == [clock["now"]]
+
+
+def test_november_30_starts_scanning_at_4am_not_before(tmp_path):
+    now = [datetime(2026, 11, 30, 3, 59, tzinfo=EASTERN)]
+    scans = []
+    loop = MonitorLoop(PaperBroker(1000), BotConfig(daily_peak_mode=True),
+                       now_provider=lambda: now[0], allow_entries=True,
+                       performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "account"),
+                       snapshot_provider=lambda: scans.append(now[0]) or [])
+    loop.run_once()
+    assert not scans
+    now[0] += timedelta(minutes=1)
+    loop.run_once()
+    assert scans == [datetime(2026, 11, 30, 4, tzinfo=EASTERN)]
+
+
+@pytest.mark.parametrize("side", [OrderSide.BUY, OrderSide.SELL, OrderSide.SHORT])
+def test_explicit_market_rejection_falls_back_to_limit_and_remembers_session(side, tmp_path):
+    class LimitOnly(PaperBroker):
+        def submit_order(self, symbol, side, quantity, order_type, **kwargs):
+            attempts.append(order_type)
+            if order_type is OrderType.MARKET:
+                raise RuntimeError("HTTP Status: 417, Code: OPENAPI_ORDER_TYPE_NOT_SUPPORT")
+            return super().submit_order(symbol, side, quantity, order_type, **kwargs)
+
+    attempts = []
+    broker = LimitOnly(1000)
+    broker.get_buying_power = lambda: broker.cash
+    broker.last_quotes["TEST"] = Quote("TEST", Decimal("9.99"), Decimal("10"), Decimal("10"))
+    ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True, full_account_allocation=True),
+                       now_provider=_now, performance_store=ledger)
+    summary = LoopSummary()
+    order = loop._submit_execution_order("TEST", side, 100, OrderType.MARKET, summary,
+                                         trading_session="CORE", entry=side is not OrderSide.SELL)
+    assert attempts == [OrderType.MARKET, OrderType.LIMIT]
+    assert order.order_type is OrderType.LIMIT
+    if side is OrderSide.BUY:
+        assert order.quantity * order.limit_price <= broker.cash
+    assert loop._execution_terms("TEST", side, "CORE")[0] is OrderType.LIMIT
+    assert any(event.kind == "market_limit_fallback" for event in summary.events)
+
+
+def test_broker_http_rejection_preserves_reason_for_market_fallback():
+    from god_help_tradebot.broker import WebullSandboxBroker
+
+    calls = []
+
+    def place(account, payloads):
+        payload = payloads[0]
+        calls.append(payload)
+        if payload["order_type"] == "MARKET":
+            return SimpleNamespace(status_code=417, json=lambda: {
+                "error_code": "OPENAPI_ORDER_TYPE_NOT_SUPPORT", "message": "Market orders not supported",
+            })
+        return SimpleNamespace(status_code=200)
+
+    broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
+    broker.live_mode = False
+    broker._next_order_id = 1
+    broker._orders = {}
+    broker._resolve_account_id = lambda: "test"
+    broker.session = SimpleNamespace(trade_client=SimpleNamespace(order_v3=SimpleNamespace(place_order=place)))
+    broker.get_latest_quote = lambda symbol: Quote(symbol, Decimal("99"), Decimal("100"), Decimal("100"))
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), now_provider=_now)
+    order = loop._submit_execution_order("TEST", OrderSide.BUY, 1, OrderType.MARKET,
+                                         LoopSummary(), trading_session="CORE")
+    assert [payload["order_type"] for payload in calls] == ["MARKET", "LIMIT"]
+    assert len(broker._orders) == 1
+    assert order.limit_price == Decimal("100.50")
+
+
+def test_reversal_fallback_limit_does_not_override_profitable_exit_rule():
+    broker = PaperBroker(1000)
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), now_provider=_now,
+                       exit_plans={"TEST": ExitPlan("TEST", 1, Decimal("130"), Decimal("90"))})
+    loop._entry_fills["TEST"] = Decimal("100")
+    with pytest.raises(ValueError, match="reversal limit"):
+        loop._submit_execution_order("TEST", OrderSide.SELL, 1, OrderType.LIMIT,
+                                     LoopSummary(), trading_session="CORE", limit_price=99.9)
+    assert not broker.orders
+
+
+@pytest.mark.parametrize("failure", [
+    TimeoutError("response lost"),
+    RuntimeError("HTTP Status: 503"),
+    RuntimeError("HTTP Status: 503, Code: OPENAPI_SERVICE_UNAVAILABLE"),
+    RuntimeError("HTTP Status: 417, Code: OPENAPI_NO_BORROW"),
+])
+def test_uncertain_or_unrelated_rejection_never_creates_fallback_order(failure):
+    class Failing(PaperBroker):
+        def submit_order(self, *args, **kwargs):
+            attempts.append(args)
+            raise failure
+
+    attempts = []
+    loop = MonitorLoop(Failing(1000), BotConfig(daily_peak_mode=True), now_provider=_now)
+    with pytest.raises(type(failure)):
+        loop._submit_execution_order("TEST", OrderSide.BUY, 1, OrderType.MARKET,
+                                     LoopSummary(), trading_session="CORE")
+    assert len(attempts) == 1
+
+
+def test_uncertain_submission_blocks_later_cycles_and_restart(tmp_path):
+    class LostResponse(PaperBroker):
+        def submit_order(self, *args, **kwargs):
+            raise TimeoutError("acceptance unknown")
+
+    broker = LostResponse(1000)
+    ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
+    config = BotConfig(daily_peak_mode=True)
+    loop = MonitorLoop(broker, config, performance_store=ledger, now_provider=_now)
+    with pytest.raises(TimeoutError):
+        loop._submit_execution_order("TEST", OrderSide.BUY, 1, OrderType.MARKET,
+                                     LoopSummary(), trading_session="CORE")
+    scans = []
+    restored = MonitorLoop(broker, config, now_provider=_now, allow_entries=True,
+                           performance_store=EquityPerformanceStore(ledger.path, "account"),
+                           snapshot_provider=lambda: scans.append(True) or [])
+    summary = restored.run_once()
+    assert not scans
+    assert not summary.entries
+    assert summary.events[-1].kind == "order_submission_uncertain"
+
+
+def test_extended_allocation_uses_current_power_not_original_budget(tmp_path):
+    from god_help_tradebot.screen import MarketSnapshot, RankedCandidate, ProfiledCandidate
+
+    broker = PaperBroker(1000)
+    broker.get_buying_power = lambda: broker.cash
+    quote = Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"))
+    broker.last_quotes["TEST"] = quote
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True, full_account_allocation=True),
+                       performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "account"),
+                       now_provider=lambda: _now().replace(hour=4), allow_entries=True,
+                       snapshot_provider=lambda: [])
+    summary = LoopSummary()
+    snapshot = MarketSnapshot("TEST", 10, 2, 100000, 100000, 10, 10, 10, 10)
+    loop._enter((ProfiledCandidate(RankedCandidate(snapshot, 0.9), "momentum"), False), summary)
+    assert summary.entries[0].order_type is OrderType.LIMIT
+    assert summary.entries[0].quantity == 99  # full $1,000 / buffered $10.05
+    assert summary.entries[0].quantity * summary.entries[0].limit_price <= 1000
+    broker.process_quote(quote)
+    broker.cash += Decimal("50")  # newly available broker buying power
+    for _ in range(4):
+        loop.run_once(summary)
+        broker.process_quote(quote)
+    loop.run_once(summary)
+    assert broker.cash == 0
+    assert broker.positions["TEST"].quantity == 105
+    assert len(loop.performance_store.data["active"]) == 1
+
+
+def test_limit_cancel_partial_fill_race_only_replaces_remaining(tmp_path, monkeypatch):
+    broker = PaperBroker(1000)
+    broker.get_buying_power = lambda: broker.cash
+    broker.last_quotes["TEST"] = Quote("TEST", Decimal("99"), Decimal("100"), Decimal("100"))
+    ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), performance_store=ledger,
+                       now_provider=lambda: _now().replace(hour=4))
+    order = broker.submit_order("TEST", OrderSide.BUY, 3, OrderType.LIMIT, limit_price=100)
+    ledger.track_order(order, "ENTRY")
+    loop._entry_order_ids.add(order.order_id)
+    cancel = broker.cancel_order
+
+    def partial_then_cancel(order_id):
+        order.filled_quantity = 1
+        order.fill_price = Decimal("100")
+        broker.positions["TEST"] = Position(1, Decimal("100"))
+        broker.cash -= 100
+        return cancel(order_id)
+
+    monkeypatch.setattr(broker, "cancel_order", partial_then_cancel)
+    summary = LoopSummary()
+    loop._chase_limit_entry({}, order, summary)
+    assert summary.entries[0].quantity == 2
+    assert ledger.data["active"]["TEST"]["entry_quantity"] == 1
+    assert order.status is OrderStatus.CANCELED
+
+
+def test_deadline_limit_exit_retries_partial_remainder_and_stops_after_close(tmp_path):
+    broker = PaperBroker(1000)
+    broker.positions["TEST"] = Position(10, Decimal("100"))
+    broker.last_quotes["TEST"] = Quote("TEST", Decimal("80"), Decimal("80"), Decimal("80"))
+    now = [datetime(2026, 11, 30, 19, 59, tzinfo=EASTERN)]
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True, exit_chase_polls=1),
+                       now_provider=lambda: now[0], state_store=StateStore(tmp_path / "state.json"))
+    summary = LoopSummary()
+    loop._maybe_flatten(broker.positions, summary)
+    old = summary.exits[0]
+    old.filled_quantity = 3
+    old.fill_price = Decimal("80")
+    broker.positions["TEST"].quantity = 7
+    broker.last_quotes["TEST"] = Quote("TEST", Decimal("79"), Decimal("79"), Decimal("79"))
+    loop._watchdog_pending_exits(summary, broker.positions)
+    assert old.status is OrderStatus.CANCELED
+    assert summary.exits[-1].quantity == 7
+    assert summary.exits[-1].order_type is OrderType.LIMIT
+    assert summary.exits[-1].limit_price == Decimal("78.60")
+    now[0] += timedelta(minutes=1)
+    loop._watchdog_pending_exits(summary, broker.positions)
+    assert len(summary.exits) == 2
+    assert summary.exits[-1].status is OrderStatus.CANCELED
+    assert loop.exit_plans["TEST"].liquidation_requested
+
+
+@pytest.mark.parametrize("timestamp", ["2026-11-30T15:59", "2026-11-27T12:59"])
+def test_short_liquidation_uses_last_supported_core_minute(timestamp):
+    now = datetime.fromisoformat(timestamp).replace(tzinfo=EASTERN)
+    broker = PaperBroker(1000)
+    broker.positions["TEST"] = Position(-2, Decimal("100"))
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), now_provider=lambda: now,
+                       exit_plans={"TEST": ExitPlan("TEST", 2, Decimal("70"), Decimal("110"), "short")})
+    summary = LoopSummary()
+    loop._maybe_flatten(broker.positions, summary)
+    assert summary.exits[0].side is OrderSide.BUY
+    assert summary.exits[0].order_type is OrderType.MARKET

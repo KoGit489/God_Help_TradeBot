@@ -1,9 +1,9 @@
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 from .broker import US_STOCK_CATEGORY, is_rate_limit_error
-from .schedule import EASTERN, trading_period_day, trading_period_start
+from .schedule import EASTERN, last_trading_minute, trading_period_start
 
 
 def market_time(value: Any) -> datetime | None:
@@ -62,19 +62,21 @@ def orderflow_score(broker: Any, symbol: str, now: datetime | None = None) -> fl
 
 
 def full_day_extremes(broker: Any, symbol: str, day: date) -> tuple[Decimal, Decimal] | None:
-    """Validated period extrema, including Sunday from 20:00 for Monday."""
+    """Validated extrema for the tradable 04:00-to-extended-close window."""
     from .patterns import bars_from_response
 
-    day = trading_period_day(day)
+    deadline = last_trading_minute(day)
+    if deadline is None:
+        return None
     start = trading_period_start(day)
-    end = datetime.combine(day + timedelta(days=1), time(), EASTERN)
+    end = deadline + timedelta(minutes=1)
     cursor = int(end.timestamp() * 1000) - 1
     valid = {}
     covered = False
     for _ in range(4):
         response = broker.session.data_client.market_data.get_batch_history_bar(
             [symbol], US_STOCK_CATEGORY, "M5", count=1200, real_time_required=True,
-            trading_sessions=["PRE", "RTH", "ATH", "OVN"], end_time=cursor,
+            trading_sessions=["PRE", "RTH", "ATH"], end_time=cursor,
         )
         if response.status_code != 200:
             if response.status_code == 429:

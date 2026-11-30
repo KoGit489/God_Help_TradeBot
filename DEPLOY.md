@@ -40,41 +40,49 @@ The installed `god-help-tradebot` command now enables `daily_peak_mode`.
 Direct library callers retain the legacy brackets unless they explicitly
 enable this mode. Backtests retain their selected configuration.
 
-- Periods use America/New_York, including DST. When Monday is a trading
-  day, scanning opens Sunday at 20:00 and Sunday night belongs to Monday's
-  period, ending Monday at 23:59 (or its earlier calendar deadline).
-  There is no forced Sunday 23:59 exit or Monday midnight reset.
-  Other days start at midnight. Starting mid-period scans immediately,
-  subject to session availability and entry gates. The liquidation deadline
-  is the last tradable minute of the period's final day, derived yearly from
-  the exchange calendar (plus `exchange_calendar.json` overrides): 23:59 when
-  overnight trading continues into a next-day session; 19:59 on normal Fridays
-  or when the next day is a weekend or holiday; 16:59 on early-close days with
-  a 1:00 p.m. close, whose late
-  session ends at 5:00 p.m. No new entry is allowed at or after it. A Monday
-  holiday does not create a Sunday overnight session.
-- `max_trades_per_day` defaults to 1 per trading period: Sunday 20:00
-  through Monday shares one entry allowance, main and fallback combined.
+- Periods use America/New_York, including DST: 04:00 through 20:00 on
+  market days only. There are no Sunday-night or overnight orders.
+  Starting before 04:00 waits for the window; starting within it scans
+  immediately, subject to entry gates. Long liquidation begins at 19:59
+  regardless of profit. Calendar early-close days end extended trading
+  at 17:00, so their deadline is 16:59. Weekends, holidays and
+  `exchange_calendar.json` closure overrides remain respected.
+  No new entry is allowed at or after the deadline.
+- `max_trades_per_day` defaults to 1 per Eastern trading date,
+  main and fallback combined.
   Closing early does not grant another entry that period. The ledger count
   survives restarts; one position at a time and pending-order reconciliation
   still apply. Allocation chunks remain one trade. A value of 0 disables
   the period cap. Exit management, completion logging, and reviews continue
   after the cap is reached.
+  A carried trade closed today also consumes today's allowance, preventing
+  a second ticker after recovery. Old Sunday positions are overdue under
+  the new policy and begin liquidation at the next supported session.
 - Every losing completed trade tightens entry gates one bounded step
   (relative volume, required signals, spread, confirmation score). These
   `loss_adaptive` gates persist across restarts and review resets, never
   loosen exits, and pause new entries once every gate is at its limit.
-- Eligible long stocks can use pre-market, after-hours, and overnight
+- Eligible long stocks can use pre-market, regular hours, and after-hours
   sessions. Weekends, holidays, unavailable sessions, short borrow, and
   symbol eligibility remain broker restrictions. Short entries/covers
-  remain CORE-only; outside-hours short support is not assumed.
-- Regular-hours orders are market orders. CORE discovery can use screened
+  remain CORE-only; their liquidation deadline is one minute before the
+  calendar's regular close (normally 15:59, early-close days 12:59).
+- Regular-hours orders prefer market orders. A definite rejection stating
+  that the order type is unsupported, or market buying power insufficient,
+  falls back to a freshly priced limit. Other rejections are not blindly retried.
+  CORE discovery can use screened
   prices without quote data, with unknown liquidity penalized in ranking.
   Outside-hours orders are
-  marketable limits with a 0.5% quote buffer and confirmed-cancel chasing,
-  capped at another 0.5% from the original limit. Partial fills, fresh
+  marketable limits with a 0.5% quote buffer and confirmed-cancel chasing.
+  Replacements follow fresh quotes rather than abandoning the ticker when
+  its original price cap is crossed. The buffer is per replacement, not a
+  cumulative slippage guarantee. Partial fills, fresh
   buying power, and recovery IDs are checked before replacements.
   A fill is never guaranteed; outside-hours pricing still requires executable quotes.
+  Cancellation races block replacements until reconciled. An uncertain
+  submission (such as a timeout) persists `submission_uncertain` in the
+  account ledger and blocks further automated orders across restarts;
+  inspect broker orders/fills and reconcile before manually clearing it.
 - Fixed 30% take-profit and 10% stop-loss execution is disabled in this
   mode. Their legacy configuration values remain only sizing inputs.
   Favorable quote extremes persist across restarts. Two adverse samples
@@ -91,11 +99,9 @@ enable this mode. Backtests retain their selected configuration.
   seconds apart, or the user's faster interval. Opposing confirmation
   is cached for 30 seconds; discovery remains bounded at 60 seconds.
   API errors and rate-limit backoff override these intervals.
-- Half the gross realized profit of each newly completed profitable
-  trade is reserved in the ledger. Later losses do not release it.
-  The cumulative reserve is subtracted from broker buying power, floored
-  at zero, BEFORE existing sizing caps, account percentage, 2% headroom,
-  and quantity limits. This is a sizing reserve, not a funds withdrawal.
+- All broker-reported available buying power is eligible, including profits.
+  No half-profit reserve accrues. An existing reserve is released on startup,
+  with a `profit_reserve_released` log; execution and review history is retained.
 
 ### Three Fresh Reviews
 
@@ -117,7 +123,7 @@ and independent batches of five. A hit means the average exit fill is
 within 1% of the full Eastern period's high (long) or low (short). Grading
 waits until midnight after the CLOSED trade's period ends and pages timestamped
 M5 bars backward through the period's boundary (at most four 1,200-bar pages).
-Monday's range includes Sunday from 20:00, even if the trade closed Sunday.
+The range is 04:00 through that date's extended close, not overnight prices.
 The fill must be consistent with the period's range.
 It grades traded bars rather than requiring activity in every
 five-minute slot. Zero-volume slots do not create extrema. Empty/non-progressing,
@@ -146,15 +152,22 @@ screening scores rather than price or profile priority. Affordability, quote,
 confirmation, and tape checks still apply. The inverse fallback keeps targeting
 the weakest eligible read; its strategy is unchanged.
 
-Full allocation means all deployable buying power AFTER the profit reserve and
-required headroom, not literally every account cent. The ledger persists one
+Full allocation uses current broker buying power without a profit reserve
+or a fixed initial campaign budget. The ledger persists one
 allocation campaign per selected ticker. It sends at most 199,999 shares per
 order, waits for priced fills and matching broker positions, refreshes buying
 power, and submits the next capped chunk or the exact affordable whole-share
-remainder. It cannot spend fractional-share dust or the required reserve.
+remainder. Limit sizing uses 100% of buying power at the limit price.
+Market orders retain the broker's 2% headroom on each submission; subsequent
+chunks consume the remainder. When headroom prevents the last affordable
+share, a limit order is used, at the executable ask if the normal buffer
+would make it unaffordable. Whole-share dust, fees, broker restrictions and
+unavailable liquidity can prevent literal zero cash. Buying power is not
+the same as cash balance, particularly in a margin account.
 Partial canceled/unpriced fills, exits, deadlines and reconciliation pauses
 stop or suspend further allocation. Each liquidation order is also capped;
 all chunks remain one ledger trade until matched exits and flatness.
+Shorts retain existing borrow/margin eligibility checks.
 
 ### Approved Research Policy
 
@@ -168,6 +181,11 @@ Bar-feature export releases cached inputs between symbols, and replay overlays
 stream the feature archive, retaining only the latest nonfuture feature within
 five minutes of each requested observation. An empty replay does not load that
 archive. These memory improvements do not relax data-quality or promotion requirements.
+
+Execution-rule fingerprints distinguish the new hours, sizing and retries.
+Old pending research candidates are archived and cannot reuse previously
+tested holdout periods. New promotions require evidence under the new rules;
+existing account reviews, loss refinements and execution histories remain.
 
 The approved, fixed policy permits ONLY:
 
@@ -436,8 +454,8 @@ places no orders, and prints only the last four characters of each account:
 ```
 
 At startup the log also records `[account_ready]` (masked account, type, required
-suffix) and `[account_buying_power]` (live buying power after the protected
-profit reserve). Buying power is re-read from Webull before every scan and every
+suffix) and `[account_buying_power]` (live buying power, with no profit
+reserve). Buying power is re-read from Webull before every scan and every
 follow-up order chunk; it is never cached.
 
 ## 5. Run it
@@ -482,6 +500,56 @@ systemctl daemon-reload
 systemctl enable --now tradebot
 journalctl -u tradebot -f     # watch logs live
 ```
+
+### Safe updates and fresh operational logs
+
+Stop the service before replacing installed code or rotating files. Back up
+the account ledger, exit plans, configuration and learning state first.
+Never delete `equity_performance.json`, `bot_state.json`, `study_state.json`,
+recorded `data/`, or `research/` to clear logs. Unknown orders, a reconciliation
+pause or an overdue position must be resolved rather than hidden by a reset.
+
+On the VPS, after pushing the tested commit to GitHub:
+
+```bash
+set -e
+cd /root/God_Help_TradeBot
+git fetch origin main
+git merge --ff-only origin/main
+systemctl stop tradebot
+umask 077
+backup="/root/tradebot-backups/$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$backup"
+for f in equity_performance.json bot_state.json study_state.json bot_config.json; do
+  if [ -f "$f" ]; then cp -p -- "$f" "$backup/"; fi
+done
+.venv/bin/python -m pip install .
+# Clear only known operational log files and their rotations, after backing up.
+find . -maxdepth 1 -type f \( -name 'bot.log' -o -name 'bot.log.[0-9]*' \
+  -o -name 'trade_accuracy.log' -o -name 'trade_accuracy.log.[0-9]*' \
+  -o -name 'main_peak.log' -o -name 'main_peak.log.[0-9]*' \
+  -o -name 'fallback_peak.log' -o -name 'fallback_peak.log.[0-9]*' \
+  -o -name 'webull_data_sdk.log*' -o -name 'webull_trade_sdk.log*' \) \
+  -exec cp -p -- {} "$backup/" \; -exec truncate -s 0 -- {} \;
+if [ -f research/worker.log ]; then
+  cp -p research/worker.log "$backup/research-worker.log"
+  truncate -s 0 research/worker.log
+fi
+systemctl start tradebot
+sleep 5
+systemctl show tradebot --no-pager -p ActiveState -p MainPID -p NRestarts
+invocation="$(systemctl show tradebot --no-pager -p InvocationID --value)"
+journalctl --no-pager "_SYSTEMD_INVOCATION_ID=$invocation"
+```
+
+Review the fresh startup lines for `account_ready`, `daily_peak_mode`,
+`account_buying_power` and any errors. Do not print the service environment:
+it contains credentials. Systemd's journal is shared with other services;
+do **not** use a global journal vacuum to clear only bot logs. The invocation
+filter above shows just the fresh run without deleting unrelated history.
+Starting the service before 04:00 on November 30, 2026 arms it for that morning;
+it scans when the window opens, but entries and fills still require valid data,
+eligibility and strategy gates.
 
 ## Safety notes
 
@@ -601,7 +669,7 @@ bounded discovery scanner is not an exhaustive scan of every US stock.
 
 The bot reports buying power at startup as `[account_buying_power]`, refreshes
 it before each new candidate scan and selection, and again before entry. It
-uses 98% of it for sizing, rounds down to whole shares, and retains the 199,999
+uses 98% for legacy market-order sizing, rounds down to whole shares, and retains the 199,999
 share limit. Long sizing uses the latest ask; short sizing uses the latest bid.
 Missing or nonpositive buying power blocks entries, with no fixed-budget fallback.
 Zero buying power is preserved; account equity is never substituted for missing
@@ -610,6 +678,8 @@ Missing funds block entry scans without disabling existing-position exit managem
 Whole shares, the share cap, market-price changes, and broker margin rules can
 leave funds unused or cause rejection. Margin buying power may include leverage;
 it is not the cash balance or equity. Full-budget sizing is highly concentrated.
+The installed command's full-allocation mode instead continues with follow-up
+chunks and a limit-order remainder, as described above.
 
 Fallback retains its existing relaxed filters and first-hour/tape protections.
 With `paradox_fallback` enabled, the weakest eligible screen score takes

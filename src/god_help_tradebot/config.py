@@ -41,8 +41,7 @@ class BotConfig:
     require_double_confirmation: bool = True
     # Coil-not-spike: momentum entries already up more than this are too late.
     momentum_max_change_percent: float = 20.0
-    # Legacy entry settings retained for config compatibility; market-only
-    # execution no longer uses a limit price or entry chase delay.
+    # Limit entries are canceled and repriced after this many polls.
     entry_limit_spread_fraction: float = 0.25
     entry_chase_polls: int = 2
     # Exit watchdog: an unfilled exit order is chased aggressively after this
@@ -72,7 +71,7 @@ class BotConfig:
     trade_review_enabled: bool = True
     daily_peak_mode: bool = False
     # Peak-mode entry cap per Eastern period, main and fallback combined.
-    # Sunday night shares Monday's cap; other days reset at midnight. 0 disables.
+    # Entries run 04:00 to the calendar cutoff; 0 disables the daily cap.
     max_trades_per_day: int = 1
     peak_reversal_percent: float = 1.0
     peak_review_tolerance_percent: float = 1.0

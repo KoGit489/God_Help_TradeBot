@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from decimal import Decimal, ROUND_DOWN
 
 from .config import BotConfig
+from .paper import OrderType
 
 # Webull platform rules: market orders need buying power 2% above the estimated
 # cost during regular hours, and a single order must stay below 200,000 shares.
@@ -9,10 +10,12 @@ MARKET_ORDER_HEADROOM = Decimal("0.98")
 MAX_ORDER_QUANTITY = 199_999
 
 
-def allocation_quantity(buying_power: Decimal, price: Decimal, remaining_budget: Decimal) -> int:
+def allocation_quantity(buying_power: Decimal, price: Decimal, remaining_budget: Decimal,
+                        order_type: OrderType = OrderType.MARKET) -> int:
     if any(not value.is_finite() for value in (buying_power, price, remaining_budget)) or price <= 0:
         raise ValueError("allocation requires finite buying power, budget and a positive price")
-    budget = max(Decimal("0"), min(remaining_budget, buying_power * MARKET_ORDER_HEADROOM))
+    headroom = MARKET_ORDER_HEADROOM if order_type is OrderType.MARKET else Decimal("1")
+    budget = max(Decimal("0"), min(remaining_budget, buying_power * headroom))
     return min(MAX_ORDER_QUANTITY, int(budget / price))
 
 
@@ -30,9 +33,11 @@ def build_trade_plan(
     stop_price: float,
     config: BotConfig,
     account_value: float | None = None,
+    order_type: OrderType = OrderType.MARKET,
 ) -> TradePlan:
     entry = Decimal(str(entry_price))
     stop = Decimal(str(stop_price))
+    headroom = MARKET_ORDER_HEADROOM if order_type is OrderType.MARKET else Decimal("1")
     if not config.accepts_price(float(entry)) or not stop.is_finite() or stop <= 0:
         raise ValueError("entry must meet the minimum price and price limit; prices must be positive")
     if stop >= entry:
@@ -48,7 +53,7 @@ def build_trade_plan(
         max_value = (
             Decimal(str(account_value))
             * Decimal("1" if config.account_price_priority or config.full_account_allocation else str(config.position_pct_of_account))
-            * MARKET_ORDER_HEADROOM
+            * headroom
         )
         quantity = int((max_value / entry).to_integral_value(rounding=ROUND_DOWN))
     else:
@@ -60,8 +65,8 @@ def build_trade_plan(
         quantity = min(quantity_by_risk, quantity_by_value)
     if config.daily_peak_mode:
         if account_value is None or not Decimal(str(account_value)).is_finite() or account_value <= 0:
-            raise ValueError("daily peak sizing requires current reserve-adjusted buying power")
-        quantity = min(quantity, int(Decimal(str(account_value)) * MARKET_ORDER_HEADROOM / entry))
+            raise ValueError("daily peak sizing requires current buying power")
+        quantity = min(quantity, int(Decimal(str(account_value)) * headroom / entry))
     quantity = min(quantity, MAX_ORDER_QUANTITY)
     if quantity < 1:
         raise ValueError("configured limits do not allow one share at this stop distance")
@@ -77,10 +82,12 @@ def build_short_plan(
     stop_price: float,
     config: BotConfig,
     account_value: float | None = None,
+    order_type: OrderType = OrderType.MARKET,
 ) -> TradePlan:
     """Short-side plan: stop sits ABOVE entry, target BELOW. Flipped long math."""
     entry = Decimal(str(entry_price))
     stop = Decimal(str(stop_price))
+    headroom = MARKET_ORDER_HEADROOM if order_type is OrderType.MARKET else Decimal("1")
     if not config.accepts_price(float(entry)) or not stop.is_finite() or stop <= 0:
         raise ValueError("entry must meet the minimum price and price limit; prices must be positive")
     if stop <= entry:
@@ -94,7 +101,7 @@ def build_short_plan(
         max_value = (
             Decimal(str(account_value))
             * Decimal("1" if config.account_price_priority or config.full_account_allocation else str(config.position_pct_of_account))
-            * MARKET_ORDER_HEADROOM
+            * headroom
         )
         quantity = int((max_value / entry).to_integral_value(rounding=ROUND_DOWN))
     else:
@@ -106,8 +113,8 @@ def build_short_plan(
         quantity = min(quantity_by_risk, quantity_by_value)
     if config.daily_peak_mode:
         if account_value is None or not Decimal(str(account_value)).is_finite() or account_value <= 0:
-            raise ValueError("daily peak sizing requires current reserve-adjusted buying power")
-        quantity = min(quantity, int(Decimal(str(account_value)) * MARKET_ORDER_HEADROOM / entry))
+            raise ValueError("daily peak sizing requires current buying power")
+        quantity = min(quantity, int(Decimal(str(account_value)) * headroom / entry))
     quantity = min(quantity, MAX_ORDER_QUANTITY)
     if quantity < 1:
         raise ValueError("configured limits do not allow one share at this stop distance")

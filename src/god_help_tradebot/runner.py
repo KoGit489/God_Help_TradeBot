@@ -153,8 +153,9 @@ def run_bot(
             handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
             review_logger.addHandler(handler)
             review_loggers[channel] = review_logger
-        logger.warning("[daily_peak_mode] sandbox only; no fixed TP/SL; Sunday 20:00 through Monday is one Eastern trading period; "
-                       "deadline = last tradable minute of the period per exchange calendar, overrides losses; "
+        logger.warning("[daily_peak_mode] sandbox only; no fixed TP/SL; 04:00-20:00 Eastern on market days; "
+                       "deadline = 19:59 Eastern (16:59 on early-close days), overrides losses; "
+                       "shorts exit one minute before CORE closes; no overnight entries; "
                        "unsupported sessions defer exits; exact peaks and fills are not guaranteed")
 
     loop = MonitorLoop(
@@ -198,9 +199,8 @@ def run_bot(
     if config.account_price_priority or config.full_account_allocation:
         buying_power = loop._account_value()
         if buying_power is not None and Decimal(str(buying_power)).is_finite() and buying_power >= 0:
-            reserve = performance_store.data["profit_reserve_usd"] if performance_store is not None and config.daily_peak_mode else "0.00"
-            logger.info("[account_buying_power] sandbox: startup buying power $%.2f (after $%s protected profit reserve)",
-                        buying_power, reserve)
+            logger.info("[account_buying_power] sandbox: startup buying power $%.2f (no profit reserve; full allocation in whole-share chunks)",
+                        buying_power)
         else:
             logger.warning("[account_buying_power] sandbox: startup buying power unavailable; entry scans blocked until it recovers")
 
