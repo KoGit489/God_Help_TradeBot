@@ -222,6 +222,8 @@ def run_bot(
     seen_events = 0
     halted_on_errors = False
     try:
+        if use_events:
+            loop.start_event_stream()
         while max_polls is None or summary.polls < max_polls:
             if stop_requested["flag"] or (stop_flag and stop_flag()):
                 logger.info("stopping after %s polls", summary.polls)
@@ -254,8 +256,13 @@ def run_bot(
             backoff = (loop._consecutive_errors or getattr(loop, "_rate_limit_backoff_active", False)
                        or getattr(loop, "_service_unavailable_backoff_active", False))
             interval = min(poll_seconds, 5.0) if config.daily_peak_mode and (loop.exit_plans or loop._pending_limit) else poll_seconds
-            time.sleep(loop.error_backoff_seconds if backoff else interval)
+            if use_events and not backoff:
+                loop.wait_for_poll(interval)
+            else:
+                time.sleep(loop.error_backoff_seconds if backoff else interval)
     finally:
+        if use_events:
+            loop.stop_event_stream()
         if research_worker is not None:
             research_worker.close()
         for sig, handler in previous_handlers.items():

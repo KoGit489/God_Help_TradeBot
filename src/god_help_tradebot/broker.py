@@ -105,6 +105,7 @@ WEBULL_STATUS_MAP = {
     "CANCELLED": OrderStatus.CANCELED,
     "CANCELED": OrderStatus.CANCELED,
     "REJECTED": OrderStatus.CANCELED,
+    "FAILED": OrderStatus.CANCELED,
     "EXPIRED": OrderStatus.CANCELED,
 }
 
@@ -659,18 +660,25 @@ class WebullSandboxBroker:
         return order
 
     def get_buying_power(self) -> Decimal | None:
-        """Current cash buying power for the sandbox account, if available."""
+        """Current broker-reported buying power, never cash or account equity."""
         self._require_session()
         response = self.session.trade_client.account_v2.get_account_balance(self._resolve_account_id())
+        if getattr(response, "status_code", 200) != 200:
+            raise RuntimeError(f"Webull balance request failed; HTTP Status: {response.status_code}")
         payload = response.json()
         if not isinstance(payload, dict):
             return None
         assets = payload.get("account_currency_assets", [])
-        record = assets[0] if assets and isinstance(assets[0], dict) else payload
-        value = record.get("buying_power")
-        if value in (None, ""):
-            value = record.get("cash_balance")
-        return Decimal(str(value)) if value not in (None, "") else None
+        if "account_currency_assets" in payload:
+            if not isinstance(assets, list):
+                raise ValueError("Invalid Webull currency assets")
+            usd = [item for item in assets if isinstance(item, dict) and
+                   (item.get("currency") == "USD" or (len(assets) == 1 and "currency" not in item))]
+            if len(usd) != 1:
+                return None
+            payload = usd[0]
+        value = _optional_decimal_field(payload, "buying_power")
+        return value if value is not None and value.is_finite() else None
 
     def get_order_status(self, client_order_id: str) -> dict[str, Any] | None:
         """Fetch one sandbox order's live status record by client_order_id."""
@@ -678,9 +686,18 @@ class WebullSandboxBroker:
         response = self.session.trade_client.order_v3.get_order_detail(
             self._resolve_account_id(), client_order_id
         )
+        if response.status_code != 200:
+            raise RuntimeError(f"Webull order detail failed; HTTP Status: {response.status_code}")
         payload = response.json()
-        orders = payload.get("orders", []) if isinstance(payload, dict) else []
-        return orders[0] if orders else None
+        orders = payload.get("orders") if isinstance(payload, dict) else None
+        if not isinstance(orders, list):
+            raise RuntimeError("Invalid Webull order detail; reconciliation required")
+        if not orders:
+            return None
+        matching = [item for item in orders if isinstance(item, dict) and item.get("client_order_id") == client_order_id]
+        if len(matching) != 1:
+            raise RuntimeError("Webull order detail ID mismatch; reconciliation required")
+        return matching[0]
 
     def sync_orders(self) -> None:
         """Refresh orders and recover missing completed fill prices from history."""
@@ -729,9 +746,7 @@ class WebullSandboxBroker:
         collect(history)
         for order in orders:
             for record in matching.get(order.client_order_id, []):
-                if str(record.get("status", "")).upper() not in (
-                    "FILLED", "PARTIAL_FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED",
-                ):
+                if str(record.get("status", "")).upper() not in (*WEBULL_STATUS_MAP, "PARTIAL_FILLED"):
                     continue
                 symbol = record.get("symbol")
                 if symbol and str(symbol).upper() != order.symbol.upper():
@@ -751,7 +766,8 @@ class WebullSandboxBroker:
         mapped = WEBULL_STATUS_MAP.get(str(record.get("status", "")).upper())
         filled = _decimal_field(record, "filled_quantity", "filled_qty",
                                 default=Decimal(order.quantity if mapped is OrderStatus.FILLED else order.filled_quantity))
-        if not filled.is_finite() or filled != int(filled) or not order.filled_quantity <= filled <= order.quantity:
+        if (not filled.is_finite() or filled != int(filled) or not order.filled_quantity <= filled <= order.quantity
+                or (mapped is OrderStatus.FILLED and filled != order.quantity)):
             raise RuntimeError("Invalid broker filled quantity; order reconciliation required")
         average = record.get("filled_avg_price") or record.get("avg_price") or record.get("filled_price")
         if average in (None, "") and filled > order.filled_quantity:

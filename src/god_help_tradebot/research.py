@@ -17,7 +17,7 @@ from .config import BotConfig
 
 BOUNDS = {"max_limit_slippage_percent": (0.1, 0.5), "entry_chase_polls": (1, 4), "exit_chase_polls": (1, 4)}
 MINIMUMS = {"training": 100, "validation": 50, "holdout": 30, "shadow": 30}
-EXECUTION_RULES = "eastern-0400-2000-full-buying-power-v1"
+EXECUTION_RULES = "eastern-0400-2000-full-buying-power-v2"
 POLICY = {"version": 1, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
           "minimum_trades": MINIMUMS, "requires_positive_net_pnl": True, "no_worse_drawdown": True,
           "execution_only": True, "requires_flat_promotion": True}
@@ -129,7 +129,8 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig) -> tuple[di
             values = [float(quote.get(key, 0)) for key in ("bid", "ask", "last")]
             if not all(math.isfinite(value) and value > 0 for value in values) or values[0] > values[1]:
                 reasons.append("invalid quote prices")
-            if quote.get("bid_volume") is not None and quote.get("ask_volume") is not None:
+            elif all(math.isfinite(size) and size >= 1 for size in
+                     (float(quote.get(key) or 0) for key in ("bid_volume", "ask_volume"))):
                 executable_quotes += 1
         for reports in step["confirmations"].values():
             for report in reports.values():

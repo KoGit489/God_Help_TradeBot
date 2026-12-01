@@ -112,8 +112,8 @@ def _holidays(year: int) -> set[date]:
     }
     if new_year is not None:
         holidays.add(new_year)
-    holidays.update(_load_override_calendar().get("closed_dates", set()))
     holidays.difference_update(_known_early_close_dates(year))
+    holidays.update(_load_override_calendar().get("closed_dates", set()))
     return {day for day in holidays if day.year == year}
 
 

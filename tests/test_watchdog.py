@@ -63,6 +63,18 @@ def test_fill_racing_cancel_blocks_replacement() -> None:
     assert result.events[-1].kind == "cancel_raced_fill"
 
 
+def test_failed_order_is_terminal_even_when_cancellation_is_requested():
+    broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
+    order = PaperOrder(1, "TEST", OrderSide.SELL, 10, OrderType.LIMIT, client_order_id="old")
+    broker._orders = {1: order}
+    broker.get_order_status = lambda client_id: {"status": "FAILED", "filled_quantity": "3", "filled_price": "10"}
+    broker.cancel_order = lambda order_id: (_ for _ in ()).throw(AssertionError("order already terminal"))
+    broker.sync_orders()
+    assert order.status is OrderStatus.CANCELED
+    assert MonitorLoop(broker)._cancel_confirmed(1, "TEST", LoopSummary())
+    assert order.filled_quantity == 3 and order.fill_price == Decimal("10")
+
+
 def test_failed_ghost_cancel_keeps_order_tracked() -> None:
     loop, broker = _loop_with_long_position()
     loop.run_once()

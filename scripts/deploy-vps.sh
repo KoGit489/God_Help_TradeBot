@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Run from the VPS checkout after fetching and verifying the release on origin/main.
+set -euo pipefail
+umask 077
+rev=${1:?Pass the full tested Git commit}
+[[ $rev =~ ^[0-9a-f]{40}$ && $(git rev-parse refs/remotes/origin/main) == "$rev" ]] ||
+  { echo "Refusing deployment: expected commit is not origin/main." >&2; exit 1; }
+cd "$(git rev-parse --show-toplevel)"
+[[ $(git branch --show-current) == main ]] && git merge-base --is-ancestor HEAD "$rev" &&
+  git diff --quiet && git diff --cached --quiet ||
+  { echo "VPS main must be clean and fast-forwardable. Nothing was stopped." >&2; exit 1; }
+
+py="$PWD/.venv/bin/python"
+preflight() {
+  "$py" - <<'PY'
+import json
+from datetime import datetime
+from pathlib import Path
+from god_help_tradebot.schedule import EASTERN, equity_order_session
+
+if equity_order_session(datetime.now(EASTERN)) != "CLOSED":
+    raise SystemExit("Deploy outside the trading window so position management is not interrupted.")
+state = json.loads(Path("equity_performance.json").read_text())
+if state["paused"] or state["active"] or state["orders"] or state.get("allocation") or state.get("submission_uncertain"):
+    raise SystemExit("Ledger is not clear. Reconcile in the sandbox before deploying; do not erase state.")
+PY
+}
+preflight
+mkdir -p "$HOME/tradebot-backups"
+release=$(mktemp -d "$HOME/tradebot-backups/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
+echo "Release files and state backup: $release"
+mkdir "$release/source" "$release/wheels"
+git archive "$rev" | tar -x -C "$release/source"
+"$py" -m pip wheel --no-deps --wheel-dir "$release/wheels" "$release/source"
+wheels=("$release"/wheels/*.whl)
+[[ ${#wheels[@]} == 1 && -f ${wheels[0]} ]]
+preflight
+was_active=false
+if systemctl is-active --quiet tradebot; then was_active=true; fi
+systemctl stop tradebot
+trap 'echo "Deployment interrupted after stop. Check tradebot status and the backup at $release; do not clear state." >&2' ERR
+if ! preflight; then
+  if $was_active; then systemctl start tradebot; fi
+  echo "Stopped before changing code or packages; previous service state restored." >&2
+  exit 1
+fi
+cp -p equity_performance.json "$release/"
+for file in bot_state.json bot_config.json study_state.json exchange_calendar.json; do
+  if [[ -f $file ]]; then cp -p "$file" "$release/"; fi
+done
+git merge --ff-only "$rev"
+"$py" -m pip install --no-deps --force-reinstall "${wheels[0]}"
+.venv/bin/god-help-tradebot --help >/dev/null
+systemctl start tradebot
+invocation=$(systemctl show tradebot --no-pager -p InvocationID --value)
+[[ -n $invocation ]]
+for attempt in {1..30}; do
+  systemctl is-active --quiet tradebot
+  [[ $(systemctl show tradebot --no-pager -p InvocationID --value) == "$invocation" ]]
+  logs=$(journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation" |
+    sed -nE '/\[(account_ready|account_buying_power|fallback_policy|daily_reviews_ready|trade_review_ready)\]/p')
+  if [[ $logs == *"[account_ready]"* && $logs == *"[fallback_policy]"* && $logs == *"paused=False"* ]] &&
+      grep -Eq 'startup buying power \$[0-9,.]*[1-9][0-9,.]* ' <<<"$logs"; then
+    printf '%s\n' "$logs"
+    printf 'Running commit %s\n' "$(git rev-parse HEAD)"
+    exit 0
+  fi
+  sleep 2
+done
+echo "Startup readiness not confirmed within 60 seconds. Inspect this invocation; do not assume trading is ready." >&2
+exit 1

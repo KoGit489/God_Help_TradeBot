@@ -96,3 +96,20 @@ def test_backtest_no_trades_when_nothing_qualifies(tmp_path) -> None:
 
     assert result.total_trades == 0
     assert result.win_rate == 0.0
+
+
+def test_full_allocation_backtest_counts_chunks_as_one_trade(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    timeline = _timeline_winning_long()
+    # Give the market headroom and the last whole-share order time to fill.
+    for step in timeline[:4]:
+        step["quotes"] = [_quote("GOW", 3, 3, 3)]
+    config = BotConfig(daily_peak_mode=True, full_account_allocation=True, allow_fallback=False)
+    for second in (0, 5):
+        timeline.append({"time": f"2026-10-07T19:59:{second:02d}-04:00",
+                         "quotes": [_quote("GOW", 4, 4, 4)]})
+    result = run_backtest(timeline, config, starting_cash=300)
+    assert result.total_trades == result.wins == 1
+    assert result.trades[0].quantity == 100
+    assert result.realized_pnl == 100
+    assert not list(tmp_path.iterdir())

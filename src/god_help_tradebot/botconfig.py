@@ -17,6 +17,7 @@ DEFAULT_CONFIG_FILE = Path("bot_config.json")
 
 # Keys in the JSON file that map onto BotConfig fields.
 _TUNABLES = {
+    "daily_peak_mode": lambda value: value if isinstance(value, bool) else str(value).strip().lower() in ("1", "true", "yes", "on"),
     "highest_score_priority": lambda value: value if isinstance(value, bool) else str(value).strip().lower() in ("1", "true", "yes", "on"),
     "full_account_allocation": lambda value: value if isinstance(value, bool) else str(value).strip().lower() in ("1", "true", "yes", "on"),
     "research_enabled": lambda value: value if isinstance(value, bool) else str(value).strip().lower() in ("1", "true", "yes", "on"),

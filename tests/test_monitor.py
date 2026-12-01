@@ -103,6 +103,7 @@ def test_account_outage_retries_with_reconciliation_before_polling():
     loop = MonitorLoop(broker, now_provider=_open_market_now, flatten_before_close=False)
     summary = loop.run_once()
     assert loop._account_recovery_required
+    assert summary.polls == 1
     assert loop._consecutive_errors == 0
     assert loop.error_backoff_seconds == 30
     assert broker.calls == ["positions"]

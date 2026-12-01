@@ -23,12 +23,15 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable
 
 from .config import BotConfig
 from .monitor import LoopSummary, MonitorLoop
 from .paper import OrderSide, OrderStatus, OrderType, PaperOrder, PaperBroker, Position, Quote
 from .screen import MarketSnapshot
+from .schedule import EASTERN, equity_order_session, extended_close, get_trading_session
+from .state import EquityPerformanceStore
 
 
 @dataclass(frozen=True)
@@ -73,6 +76,7 @@ def _snapshot_from(data: dict[str, Any]) -> MarketSnapshot:
         extended_price=float(data["extended_price"]) if data.get("extended_price") is not None else None,
         extended_change_ratio=float(data["extended_change_ratio"]) if data.get("extended_change_ratio") is not None else None,
         extended_volume=float(data["extended_volume"]) if data.get("extended_volume") is not None else None,
+        live_quote_available=data.get("live_quote_available", True) is True,
     )
 
 
@@ -120,66 +124,40 @@ def run_backtest(
     (filling resting orders), then runs one poll cycle.
     """
     config = config or BotConfig()
-    broker = PaperBroker(starting_cash)
-    state: dict[str, Any] = {"now": None}
-
-    loop = MonitorLoop(
-        broker,
-        config,
-        confirmation=confirmation,
-        now_provider=lambda: state["now"],
-        allow_entries=True,
-        allow_shorts=allow_shorts,
-        poll_seconds=0,
-        flatten_before_close=True,
-    )
-
     result = BacktestResult()
-    summary = LoopSummary()
-    entry_fills: dict[str, tuple[str, Decimal, int]] = {}
-    entry_order_ids: set[int] = set()
-    exit_order_ids: set[int] = set()
-
-    for step in timeline:
-        state["now"] = datetime.fromisoformat(str(step["time"]))
-
-        quotes = [q for q in (_quote_from(raw) for raw in step.get("quotes", []))]
-        snapshots = [_snapshot_from(raw) for raw in step.get("snapshots", [])]
-        loop.snapshot_provider = lambda s=snapshots: s
-
-        # Feed quotes so resting orders (entries, exits) fill like live trading.
-        for quote in quotes:
-            broker.process_quote(quote)
-
-        loop.run_once(summary)
-
-        # Record fills that happened by this step.
-        for order in broker.orders.values():
-            if order.status.value != "FILLED" or order.fill_price is None:
-                continue
-            if order.order_id in entry_order_ids or order.order_id in exit_order_ids:
-                continue
-            if order.side in (OrderSide.BUY, OrderSide.SHORT) and order.symbol not in entry_fills:
-                entry_fills[order.symbol] = (order.side.value, order.fill_price, order.quantity)
-                entry_order_ids.add(order.order_id)
-            elif order.symbol in entry_fills:
-                entry_side, entry_price, quantity = entry_fills.pop(order.symbol)
-                if entry_side == "BUY":
-                    pnl = (order.fill_price - entry_price) * quantity
-                    side = "long"
-                else:
-                    pnl = (entry_price - order.fill_price) * quantity
-                    side = "short"
-                result.trades.append(
-                    BacktestTrade(order.symbol, side, quantity, entry_price, order.fill_price, pnl)
-                )
-                result.total_trades += 1
-                result.realized_pnl += pnl
-                if pnl > 0:
-                    result.wins += 1
-                else:
-                    result.losses += 1
-                exit_order_ids.add(order.order_id)
+    if not timeline:
+        return result
+    broker = _ReplayBroker(starting_cash)
+    broker.now = datetime.fromisoformat(str(timeline[0]["time"]))
+    with TemporaryDirectory(prefix="tradebot-backtest-") as directory:
+        ledger = EquityPerformanceStore(Path(directory) / "execution.json", "offline")
+        managed = config.full_account_allocation or config.daily_peak_mode or config.trade_review_enabled
+        loop = MonitorLoop(broker, config, confirmation=confirmation, now_provider=lambda: broker.now,
+                           allow_entries=True, allow_shorts=allow_shorts, performance_store=ledger if managed else None)
+        for step in timeline:
+            broker.now = datetime.fromisoformat(str(step["time"]))
+            snapshots = [_snapshot_from(raw) for raw in step.get("snapshots", [])]
+            loop.snapshot_provider = lambda: snapshots
+            for raw in step.get("quotes", []):
+                fills = broker.process_quote(_quote_from(raw))
+                if not managed:  # Legacy study tallies executions without applying review gates.
+                    for order in fills:
+                        role = "ENTRY" if order.order_id in loop._entry_order_ids else "EXIT"
+                        ledger.record_fill(order, role, broker.now)
+            if not managed:
+                ledger.finalize(broker.get_positions(), broker.now, config, loop.min_confirmation_score)
+            summary = loop.run_once()
+            for event in summary.events:
+                if event.kind == "error":
+                    raise RuntimeError(f"backtest poll failed at {step['time']}: {event.detail}")
+        for trade in ledger.data["trades"]:
+            pnl = Decimal(trade["realized_pnl_usd"])
+            result.trades.append(BacktestTrade(trade["symbol"], trade["direction"], trade["entry_quantity"],
+                                               Decimal(trade["entry_average_price"]), Decimal(trade["exit_average_price"]), pnl))
+            result.total_trades += 1
+            result.realized_pnl += pnl
+            result.wins += int(pnl > 0)
+            result.losses += int(pnl < 0)
 
     return result
 
@@ -199,38 +177,73 @@ class ExecutionStress:
     borrow_daily_bps: float = 1.0
 
 
-class ResearchBroker(PaperBroker):
-    def __init__(self, starting_cash: float, stress: ExecutionStress) -> None:
+class _ReplayBroker(PaperBroker):
+    """Paper buying power and DAY order expiry on the simulated exchange clock."""
+
+    def __init__(self, starting_cash: float) -> None:
         super().__init__(starting_cash)
-        self.stress = stress
-        self.now: datetime | None = None
-        self.shortable: set[str] = set()
-        self.halted: set[str] = set()
-        self.sessions: dict[int, str] = {}
-        self.quote_times: dict[str, datetime] = {}
-        self.costs = Decimal("0")
-        self.order_attempts = 0
-        self.fill_events = 0
-        self.outage = False
+        self._now: datetime | None = None
+        self._expirations: dict[int, datetime] = {}
+
+    @property
+    def now(self) -> datetime:
+        if self._now is None:
+            raise ValueError("set a replay timestamp before using the broker")
+        return self._now
+
+    @now.setter
+    def now(self, when: datetime) -> None:
+        if when.tzinfo is None or (self._now is not None and when < self._now):
+            raise ValueError("replay timestamps must be timezone-aware and chronological")
+        self._now = when.astimezone(EASTERN)
+        for order_id, expiry in list(self._expirations.items()):
+            if self.now >= expiry:
+                self.cancel_order(order_id)
+            if self.orders[order_id].status is not OrderStatus.OPEN:
+                del self._expirations[order_id]
+
+    def submit_order(self, symbol: str, side: OrderSide, quantity: int, order_type: OrderType,
+                     *, trading_session: str = "CORE", **kwargs: Any) -> PaperOrder:
+        day = get_trading_session(self.now.date())
+        session = equity_order_session(self.now)
+        if day is None or session == "CLOSED" or trading_session not in ("CORE", "ALL") or (
+            trading_session == "CORE" and session != "CORE"
+        ):
+            raise RuntimeError("OPENAPI_SIM_REJECTION: unsupported execution session")
+        order = super().submit_order(symbol, side, quantity, order_type, trading_session=trading_session, **kwargs)
+        self._expirations[order.order_id] = (day.market_close if trading_session == "CORE" else
+                                              datetime.combine(day.session_date, extended_close(day), EASTERN))
+        return order
 
     def get_buying_power(self) -> Decimal:
         short_commitment = sum((abs(position.quantity) * position.average_price * 2
                                 for position in self.positions.values() if position.quantity < 0), Decimal("0"))
         return max(Decimal("0"), self.cash - short_commitment)
 
+
+class ResearchBroker(_ReplayBroker):
+    def __init__(self, starting_cash: float, stress: ExecutionStress) -> None:
+        super().__init__(starting_cash)
+        self.stress = stress
+        self.shortable: set[str] = set()
+        self.halted: set[str] = set()
+        self.quote_times: dict[str, datetime] = {}
+        self.costs = Decimal("0")
+        self.order_attempts = 0
+        self.fill_events = 0
+        self.outage = False
+
     def get_latest_quote(self, symbol: str) -> Quote | None:
         when = self.quote_times.get(symbol)
-        if self.outage or when is None or self.now is None or (self.now - when).total_seconds() > 30:
+        if self.outage or when is None or (self.now - when).total_seconds() > 30:
             return None
         return super().get_latest_quote(symbol)
 
     def submit_order(self, symbol: str, side: OrderSide, quantity: int, order_type: OrderType,
                      *, trading_session: str = "CORE", **kwargs: Any) -> PaperOrder:
-        from .schedule import equity_order_session
-
         self.order_attempts += 1
-        if self.now is None or equity_order_session(self.now) == "CLOSED" or quantity > 199999:
-            raise RuntimeError("OPENAPI_SIM_REJECTION: session or quantity unavailable")
+        if quantity > 199999:
+            raise RuntimeError("OPENAPI_SIM_REJECTION: quantity unavailable")
         if side is OrderSide.SHORT and (self.stress.disable_borrow or symbol not in self.shortable or trading_session != "CORE"):
             raise RuntimeError("OPENAPI_SIM_REJECTION: historical borrow unavailable")
         if trading_session != "CORE" and order_type is not OrderType.LIMIT:
@@ -239,12 +252,9 @@ class ResearchBroker(PaperBroker):
             raise RuntimeError("OPENAPI_SIM_REJECTION: modeled rejection")
         order = super().submit_order(symbol, side, quantity, order_type, trading_session=trading_session, **kwargs)
         order.client_order_id = f"simulation-{order.order_id}"
-        self.sessions[order.order_id] = trading_session
         return order
 
     def process_quote(self, quote: Quote) -> list[PaperOrder]:
-        from .schedule import equity_order_session
-
         if self.outage:
             return []
         self.last_quotes[quote.symbol] = quote
@@ -255,11 +265,6 @@ class ResearchBroker(PaperBroker):
         for order in list(self.orders.values()):
             if order.status is not OrderStatus.OPEN or order.symbol != quote.symbol:
                 continue
-            session = equity_order_session(self.now)
-            supported = self.sessions[order.order_id]
-            if (supported == "NIGHT" and session != "NIGHT") or (supported == "CORE" and session != "CORE") or (supported == "ALL" and session == "NIGHT"):
-                order.status = OrderStatus.CANCELED
-                continue
             price = self._fill_price(order, quote)
             if price is None:
                 continue
@@ -269,7 +274,7 @@ class ResearchBroker(PaperBroker):
                 continue
             remaining = order.quantity - order.filled_quantity
             depth = quote.ask_volume if order.side is OrderSide.BUY else quote.bid_volume
-            if depth is None or depth <= 0:
+            if depth is None or not depth.is_finite() or depth < 1:
                 continue
             quantity = min(remaining, max(1, int(remaining * self.stress.partial_fraction)), int(depth))
             if quantity < 1:
@@ -291,7 +296,6 @@ class ResearchBroker(PaperBroker):
 def run_research_backtest(timeline: list[dict[str, Any]], config: BotConfig, directory: Path,
                           stress: ExecutionStress | None = None, *, starting_cash: float = 100000) -> dict[str, Any]:
     from types import SimpleNamespace
-    from .state import EquityPerformanceStore
 
     directory.mkdir(parents=True, exist_ok=True)
     ledger = EquityPerformanceStore(directory / "execution.json", "isolated-research")
@@ -309,7 +313,8 @@ def run_research_backtest(timeline: list[dict[str, Any]], config: BotConfig, dir
         previous = when
     if not ordered:
         return {"trades": 0, "net_pnl": 0.0, "drawdown": 0.0, "loss_severity": 0.0,
-                "open_exposure": False, "errors": 0, "missing_signals": 0, "fill_events": 0}
+                "open_exposure": False, "errors": 0, "missing_signals": 0, "fill_events": 0,
+                "closed_drawdown": 0.0, "win_rate": 0.0, "fees": 0.0, "gross_pnl": 0.0, "trade_keys": []}
     broker.now = ordered[0][0]
     current_signals: dict[str, Any] = {}
     missing = 0
@@ -402,7 +407,7 @@ def run_research_backtest(timeline: list[dict[str, Any]], config: BotConfig, dir
         if peak_equity > 0:
             drawdown = max(drawdown, (peak_equity - equity) / peak_equity)
     gross = sum((Decimal(trade["realized_pnl_usd"]) for trade in ledger.data["trades"]), Decimal("0"))
-    losses = [Decimal(trade["realized_pnl_usd"]) / Decimal(trade["entry_notional"]) for trade in ledger.data["trades"]]
+    returns = [Decimal(trade["realized_pnl_usd"]) / Decimal(trade["entry_notional"]) for trade in ledger.data["trades"]]
     closed_equity = 1.0
     closed_peak = 1.0
     closed_drawdown = 0.0
@@ -413,8 +418,8 @@ def run_research_backtest(timeline: list[dict[str, Any]], config: BotConfig, dir
         closed_drawdown = max(closed_drawdown, (closed_peak - closed_equity) / closed_peak)
     return {"trades": len(ledger.data["trades"]), "net_pnl": float(gross - broker.costs + income), "drawdown": float(drawdown),
             "closed_drawdown": closed_drawdown,
-            "loss_severity": float(abs(min(losses, default=Decimal("0")))),
-            "win_rate": sum(trade["outcome"] == "win" for trade in ledger.data["trades"]) / len(losses) if losses else 0.0,
+            "loss_severity": float(max((-value for value in returns if value < 0), default=Decimal("0"))),
+            "win_rate": sum(trade["outcome"] == "win" for trade in ledger.data["trades"]) / len(returns) if returns else 0.0,
             "open_exposure": bool(ledger.data["active"] or ledger.data["orders"]),
             "errors": sum(event.kind == "error" for event in summary.events), "missing_signals": missing,
             "fill_events": broker.fill_events, "fees": float(broker.costs), "gross_pnl": float(gross),

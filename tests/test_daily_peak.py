@@ -861,12 +861,14 @@ def test_limit_cancel_partial_fill_race_only_replaces_remaining(tmp_path, monkey
         order.fill_price = Decimal("100")
         broker.positions["TEST"] = Position(1, Decimal("100"))
         broker.cash -= 100
+        broker.last_quotes["TEST"] = Quote("TEST", Decimal("104"), Decimal("105"), Decimal("105"))
         return cancel(order_id)
 
     monkeypatch.setattr(broker, "cancel_order", partial_then_cancel)
     summary = LoopSummary()
     loop._chase_limit_entry({}, order, summary)
     assert summary.entries[0].quantity == 2
+    assert summary.entries[0].limit_price == Decimal("105.53")
     assert ledger.data["active"]["TEST"]["entry_quantity"] == 1
     assert order.status is OrderStatus.CANCELED
 
@@ -908,3 +910,68 @@ def test_short_liquidation_uses_last_supported_core_minute(timestamp):
     loop._maybe_flatten(broker.positions, summary)
     assert summary.exits[0].side is OrderSide.BUY
     assert summary.exits[0].order_type is OrderType.MARKET
+
+
+@pytest.mark.parametrize("side,clock,entries,paused", [
+    (OrderSide.BUY, "04:15", False, False),
+    (OrderSide.BUY, "04:15", True, True),
+    (OrderSide.SHORT, "15:59", True, False),
+])
+def test_restored_entry_canceled_without_replacement(tmp_path, side, clock, entries, paused):
+    from god_help_tradebot.broker import WebullSandboxBroker
+
+    now = datetime.fromisoformat(f"2026-11-30T{clock}").replace(tzinfo=EASTERN)
+    ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
+    ledger.data["paused"] = paused
+    ledger.track_order(PaperOrder(1, "TEST", side, 5, OrderType.LIMIT,
+                                  limit_price=Decimal("10"), client_order_id="pending"), "ENTRY")
+    broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
+    broker._next_order_id, broker._orders, broker.session = 1, {}, None
+    status = {"status": "SUBMITTED"}
+    broker.get_order_status = lambda client_id: status
+    broker.cancel_order = lambda order_id: status.update(status="CANCELLED")
+    broker.get_positions = lambda: {}
+    broker.get_latest_quote = lambda symbol: Quote(symbol, Decimal("10"), Decimal("10"), Decimal("10"))
+    broker.get_buying_power = lambda: Decimal("100")
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True, entry_chase_polls=1),
+                       performance_store=EquityPerformanceStore(ledger.path, "account"),
+                       now_provider=lambda: now, allow_entries=entries, snapshot_provider=lambda: [])
+    result = loop.run_once()
+    assert any(event.kind == "entry_canceled" for event in result.events)
+    assert not result.entries and not any(e.kind == "error" for e in result.events)
+    assert not EquityPerformanceStore(ledger.path, "account").recovery_ids
+
+
+@pytest.mark.parametrize("entry_side", [OrderSide.BUY, OrderSide.SHORT])
+def test_exit_chase_with_stale_position_and_cancel_fill(tmp_path, entry_side, monkeypatch):
+    broker = PaperBroker(1000)
+    broker.positions["TEST"] = Position(10 if entry_side is OrderSide.BUY else -10, Decimal("10"))
+    broker.last_quotes["TEST"] = Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"))
+    ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
+    ledger.record_fill(PaperOrder(0, "TEST", entry_side, 10, OrderType.MARKET, status=OrderStatus.FILLED,
+                                  fill_price=Decimal("10")), "ENTRY", _now())
+    now = _now().replace(hour=15 if entry_side is OrderSide.SHORT else 19, minute=59)
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True, exit_chase_polls=1),
+                       now_provider=lambda: now, performance_store=ledger)
+    summary = loop.run_once()
+    old, = summary.exits
+    cancel = broker.cancel_order
+
+    def cancel_after_partial(order_id):
+        assert order_id == old.order_id
+        old.filled_quantity, old.fill_price = 3, Decimal("10")
+        return cancel(order_id)
+
+    monkeypatch.setattr(broker, "cancel_order", cancel_after_partial)
+    loop.run_once(summary)
+    replacement = summary.exits[-1]
+    assert replacement.order_id != old.order_id and replacement.quantity == 7
+    loop._log_fills(summary)
+    assert loop._pending_exits["TEST"]["order_id"] == replacement.order_id
+    assert EquityPerformanceStore(ledger.path, "account").recovery_ids == {ledger.key(replacement)}
+    replacement.status, replacement.fill_price = OrderStatus.FILLED, Decimal("10")
+    loop.run_once(summary)  # positions endpoint still reports the original ten
+    assert len(summary.exits) == 2 and not any(e.kind == "error" for e in summary.events)
+    broker.positions.clear()
+    loop.run_once(summary)
+    assert ledger.data["trades"][0]["exit_quantity"] == 10 and not ledger.data["paused"]

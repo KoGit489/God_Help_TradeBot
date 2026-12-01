@@ -39,6 +39,7 @@ def test_research_replays_real_monitor_without_account_calls(tmp_path):
     assert result["fees"] > 0
     assert result["net_pnl"] < result["gross_pnl"]
     assert result["errors"] == 0
+    assert result["win_rate"] == 1 and result["loss_severity"] == 0
     assert not result["open_exposure"]
     assert not (tmp_path / "equity_performance.json").exists()
 
@@ -66,6 +67,44 @@ def test_research_partial_fills_respect_depth_and_limit():
     assert order.status is OrderStatus.OPEN
     broker.process_quote(Quote("TEST", Decimal("11"), Decimal("11"), Decimal("11"), ask_volume=Decimal("100")))
     assert order.filled_quantity == 3
+
+
+def test_day_order_cannot_fill_on_next_eastern_trading_date():
+    broker = ResearchBroker(1000, ExecutionStress(slippage_bps=0))
+    broker.now = datetime(2026, 11, 24, 19, 58, tzinfo=EASTERN)
+    order = broker.submit_order("TEST", OrderSide.BUY, 10, OrderType.LIMIT, limit_price=10, trading_session="ALL")
+    quote = Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"), ask_volume=Decimal("3"))
+    broker.process_quote(quote)
+    broker.now += timedelta(days=1)
+    broker.process_quote(quote)
+    assert order.status is OrderStatus.CANCELED
+    assert order.filled_quantity == broker.positions["TEST"].quantity == 3
+
+
+@pytest.mark.parametrize("depth", [0, -1, "0.5", "NaN", "Infinity"])
+def test_unexecutable_depth_does_not_count_as_research_evidence(tmp_path, depth):
+    from god_help_tradebot.research import audit_dataset
+
+    step = sample_day()[0]
+    step["quotes"][0]["ask_volume"] = depth
+    write_json(tmp_path / "day.json", [step])
+    write_json(tmp_path / "manifest.json", {"files": ["day.json"]})
+    audit, _ = audit_dataset(tmp_path, datetime.fromisoformat(step["time"]), BotConfig())
+    assert audit["executable_quotes"] == 0
+    assert "executable quote-depth data unavailable" in audit["reasons"]
+
+
+def test_recorded_screener_estimate_is_not_an_executable_quote(tmp_path):
+    from god_help_tradebot.backtest import _snapshot_from, load_timeline
+    from god_help_tradebot.recorder import SessionRecorder
+
+    now = datetime(2026, 11, 24, 11, tzinfo=EASTERN)
+    loop = MonitorLoop(PaperBroker(1000), now_provider=lambda: now, recorder=SessionRecorder(tmp_path))
+    estimate = replace(_snapshot_from(sample_day()[0]["snapshots"][0]), live_quote_available=False)
+    loop._record([estimate])
+    step, = load_timeline(next(tmp_path.glob("*.jsonl")))
+    assert _snapshot_from(step["snapshots"][0]).live_quote_available is False
+    assert step["quotes"] == []
 
 
 def metrics(profit=100, trades=100):

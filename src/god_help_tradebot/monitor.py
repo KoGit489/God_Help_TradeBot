@@ -8,14 +8,16 @@ screened candidate with an OCO-style bracket when the market is open.
 from __future__ import annotations
 
 import dataclasses
+import logging
+import multiprocessing
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
-from typing import Callable
+from typing import Any, Callable
 
-from .broker import BrokerAdapter, WebullSandboxBroker, is_rate_limit_error, is_service_unavailable_error, webull_error_code
+from .broker import WEBULL_STATUS_MAP, BrokerAdapter, WebullSandboxBroker, is_rate_limit_error, is_service_unavailable_error, webull_error_code
 from .config import BotConfig
 from .confirm import confirm_candidate, confirm_candidate_bearish
 from .paper import OrderSide, OrderStatus, OrderType, PaperOrder, Position, Quote
@@ -78,6 +80,27 @@ class _EntryPricingUnavailable(ValueError):
     pass
 
 
+class _ExitReconciliationPending(ValueError):
+    pass
+
+
+def _subscribe_sandbox_events(api_key: str, api_secret: str, account_id: str, wake: Any) -> None:
+    from webull.trade.events.types import EVENT_TYPE_ORDER, ORDER_STATUS_CHANGED
+    from webull.trade.trade_events_client import TradeEventsClient
+
+    client = TradeEventsClient(api_key, api_secret, "us", host="events-api.sandbox.webull.com")
+
+    def notify(event_type, subscribe_type, payload, raw_message):
+        if event_type == EVENT_TYPE_ORDER and subscribe_type == ORDER_STATUS_CHANGED:
+            wake.set()
+
+    client.on_events_message = notify
+    try:
+        client.do_subscribe([account_id])
+    except Exception as exc:
+        logging.getLogger(__name__).warning("[order_events_offline] %s; polling continues", type(exc).__name__)
+
+
 class MonitorLoop:
     """Poll-driven position monitor and bracket-exit manager."""
 
@@ -125,7 +148,8 @@ class MonitorLoop:
             raise ValueError("full-account allocation requires a persistent execution ledger")
         self._base_config = self.config
         self._base_confirmation_score = min_confirmation_score
-        self._events_client: Any | None = None
+        self._events_process = None
+        self._order_wake = None
         self._market_news: Any | None = None
         self._consecutive_errors = 0
         self._rate_limit_backoff_active = False
@@ -240,6 +264,7 @@ class MonitorLoop:
         A single cycle failure is logged and the loop keeps running (resilience).
         """
         summary = summary or LoopSummary()
+        summary.polls += 1
         self._confirmed_last_poll, self._confirmed_this_poll = self._confirmed_this_poll, set()
         try:
             if self._account_recovery_required:
@@ -255,7 +280,6 @@ class MonitorLoop:
             self._service_unavailable_attempts = 0
             self.error_backoff_seconds = 30.0
         except Exception as exc:
-            summary.polls += 1
             if isinstance(exc, _AccountReadUnavailable):
                 self._account_recovery_required = True
                 self._consecutive_errors = 0
@@ -334,10 +358,8 @@ class MonitorLoop:
             ))
 
     def _run_cycle(self, summary: LoopSummary) -> None:
-        summary.polls += 1
-
         self._maybe_refresh_exchange_calendar(summary)
-        self._sync_orders()
+        self._account_read(self._sync_orders)
         if self.performance_store is not None and self.performance_store.data.get("submission_uncertain"):
             summary.events.append(LoopEvent(
                 "order_submission_uncertain", "account",
@@ -444,18 +466,22 @@ class MonitorLoop:
         summary = summary or LoopSummary()
         if self.use_events:
             self.start_event_stream()
-        while self.max_polls is None or summary.polls < self.max_polls:
-            self.run_once(summary)
-            if self._consecutive_errors >= self.max_consecutive_errors:
-                summary.events.append(
-                    LoopEvent("halt", "loop", f"stopped after {self._consecutive_errors} consecutive errors")
-                )
-                break
-            if self.max_polls is not None and summary.polls >= self.max_polls:
-                break
-            # Back off longer after errors to ride out transient API failures.
-            sleep_for = self.error_backoff_seconds if self._consecutive_errors or self._rate_limit_backoff_active or self._service_unavailable_backoff_active else self.poll_seconds
-            time.sleep(sleep_for)
+        try:
+            while self.max_polls is None or summary.polls < self.max_polls:
+                self.run_once(summary)
+                if self._consecutive_errors >= self.max_consecutive_errors:
+                    summary.events.append(
+                        LoopEvent("halt", "loop", f"stopped after {self._consecutive_errors} consecutive errors")
+                    )
+                    break
+                if self.max_polls is not None and summary.polls >= self.max_polls:
+                    break
+                if self._consecutive_errors or self._rate_limit_backoff_active or self._service_unavailable_backoff_active:
+                    time.sleep(self.error_backoff_seconds)
+                else:
+                    self.wait_for_poll(self.poll_seconds)
+        finally:
+            self.stop_event_stream()
         return summary
 
     def _sync_orders(self) -> None:
@@ -465,45 +491,35 @@ class MonitorLoop:
             sync()
 
     def start_event_stream(self) -> None:
-        """Subscribe to order-status events via gRPC when enabled and available.
-
-        Runs the blocking subscription on a daemon thread; polling via sync_orders
-        continues each cycle as the reconciliation fallback.
-        """
-        if not self.use_events or self._events_client is not None:
+        """Only wake the polling owner; never reconcile orders concurrently."""
+        if not self.use_events or self._events_process is not None:
             return
         if not isinstance(self.broker, WebullSandboxBroker) or self.broker.session is None:
             return
-        try:
-            import threading
-
-            from webull.trade.trade_events_client import TradeEventsClient
-        except Exception:
-            return
-
+        account_id = self.broker._resolve_account_id()
         config = self.broker.config
-        client = TradeEventsClient(config.api_key, config.api_secret, "us")
-        client.on_events_message = self._on_order_event
-        account_id = self.broker.session.account_id
-        if not account_id:
-            return
-        thread = threading.Thread(
-            target=lambda: client.do_subscribe([account_id]),
-            daemon=True,
-        )
-        thread.start()
-        self._events_client = client
+        # The SDK blocks in do_subscribe and exposes no unsubscribe method.
+        ctx = multiprocessing.get_context("spawn")
+        wake = ctx.Event()
+        process = ctx.Process(target=_subscribe_sandbox_events, args=(config.api_key, config.api_secret, account_id, wake), daemon=True)
+        process.start()
+        self._order_wake, self._events_process = wake, process
 
-    def _on_order_event(self, event_type, subscribe_type, payload, raw_message) -> None:
-        """Handle an order-status event; polling remains the reconciliation path."""
-        try:
-            from webull.trade.events.types import EVENT_TYPE_ORDER, ORDER_STATUS_CHANGED
-        except Exception:
-            return
-        if event_type == EVENT_TYPE_ORDER and subscribe_type == ORDER_STATUS_CHANGED:
-            # Reconcile tracked orders against the broker on the next poll cycle;
-            # this event is the fast signal that something changed.
-            self._sync_orders()
+    def wait_for_poll(self, seconds: float) -> None:
+        if self._order_wake is None:
+            time.sleep(seconds)
+        else:
+            self._order_wake.wait(seconds)
+            self._order_wake.clear()
+
+    def stop_event_stream(self) -> None:
+        process = self._events_process
+        if process is not None:
+            if process.is_alive():
+                process.terminate()
+            process.join()
+            process.close()
+            self._events_process = self._order_wake = None
 
     def _has_open_position(self, positions: dict[str, Position]) -> bool:
         return any(position.quantity != 0 for position in positions.values())
@@ -555,6 +571,8 @@ class MonitorLoop:
                 )
                 self._track_exit(symbol, order, OrderSide.SELL, quantity)
                 self._exit_blocked.pop(symbol, None)
+        except _ExitReconciliationPending as exc:
+            summary.events.append(LoopEvent("exit_reconciliation_wait", symbol, str(exc)))
         except Exception as exc:
             if self._is_deterministic_rejection(exc):
                 self._exit_blocked[symbol] = session
@@ -685,6 +703,11 @@ class MonitorLoop:
                     or (side is OrderSide.BUY and Decimal(str(limit_price)) >= basis)
                 ):
                     raise ValueError("reversal limit would realize a loss; waiting for a profitable exit or deadline")
+            if entry and self.config.daily_peak_mode and (
+                not self._market_open() or self._exit_trading_session() != trading_session
+                or (side is OrderSide.SHORT and not self._short_entry_open())
+            ):
+                raise _EntryPricingUnavailable("entry window changed before submission; no order sent")
             try:
                 return self.broker.submit_order(
                     symbol, side, requested, order_type, trading_session=trading_session,
@@ -816,6 +839,17 @@ class MonitorLoop:
                 raise ValueError("short covers require a verified supported session; deferred to CORE")
             if limit_price is None:
                 order_type, limit_price = self._execution_terms(symbol, side, trading_session)
+        if self.performance_store is not None:
+            data = self.performance_store.data
+            if any(item["symbol"] == symbol and item["role"] == "EXIT" for item in data["orders"].values()):
+                raise _ExitReconciliationPending("previous exit is not reconciled; no replacement submitted")
+            trade = data["active"].get(symbol)
+            if trade is not None:
+                if (trade["direction"] == "long") != (side is OrderSide.SELL):
+                    raise _ExitReconciliationPending("position direction disagrees with ledger")
+                quantity = min(quantity, trade["entry_quantity"] - trade["exit_quantity"])
+                if quantity <= 0:
+                    raise _ExitReconciliationPending("all recorded shares already exited; waiting for broker flatness")
         from .risk import MAX_ORDER_QUANTITY
         requested = min(quantity, MAX_ORDER_QUANTITY) if self.config.full_account_allocation else quantity
         while requested > 0:
@@ -905,6 +939,9 @@ class MonitorLoop:
                 )
                 detail = (f"deadline-exit {submitted_quantity}; session={session}; type={order.order_type.value}"
                           if self.config.daily_peak_mode else f"market-exit {submitted_quantity} before close")
+            except _ExitReconciliationPending as exc:
+                summary.events.append(LoopEvent("exit_reconciliation_wait", symbol, str(exc)))
+                continue
             except ValueError as exc:
                 if not self.config.daily_peak_mode:
                     raise
@@ -1027,7 +1064,7 @@ class MonitorLoop:
             self._stop_allocation(summary, "another position exists")
             return
         side = OrderSide(allocation["side"])
-        if not self._market_open() or (side is OrderSide.SHORT and not self._core_session_open()):
+        if not self._market_open() or (side is OrderSide.SHORT and not self._short_entry_open()):
             return
         if not self._spread_ok_at_entry(symbol, summary):
             return
@@ -1154,7 +1191,7 @@ class MonitorLoop:
             return
         quotes = [
             Quote(s.symbol, Decimal(str(s.bid)), Decimal(str(s.ask)), Decimal(str(s.price)))
-            for s in snapshots
+            for s in snapshots if s.live_quote_available
         ]
         try:
             self.recorder.record_step(self._now(), snapshots, quotes)
@@ -1519,6 +1556,8 @@ class MonitorLoop:
         for symbol, pending in list(self._pending_exits.items()):
             position = positions.get(symbol)
             order = self._local_order(pending["order_id"])
+            if order is None:
+                raise RuntimeError(f"Cannot reconcile pending exit for {symbol}; no replacement submitted")
             if position is None or position.quantity == 0:
                 if order is not None and order.status is OrderStatus.OPEN:
                     try:
@@ -1587,14 +1626,20 @@ class MonitorLoop:
             try:
                 if not self._cancel_confirmed(pending["order_id"], symbol, summary):
                     continue
+                self._log_fills(summary)
                 current = self.broker.get_position(symbol)
-                if current is None or current.quantity == 0:
+                if current is None or (current.quantity if side is OrderSide.SELL else -current.quantity) <= 0:
                     continue
-                quantity = min(quantity, abs(current.quantity))
+                quantity = min(quantity - order.filled_quantity, abs(current.quantity))
+                if quantity <= 0:
+                    continue
                 chased, quantity = self._submit_exit_order(
                     symbol, side, quantity, OrderType.MARKET, summary,
                     trading_session="CORE",
                 )
+            except _ExitReconciliationPending as exc:
+                summary.events.append(LoopEvent("exit_reconciliation_wait", symbol, str(exc)))
+                continue
             except ValueError as exc:
                 summary.events.append(LoopEvent("exit_quote_wait", symbol, str(exc)))
                 continue
@@ -1700,7 +1745,9 @@ class MonitorLoop:
         """Log the exit fill with the trade's realized dollar P&L."""
         fill = order.fill_price
         quantity = getattr(order, "filled_quantity", 0) or order.quantity
-        self._pending_exits.pop(order.symbol, None)
+        pending = self._pending_exits.get(order.symbol)
+        if pending is not None and pending["order_id"] == order.order_id:
+            del self._pending_exits[order.symbol]
         self._filled_exits_pending_reconcile.add(order.symbol)
         verb = "covered" if order.side is OrderSide.BUY else "sold"
         entry_price = self._entry_fills.get(order.symbol)
@@ -1721,25 +1768,21 @@ class MonitorLoop:
         if isinstance(self.broker, WebullSandboxBroker):
             if order is None or not order.client_order_id:
                 raise RuntimeError(f"Cannot verify cancellation for {symbol}: missing tracked client order ID")
-            record = self.broker.get_order_status(order.client_order_id)
+            record = self._account_read(lambda: self.broker.get_order_status(order.client_order_id))
             status = str((record or {}).get("status", "")).upper()
-            if status not in ("FILLED", "CANCELED", "CANCELLED", "REJECTED", "EXPIRED"):
+            if status not in WEBULL_STATUS_MAP:
                 try:
                     self.broker.cancel_order(order_id)
                 finally:
                     order.status = OrderStatus.OPEN
-                record = self.broker.get_order_status(order.client_order_id)
+                record = self._account_read(lambda: self.broker.get_order_status(order.client_order_id))
             status = str((record or {}).get("status", "")).upper()
             if record:
                 self.broker.apply_order_status(order, record)
             if status == "FILLED":
-                order.status = OrderStatus.FILLED
-                price = (record or {}).get("filled_avg_price") or (record or {}).get("avg_price")
-                if price not in (None, ""):
-                    order.fill_price = Decimal(str(price))
                 summary.events.append(LoopEvent("cancel_raced_fill", symbol, "order filled during cancellation; replacement blocked"))
                 return False
-            if status not in ("CANCELED", "CANCELLED", "REJECTED", "EXPIRED"):
+            if WEBULL_STATUS_MAP.get(status) is not OrderStatus.CANCELED:
                 order.status = OrderStatus.OPEN
                 summary.events.append(
                     LoopEvent("cancel_pending", symbol, "server cancellation not confirmed; replacement blocked")
@@ -1765,22 +1808,23 @@ class MonitorLoop:
             if order.status is OrderStatus.CANCELED:
                 self._pending_entry = None
                 position = self.broker.get_position(pending["symbol"])
-                if position is None or position.quantity == 0:
+                if not order.filled_quantity and (position is None or position.quantity == 0):
                     self.exit_plans.pop(pending["symbol"], None)
             return  # FILLED: position management takes over
         symbol = pending["symbol"]
-        if self._at_flatten_time() or not self._can_trade_now() or (
-            order.side is OrderSide.SHORT and not self._core_session_open()
+        paused = self.performance_store is not None and self.performance_store.data["paused"]
+        if not self.allow_entries or paused or self._at_flatten_time() or not self._can_trade_now() or (
+            order.side is OrderSide.SHORT and not self._short_entry_open()
         ):
             if not self._cancel_confirmed(pending["order_id"], symbol, summary):
                 return
             self._pending_limit = None
             self._pending_entry = None
             position = self.broker.get_position(symbol)
-            if position is None or position.quantity == 0:
+            if not order.filled_quantity and (position is None or position.quantity == 0):
                 self.exit_plans.pop(symbol, None)
             summary.events.append(
-                LoopEvent("entry_canceled", symbol, "unfilled entry canceled outside the entry window; partial position remains managed")
+                LoopEvent("entry_canceled", symbol, "new entries disabled, paused or outside the entry window; partial position remains managed")
             )
             return
         if self.config.daily_peak_mode and order.order_type is OrderType.LIMIT:
@@ -1797,7 +1841,8 @@ class MonitorLoop:
 
     def _chase_limit_entry(self, pending: dict, order: PaperOrder, summary: LoopSummary) -> None:
         anchor = pending.get("anchor") or order.limit_price
-        order_type, price = self._execution_terms(order.symbol, order.side, self._exit_trading_session())
+        # Leave the working order alone if there is no executable replacement.
+        self._execution_terms(order.symbol, order.side, self._exit_trading_session())
         record = self.performance_store.data["orders"].get(self.performance_store.key(order), {}) if self.performance_store else {}
         fallback = record.get("fallback") is True
         if not self._cancel_confirmed(order.order_id, order.symbol, summary):
@@ -1808,23 +1853,27 @@ class MonitorLoop:
         if self.performance_store and self.performance_store.data["paused"]:
             return
         quantity = order.quantity - getattr(order, "filled_quantity", 0)
-        quote = self.broker.get_latest_quote(order.symbol)
-        if quote is None:
-            self._pending_entry = None
-            return
+        session = self._exit_trading_session()
+        order_type, price = self._execution_terms(order.symbol, order.side, session)
+        if price is None:
+            quote = self.broker.get_latest_quote(order.symbol)
+            if quote is None:
+                raise _EntryPricingUnavailable("current quote unavailable after confirmed cancellation")
+            entry_price = quote.bid if order.side is OrderSide.SHORT else quote.ask
+        else:
+            entry_price = Decimal(str(price))
         buying_power = self._account_value()
         if buying_power is None or buying_power <= 0:
             self._pending_entry = None
             return
         from .risk import allocation_quantity
-        entry_price = Decimal(str(price)) if price is not None else quote.bid if order.side is OrderSide.SHORT else quote.ask
         power = Decimal(str(buying_power))
         quantity = min(quantity, allocation_quantity(power, entry_price, power, OrderType.LIMIT))
         if quantity <= 0:
             self._pending_entry = None
             return
         replacement = self._submit_execution_order(order.symbol, order.side, quantity, order_type, summary,
-                                                   trading_session=self._exit_trading_session(),
+                                                   trading_session=session,
                                                    entry=True, limit_price=price)
         self._entry_order_ids.add(replacement.order_id)
         if self.performance_store:

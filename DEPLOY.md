@@ -88,6 +88,17 @@ enable this mode. Backtests retain their selected configuration.
   submission (such as a timeout) persists `submission_uncertain` in the
   account ledger and blocks further automated orders across restarts;
   inspect broker orders/fills and reconcile before manually clearing it.
+- `--no-entries` and reconciliation pauses cancel a still-working entry,
+  including after restart; confirmed partial positions remain managed. Short
+  entries stop at the CORE liquidation minute even if no exit plan was saved.
+  A replacement uses a quote obtained after cancellation. For managed trades,
+  exit size is bounded by the unfilled order quantity when chasing, the broker
+  position and the ledger's remaining shares. An old order update cannot
+  disarm its replacement. A stale nonzero position after all exits have filled
+  waits for reconciliation rather than submitting another exit.
+- Polling is the default. Optional `--events` subscribes to the selected sandbox
+  account and wakes the polling loop on order updates. Only that loop reconciles
+  orders; an event cannot override outage or rate-limit backoff.
 - Fixed 30% take-profit and 10% stop-loss execution is disabled in this
   mode. Their legacy configuration values remain only sizing inputs.
   Favorable quote extremes persist across restarts. Two adverse samples
@@ -186,6 +197,7 @@ share, a limit order is used, at the executable ask if the normal buffer
 would make it unaffordable. Whole-share dust, fees, broker restrictions and
 unavailable liquidity can prevent literal zero cash. Buying power is not
 the same as cash balance, particularly in a margin account.
+If Webull omits buying power, the bot waits; it does not substitute cash.
 Partial canceled/unpriced fills, exits, deadlines and reconciliation pauses
 stop or suspend further allocation. Each liquidation order is also capped;
 all chunks remain one ledger trade until matched exits and flatness.
@@ -229,6 +241,16 @@ involving fractional quantities or pending orders block the run rather than
 invent reconciliation. Borrow/transaction costs are explicit models, not proof
 of actual execution. Win rates and incomplete exposure are reported; a 4/5
 batch alone never qualifies a refinement for promotion.
+
+The offline `--backtest` accepts `daily_peak_mode` and `full_account_allocation`
+in its config file. It uses a temporary ledger; a multi-order allocation and
+its exits count as one completed trade. This basic replay is not a liquidity
+test. Research replay also models depth, costs and stress. Both expire DAY
+orders at the end of their supported session before processing later quotes.
+New recordings distinguish screener-only estimates from observed quotes;
+older recordings cannot establish quote provenance retroactively. A research
+quote needs executable whole-share depth on both sides to count toward the data
+audit. Winning trades do not count as losses in the loss-severity metric.
 
 Policy, dataset fingerprint, stage checkpoints, reports and candidate settings
 persist under `research/`. A candidate freezes its dataset through holdout and
@@ -524,6 +546,32 @@ journalctl -u tradebot -f     # watch logs live
 ```
 
 ### Safe updates and fresh operational logs
+
+For an existing VPS already running the 04:00-20:00 release, use the pinned
+updater for a routine deployment. **Check the Webull sandbox directly for
+positions and working orders first**, and run outside the trading window.
+Replace `FULL_COMMIT` with the full tested hash from local `main`:
+
+```bash
+(
+  set -euo pipefail
+  cd /root/God_Help_TradeBot
+  rev=FULL_COMMIT
+  git fetch origin main
+  test "$(git rev-parse origin/main)" = "$rev"
+  git show "${rev}:scripts/deploy-vps.sh" | bash -s -- "$rev"
+)
+```
+
+The [updater](./scripts/deploy-vps.sh) builds the pinned wheel before stopping
+the service, checks for active or unresolved ledger state, backs up the ledger
+and configuration, fast-forwards local `main`, and installs that exact wheel.
+It preserves logs, recordings, reviews and research. Startup is checked against
+the new systemd invocation, not old logs. If a step after stopping fails, inspect
+the service and the printed backup path before restarting; readiness is not
+assumed. This is not a first-time installer or a broker flatness check.
+
+**Optional log reset only** (not part of a routine deployment):
 
 Stop the service before replacing installed code or rotating files. Back up
 the account ledger, exit plans, configuration and learning state first.

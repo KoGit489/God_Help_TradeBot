@@ -59,3 +59,10 @@ def test_known_early_close_has_1259_exit() -> None:
     assert session is not None
     assert session.market_close.time() == time(13)
     assert session.exit_time.time() == time(12, 59)
+
+
+def test_verified_full_closure_supersedes_scheduled_early_close(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    day = date(2026, 12, 24)
+    apply_verified_closure_update(closed_dates={day})
+    assert get_trading_session(day) is None

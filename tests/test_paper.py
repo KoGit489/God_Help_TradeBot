@@ -26,7 +26,6 @@ def test_buying_power_refreshes_without_using_account_equity():
     payload["buying_power"] = "500"
     assert adapter.get_buying_power() == Decimal("500")
     payload.pop("buying_power")
-    payload.pop("cash_balance")
     assert adapter.get_buying_power() is None
     assert requested == ["margin-test"] * 3
 
@@ -210,7 +209,7 @@ class _FakeOrderV3:
 
     def get_order_detail(self, account_id, client_order_id):
         record = self.details.get(client_order_id)
-        orders = [record] if record is not None else []
+        orders = [{"client_order_id": client_order_id, **record}] if record is not None else []
         return _FakeResponse({"orders": orders})
 
 
@@ -528,3 +527,20 @@ def test_webull_sync_orders_marks_filled_and_cancelled() -> None:
     assert cancelled.status is OrderStatus.CANCELED
     assert still_open.status is OrderStatus.OPEN
     assert adapter.open_orders() == [still_open]
+
+
+def test_order_detail_uses_matching_id_and_rejects_contradictory_fill():
+    adapter = WebullSandboxBroker(session=_sdk_session(accounts=[{"account_id": "cfg-1"}]))
+    records = [
+        {"client_order_id": "other", "status": "FILLED", "filled_quantity": "10", "filled_price": "7"},
+        {"client_order_id": "ours", "status": "FILLED", "filled_quantity": "0", "filled_price": "8"},
+    ]
+    adapter.session.trade_client.order_v3.get_order_detail = lambda *args: _FakeResponse({"orders": records})
+    order = adapter.submit_order("TEST", OrderSide.BUY, 10, OrderType.MARKET)
+    order.client_order_id = "ours"
+    with pytest.raises(RuntimeError, match="filled quantity"):
+        adapter.sync_orders()
+    assert order.status is OrderStatus.OPEN and not order.filled_quantity
+    records[1]["filled_quantity"] = "10"
+    adapter.sync_orders()
+    assert order.status is OrderStatus.FILLED and order.fill_price == Decimal("8")

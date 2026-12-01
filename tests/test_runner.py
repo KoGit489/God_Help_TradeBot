@@ -320,6 +320,98 @@ def test_actual_trade_review_disables_automatic_replay_study(monkeypatch):
                             "unused", "unused", "unused")
 
 
+def test_optional_events_wake_single_poll_owner_and_stop_with_runner(monkeypatch, tmp_path):
+    from threading import Event
+    from god_help_tradebot import monitor
+    from webull.trade.events.types import EVENT_TYPE_ORDER, ORDER_STATUS_CHANGED
+    from webull.trade import trade_events_client
+
+    calls = []
+
+    class Client:
+        def __init__(self, key, secret, region, *, host):
+            assert host == "events-api.sandbox.webull.com"
+
+        def do_subscribe(self, accounts):
+            assert accounts == ["selected"]
+            self.on_events_message(EVENT_TYPE_ORDER, ORDER_STATUS_CHANGED, {}, None)
+
+    class Process:
+        def __init__(self, *, target, args, daemon):
+            self.run = lambda: target(*args)
+
+        def start(self):
+            self.run()
+
+        def is_alive(self):
+            return True
+
+        def terminate(self):
+            calls.append("stop")
+
+        def join(self):
+            calls.append("join")
+
+        def close(self):
+            pass
+
+    broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
+    broker.connect = lambda: broker
+    broker.sandbox_mode, broker.live_mode = True, False
+    broker.config = SimpleNamespace(api_key="test", api_secret="test")
+    broker.session = SimpleNamespace()
+    broker._resolve_account_id = lambda: "selected"
+    broker.assert_no_remote_open_orders = lambda: None
+    broker.get_positions = lambda: {}
+    broker.sync_orders = lambda: calls.append("poll")
+    broker.list_accounts = lambda: []
+    monkeypatch.setattr(WebullSandboxBroker, "from_env", lambda: broker)
+    monkeypatch.setattr(monitor.MonitorLoop, "_maybe_refresh_exchange_calendar", lambda *args: None)
+    monkeypatch.setattr(monitor.multiprocessing, "get_context", lambda mode: SimpleNamespace(Event=Event, Process=Process))
+    monkeypatch.setattr(trade_events_client, "TradeEventsClient", Client)
+    monkeypatch.chdir(tmp_path)
+    result = runner.run_bot(config=BotConfig(trade_review_enabled=False), allow_entries=False,
+                            record_data=False, use_events=True, max_polls=2, poll_seconds=0)
+    assert result.polls == 2 and calls == ["poll", "poll", "stop", "join"]
+
+
+def test_research_failure_does_not_interrupt_deadline_exit(monkeypatch, tmp_path, caplog):
+    from datetime import datetime
+    from decimal import Decimal
+    from god_help_tradebot import PaperBroker, Quote, monitor, research, webull_history
+    from god_help_tradebot.paper import OrderSide, OrderStatus, OrderType, PaperOrder, Position
+    from god_help_tradebot.schedule import EASTERN
+    from god_help_tradebot.state import EquityPerformanceStore
+
+    class Sandbox(PaperBroker, _Broker):
+        session = SimpleNamespace(data_client=SimpleNamespace(market_data=SimpleNamespace(get_batch_history_bar=None)))
+
+        def _resolve_account_id(self):
+            return "paper-test"
+
+        def assert_no_remote_open_orders(self, **kwargs):
+            pass
+
+    now = datetime(2026, 11, 30, 19, 59, tzinfo=EASTERN)
+    broker = Sandbox(100)
+    broker.positions["TEST"] = Position(1, Decimal("10"))
+    broker.last_quotes["TEST"] = Quote("TEST", Decimal("9"), Decimal("9"), Decimal("9"))
+    monkeypatch.chdir(tmp_path)
+    ledger = EquityPerformanceStore(tmp_path / "equity_performance.json", "paper-test")
+    ledger.record_fill(PaperOrder(0, "TEST", OrderSide.BUY, 1, OrderType.MARKET, status=OrderStatus.FILLED,
+                                  fill_price=Decimal("10")), "ENTRY", now)
+    monkeypatch.setattr(Sandbox, "from_env", lambda: broker, raising=False)
+    monkeypatch.setattr(runner, "WebullSandboxBroker", Sandbox)
+    monkeypatch.setattr(monitor, "_default_now", lambda: now)
+    monkeypatch.setattr(research.ResearchWorker, "tick", lambda *args: (_ for _ in ()).throw(OSError("disk unavailable")))
+    monkeypatch.setattr(webull_history.WebullHistoryResearch, "tick", lambda *args: {"status": "idle"})
+    result = runner.run_bot(config=BotConfig(daily_peak_mode=True, research_enabled=True),
+                            allow_entries=False, record_data=False, max_polls=1)
+    assert "[research_wait]" in caplog.text
+    exit_order, = result.exits
+    assert (exit_order.side, exit_order.order_type, exit_order.quantity) == (OrderSide.SELL, OrderType.LIMIT, 1)
+
+
 def test_runner_sleeps_for_rate_limit_cooldown(monkeypatch, tmp_path):
     sleeps = []
 
