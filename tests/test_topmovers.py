@@ -241,17 +241,21 @@ def test_discovery_attaches_the_live_session_ranks():
         "gainers:MIN_5": [_row("BBB", 0.05)],
         "gainers:PRE_MARKET": [_row("DDD", 0.4), _row("AAA", 0.1)],
         "losers:DAY_1": [_row("CCC", -0.2)],
+        "losers:PRE_MARKET": [_row("EEE", -0.3), _row("CCC", -0.1)],
     }
     broker = _webull(_ListScreener(lists))
     config = BotConfig()
 
-    def ranks(now):
-        result = discover_market_snapshots(broker, config, allow_shorts=True, allow_price_fallback=True, now=now)
+    def ranks(now, shorts=True):
+        result = discover_market_snapshots(broker, config, allow_shorts=shorts, allow_price_fallback=True, now=now)
         return {snapshot.symbol: (snapshot.gainer_rank, snapshot.loser_rank) for snapshot in result.snapshots}
 
-    # PRE_MARKET is scanned only before the open, so DDD is not discovered during the core session.
+    # PRE_MARKET is scanned only before the open, so DDD and EEE are not discovered during the core session.
     assert ranks(_at(MONDAY, 11)) == {"AAA": (1, None), "BBB": (1, None), "CCC": (None, 1)}
-    assert ranks(_at(MONDAY, 8)) == {"AAA": (2, None), "BBB": (None, None), "CCC": (None, None), "DDD": (1, None)}
+    # Shorts trade pre-market, so the PRE_MARKET Top Losers list feeds short candidates and loser ranks.
+    assert ranks(_at(MONDAY, 8)) == {"AAA": (2, None), "BBB": (None, None), "CCC": (None, 2), "DDD": (1, None),
+                                     "EEE": (None, 1)}
+    assert "EEE" not in ranks(_at(MONDAY, 8), shorts=False)
     assert set(ranks(None).values()) == {(None, None)}
 
 

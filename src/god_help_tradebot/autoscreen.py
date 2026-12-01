@@ -296,6 +296,9 @@ def discover_market_snapshots(
         sources.extend((fetch_top_losers, rank) for rank in MOVER_RANKS)
     sources.extend((fetch_most_active, rank) for rank in ACTIVITY_RANKS)
     sources.extend((fetch_top_gainers, rank) for rank in session_lists if rank not in MOVER_RANKS)
+    if allow_shorts:
+        # Shorts trade every session too, so loser candidates and ranks exist pre/post market.
+        sources.extend((fetch_top_losers, rank) for rank in session_lists if rank not in MOVER_RANKS)
     seen: dict[str, MarketSnapshot] = {}
     ranked_lists: dict[str, list[dict[str, Any]]] = {}
     for fetch, rank in sources:

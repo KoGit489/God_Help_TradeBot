@@ -84,6 +84,11 @@ class _ExitReconciliationPending(ValueError):
     pass
 
 
+# Distinct symbols whose pre-market or after-hours SHORT entry Webull may reject
+# before shorts pause for the rest of that extended session (CORE is unaffected).
+EXTENDED_SHORT_REJECTION_LIMIT = 3
+
+
 def _subscribe_sandbox_events(api_key: str, api_secret: str, account_id: str, wake: Any) -> None:
     from webull.trade.events.types import EVENT_TYPE_ORDER, ORDER_STATUS_CHANGED
     from webull.trade.trade_events_client import TradeEventsClient
@@ -214,6 +219,9 @@ class MonitorLoop:
         self._peak_review_offset = 0
         self._peak_confirmation_cache: dict[str, tuple[float, Any]] = {}
         self._limit_only: set[tuple[str, str, date]] = set()
+        # Symbols whose extended-hours SHORT entry Webull rejected, per (day, "pre"/"after").
+        # Reaching EXTENDED_SHORT_REJECTION_LIMIT pauses shorts for that session only.
+        self._extended_short_rejects: dict[tuple[date, str], set[str]] = {}
         if self.config.daily_peak_mode and isinstance(self.broker, WebullSandboxBroker):
             self.broker.daily_peak_mode = True
 
@@ -634,7 +642,7 @@ class MonitorLoop:
         limit_only = (symbol, session, self._now().astimezone(EASTERN).date()) in self._limit_only
         if not self.config.daily_peak_mode or (session == "CORE" and not force_limit and not limit_only):
             return OrderType.MARKET, None
-        if session == "CLOSED" or (side is OrderSide.SHORT and session != "CORE"):
+        if session == "CLOSED":
             raise ValueError("no supported outside-hours session for this order")
         quote = self.broker.get_latest_quote(symbol)
         if quote is None or any(not value.is_finite() or value <= 0 for value in (quote.bid, quote.ask, quote.last)) or quote.ask < quote.bid:
@@ -745,8 +753,6 @@ class MonitorLoop:
 
     def _maybe_peak_exit(self, symbol: str, position: Position, plan: ExitPlan,
                          quote: Quote, session: str, summary: LoopSummary) -> None:
-        if position.quantity < 0 and session != "CORE":
-            return
         now = self._now().astimezone(EASTERN)
         from datetime import datetime
 
@@ -844,8 +850,6 @@ class MonitorLoop:
                 self._log_fills(summary)
                 self._pending_limit = None
                 self._pending_entry = None
-            if side is OrderSide.BUY and position_is_short(self.broker, symbol) and trading_session != "CORE":
-                raise ValueError("short covers require a verified supported session; deferred to CORE")
             if limit_price is None:
                 order_type, limit_price = self._execution_terms(symbol, side, trading_session)
         if self.performance_store is not None:
@@ -938,13 +942,11 @@ class MonitorLoop:
                 continue  # deterministic rejection: retry only when the session changes
             # Longs sell to flatten; shorts buy to cover.
             side = OrderSide.SELL if position.quantity > 0 else OrderSide.BUY
-            if self.config.daily_peak_mode and position.quantity < 0 and session != "CORE":
-                continue
             quantity = abs(position.quantity)
             try:
                 order, submitted_quantity = self._submit_exit_order(
                     symbol, side, quantity, OrderType.MARKET, summary,
-                    trading_session="CORE",
+                    trading_session=session,
                 )
                 detail = (f"deadline-exit {submitted_quantity}; session={session}; type={order.order_type.value}"
                           if self.config.daily_peak_mode else f"market-exit {submitted_quantity} before close")
@@ -975,11 +977,7 @@ class MonitorLoop:
             now = now.astimezone(EASTERN)
             day = trading_period_day(now.date())
             deadline = last_trading_minute(day)
-            core = get_trading_session(day)
-            short_deadline = core is not None and now >= core.exit_time and any(
-                plan.direction == "short" for plan in self.exit_plans.values()
-            )
-            return short_deadline or (deadline is not None and now >= deadline) or any(
+            return (deadline is not None and now >= deadline) or any(
                 plan.opened_day is not None and trading_period_day(date.fromisoformat(plan.opened_day)) < day
                 for plan in self.exit_plans.values()
             )
@@ -1639,7 +1637,8 @@ class MonitorLoop:
         A submitted exit is a promise, not a hope: if the position is gone the
         ghost order is canceled; if the order filled or died it's cleared; if
         it's still resting after exit_chase_polls polls, cancel it and resubmit
-        at market during CORE hours. Outside CORE, preserve the exit intent.
+        at market during CORE hours, or as a freshly priced marketable limit in
+        the extended sessions (longs and short covers alike).
         """
         for symbol, pending in list(self._pending_exits.items()):
             position = positions.get(symbol)
@@ -1666,8 +1665,6 @@ class MonitorLoop:
                     self._flattened.discard(symbol)
                 continue  # FILLED is logged by _log_fills; CANCELED lets exit logic re-fire fresh
             session = self._exit_trading_session()
-            if self.config.daily_peak_mode and position.quantity < 0 and session != "CORE":
-                continue
             if session == "CLOSED":
                 if order is not None and order.status is OrderStatus.OPEN:
                     try:
@@ -1723,7 +1720,7 @@ class MonitorLoop:
                     continue
                 chased, quantity = self._submit_exit_order(
                     symbol, side, quantity, OrderType.MARKET, summary,
-                    trading_session="CORE",
+                    trading_session=session,
                 )
             except _ExitReconciliationPending as exc:
                 summary.events.append(LoopEvent("exit_reconciliation_wait", symbol, str(exc)))
@@ -2005,7 +2002,7 @@ class MonitorLoop:
                     )
                 return  # shorting not enabled
             if not self._short_entry_open():
-                return  # Webull only accepts shorts during regular hours
+                return  # outside the entry window, or extended shorts paused for this session
             if paradox and profiled.profile == "fallback":
                 if not self._paradox_tape_ok(symbol, "short", summary):
                     return
@@ -2121,14 +2118,17 @@ class MonitorLoop:
             if self.config.account_price_priority or self.config.full_account_allocation:
                 summary.events.append(LoopEvent("sizing_blocked", snapshot.symbol, "refreshed buying power cannot support this short entry"))
             return
+        session = self._exit_trading_session()
         try:
-            order_type, limit_price = self._execution_terms(snapshot.symbol, OrderSide.SHORT, "CORE")
+            order_type, limit_price = self._execution_terms(snapshot.symbol, OrderSide.SHORT, session)
             order = self._submit_execution_order(
                 snapshot.symbol, OrderSide.SHORT, plan.quantity, order_type, summary,
-                trading_session="CORE", entry=True, limit_price=limit_price,
+                trading_session=session, entry=True, limit_price=limit_price,
                 use_screen_estimate=isinstance(self.broker, WebullSandboxBroker) and self._entry_quote is None,
             )
-        except _EntryPricingUnavailable as exc:
+        except ValueError as exc:
+            if not self.config.daily_peak_mode and not isinstance(exc, _EntryPricingUnavailable):
+                raise
             summary.events.append(LoopEvent("entry_quote_wait", snapshot.symbol, str(exc)))
             return
         except Exception as exc:
@@ -2137,6 +2137,7 @@ class MonitorLoop:
                 summary.events.append(
                     LoopEvent("entry_blocked", snapshot.symbol, f"short entry rejected: {_error_summary(exc)}")
                 )
+                self._note_extended_short_rejection(snapshot.symbol, summary)
                 return
             raise
         summary.entries.append(order)
@@ -2382,11 +2383,39 @@ class MonitorLoop:
         return session is not None and session.market_open <= now < session.market_close
 
     def _short_entry_open(self) -> bool:
+        if self.config.daily_peak_mode:
+            # Webull accepts short sales pre-market, regular hours and after-hours
+            # (limit-only outside CORE), so shorts share the long entry window.
+            if not self._market_open():
+                return False
+            segment = self._extended_segment()
+            return segment is None or len(self._extended_short_rejects.get(segment, ())) < EXTENDED_SHORT_REJECTION_LIMIT
         now = self._now().astimezone(EASTERN)
         session = get_trading_session(now.date())
-        return session is not None and session.market_open <= now < (
-            session.exit_time if self.config.daily_peak_mode else session.market_close
-        )
+        return session is not None and session.market_open <= now < session.market_close
+
+    def _extended_segment(self) -> tuple[date, str] | None:
+        """(day, "pre"/"after") during an extended session; None during CORE or when closed."""
+        if self._exit_trading_session() != "ALL":
+            return None
+        now = self._now().astimezone(EASTERN)
+        session = get_trading_session(now.date())
+        return now.date(), "pre" if session is not None and now < session.market_open else "after"
+
+    def _note_extended_short_rejection(self, symbol: str, summary: LoopSummary) -> None:
+        segment = self._extended_segment() if self.config.daily_peak_mode else None
+        if segment is None:
+            return
+        self._extended_short_rejects = {key: value for key, value in self._extended_short_rejects.items()
+                                        if key[0] == segment[0]}
+        rejected = self._extended_short_rejects.setdefault(segment, set())
+        rejected.add(symbol)
+        if len(rejected) == EXTENDED_SHORT_REJECTION_LIMIT:
+            summary.events.append(LoopEvent(
+                "extended_short_paused", "account",
+                f"{len(rejected)} {segment[1]}-market short entries rejected; shorts pause for this session, "
+                "longs and fallback longs continue; shorts retry next session",
+            ))
 
     def _market_open(self) -> bool:
         """True during the entry window; new entries stop at the flatten cutoff."""
@@ -2411,11 +2440,6 @@ class MonitorLoop:
         return session.market_open <= now < session.market_open + timedelta(
             minutes=self.config.entry_cooldown_minutes
         )
-
-
-def position_is_short(broker: BrokerAdapter, symbol: str) -> bool:
-    position = broker.get_position(symbol)
-    return position is not None and position.quantity < 0
 
 
 def _default_now() -> "datetime":

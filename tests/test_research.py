@@ -81,6 +81,20 @@ def test_day_order_cannot_fill_on_next_eastern_trading_date():
     assert order.filled_quantity == broker.positions["TEST"].quantity == 3
 
 
+def test_research_broker_models_extended_hours_shorts_as_limit_only():
+    broker = ResearchBroker(1000, ExecutionStress(slippage_bps=0))
+    broker.now = datetime(2026, 11, 24, 5, tzinfo=EASTERN)
+    broker.shortable = {"TEST"}
+    with pytest.raises(RuntimeError, match="outside-hours market order"):
+        broker.submit_order("TEST", OrderSide.SHORT, 10, OrderType.MARKET, trading_session="ALL")
+    order = broker.submit_order("TEST", OrderSide.SHORT, 10, OrderType.LIMIT, limit_price=10, trading_session="ALL")
+    broker.process_quote(Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"), bid_volume=Decimal("100")))
+    assert order.status is OrderStatus.FILLED and broker.positions["TEST"].quantity == -10
+    broker.shortable = set()
+    with pytest.raises(RuntimeError, match="borrow unavailable"):
+        broker.submit_order("TEST", OrderSide.SHORT, 10, OrderType.LIMIT, limit_price=10, trading_session="ALL")
+
+
 @pytest.mark.parametrize("depth", [0, -1, "0.5", "NaN", "Infinity"])
 def test_unexecutable_depth_does_not_count_as_research_evidence(tmp_path, depth):
     from god_help_tradebot.research import audit_dataset

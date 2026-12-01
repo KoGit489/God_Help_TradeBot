@@ -632,9 +632,10 @@ def test_corrupt_daily_review_state_blocks_startup(tmp_path):
         EquityPerformanceStore(ledger.path, "account")
 
 
-def test_short_deadline_defers_to_next_core_session_with_persisted_intent(tmp_path):
+def test_short_deadline_defers_to_next_supported_session_with_persisted_intent(tmp_path):
     broker = PaperBroker(1000)
     broker.positions["TEST"] = Position(-2, Decimal("100"))
+    broker.last_quotes["TEST"] = Quote("TEST", Decimal("99.90"), Decimal("100"), Decimal("100"))
     now = [datetime(2026, 11, 27, 23, 59, tzinfo=EASTERN)]
     store = StateStore(tmp_path / "state.json")
     loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), state_store=store, now_provider=lambda: now[0],
@@ -643,11 +644,11 @@ def test_short_deadline_defers_to_next_core_session_with_persisted_intent(tmp_pa
     loop._maybe_flatten(broker.positions, summary)
     assert not summary.exits
     assert store.load()["TEST"].liquidation_requested
-    now[0] = datetime(2026, 11, 30, 9, 30, tzinfo=EASTERN)
+    now[0] = datetime(2026, 11, 30, 4, tzinfo=EASTERN)
     restored = MonitorLoop(broker, BotConfig(daily_peak_mode=True), state_store=store, now_provider=lambda: now[0])
     restored._maybe_flatten(broker.positions, summary)
     assert summary.exits[0].side is OrderSide.BUY
-    assert summary.exits[0].order_type is OrderType.MARKET
+    assert summary.exits[0].order_type is OrderType.LIMIT
 
 
 def test_missing_extended_quote_keeps_deadline_intent_without_loop_error(tmp_path):
@@ -930,23 +931,39 @@ def test_deadline_limit_exit_retries_partial_remainder_and_stops_after_close(tmp
     assert loop.exit_plans["TEST"].liquidation_requested
 
 
-@pytest.mark.parametrize("timestamp", ["2026-11-30T15:59", "2026-11-27T12:59"])
-def test_short_liquidation_uses_last_supported_core_minute(timestamp):
-    now = datetime.fromisoformat(timestamp).replace(tzinfo=EASTERN)
+def _record_sessions(broker):
+    sessions = []
+    submit = broker.submit_order
+    broker.submit_order = lambda *args, **kwargs: sessions.append(kwargs["trading_session"]) or submit(*args, **kwargs)
+    return sessions
+
+
+@pytest.mark.parametrize("core_exit, deadline", [
+    ("2026-11-30T15:59", "2026-11-30T19:59"),
+    ("2026-11-27T12:59", "2026-11-27T16:59"),  # early close: after-hours ends at 17:00
+])
+def test_short_is_held_past_core_close_and_covers_with_extended_limit_at_deadline(core_exit, deadline):
+    now = [datetime.fromisoformat(core_exit).replace(tzinfo=EASTERN)]
     broker = PaperBroker(1000)
     broker.positions["TEST"] = Position(-2, Decimal("100"))
-    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), now_provider=lambda: now,
+    broker.last_quotes["TEST"] = Quote("TEST", Decimal("99.90"), Decimal("100"), Decimal("100"))
+    sessions = _record_sessions(broker)
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), now_provider=lambda: now[0],
                        exit_plans={"TEST": ExitPlan("TEST", 2, Decimal("70"), Decimal("110"), "short")})
     summary = LoopSummary()
     loop._maybe_flatten(broker.positions, summary)
-    assert summary.exits[0].side is OrderSide.BUY
-    assert summary.exits[0].order_type is OrderType.MARKET
+    assert not loop._at_flatten_time() and not summary.exits
+    now[0] = datetime.fromisoformat(deadline).replace(tzinfo=EASTERN)
+    loop._maybe_flatten(broker.positions, summary)
+    cover, = summary.exits
+    assert (cover.side, cover.order_type, sessions) == (OrderSide.BUY, OrderType.LIMIT, ["ALL"])
+    assert cover.limit_price == Decimal("100.50")
 
 
 @pytest.mark.parametrize("side,clock,entries,paused", [
     (OrderSide.BUY, "04:15", False, False),
     (OrderSide.BUY, "04:15", True, True),
-    (OrderSide.SHORT, "15:59", True, False),
+    (OrderSide.SHORT, "19:59", True, False),
 ])
 def test_restored_entry_canceled_without_replacement(tmp_path, side, clock, entries, paused):
     from god_help_tradebot.broker import WebullSandboxBroker
@@ -981,7 +998,7 @@ def test_exit_chase_with_stale_position_and_cancel_fill(tmp_path, entry_side, mo
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
     ledger.record_fill(PaperOrder(0, "TEST", entry_side, 10, OrderType.MARKET, status=OrderStatus.FILLED,
                                   fill_price=Decimal("10")), "ENTRY", _now())
-    now = _now().replace(hour=15 if entry_side is OrderSide.SHORT else 19, minute=59)
+    now = _now().replace(hour=19, minute=59)
     loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True, exit_chase_polls=1),
                        now_provider=lambda: now, performance_store=ledger)
     summary = loop.run_once()
@@ -1006,3 +1023,74 @@ def test_exit_chase_with_stale_position_and_cancel_fill(tmp_path, entry_side, mo
     broker.positions.clear()
     loop.run_once(summary)
     assert ledger.data["trades"][0]["exit_quantity"] == 10 and not ledger.data["paused"]
+
+
+# --- Extended-hours shorts ---------------------------------------------------------------
+
+
+def _extended_short_loop(tmp_path, now, snapshots, broker=None, *, passed=True):
+    from god_help_tradebot.screen import MarketSnapshot
+
+    broker = broker or PaperBroker(10_000)
+    broker.get_buying_power = lambda: broker.cash
+    for symbol, price, change, low, high in snapshots:
+        broker.last_quotes[symbol] = Quote(symbol, Decimal(str(price)) - Decimal("0.01"), Decimal(str(price)), Decimal(str(price)))
+    provided = [MarketSnapshot(symbol=symbol, price=price, change_percent=change, volume=500_000, average_volume=100_000,
+                               bid=price - 0.01, ask=price, day_low=low, day_high=high)
+                for symbol, price, change, low, high in snapshots]
+    config = BotConfig(daily_peak_mode=True, full_account_allocation=True, highest_score_priority=True, allow_shorts=True)
+    return broker, MonitorLoop(broker, config, now_provider=lambda: now[0], allow_entries=True,
+                               performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "account"),
+                               snapshot_provider=lambda: provided,
+                               confirmation=lambda *args, **kwargs: SimpleNamespace(score=0.9, passed=passed, signals_present=3))
+
+
+@pytest.mark.parametrize("clock", ["05:00", "18:00"])
+def test_main_fade_short_enters_pre_and_after_market_as_extended_limit(tmp_path, clock):
+    now = [datetime.fromisoformat(f"2026-11-30T{clock}").replace(tzinfo=EASTERN)]
+    broker, loop = _extended_short_loop(tmp_path, now, [("BDAI", 2.85, 40.0, 2.80, 3.50)])
+    sessions = _record_sessions(broker)
+    summary = loop.run_once()
+    assert not summary.entries  # main entries still need two consecutive confirmation passes
+    loop.run_once(summary)
+    entry, = summary.entries
+    assert (entry.side, entry.order_type, sessions) == (OrderSide.SHORT, OrderType.LIMIT, ["ALL"])
+    assert entry.limit_price == Decimal("2.82")  # bid 2.84 less the 0.5% buffer, floored to the tick
+    assert loop.exit_plans["BDAI"].direction == "short"
+    assert any(event.kind == "entry" and "[fade]" in event.detail for event in summary.events)
+
+
+def test_paradox_fallback_shorts_a_bullish_read_pre_market(tmp_path):
+    now = [datetime(2026, 11, 30, 6, tzinfo=EASTERN)]
+    broker, loop = _extended_short_loop(tmp_path, now, [("BULL", 5.0, 10.0, 4.5, 5.1)], passed=False)
+    sessions = _record_sessions(broker)
+    summary = loop.run_once()
+    entry, = summary.entries
+    assert (entry.side, entry.order_type, sessions) == (OrderSide.SHORT, OrderType.LIMIT, ["ALL"])
+    assert [event.kind for event in summary.events if event.kind in ("paradox_fallback", "fallback_entry")] == [
+        "paradox_fallback", "fallback_entry"]
+
+
+def test_extended_short_rejections_pause_only_that_session_and_never_jam(tmp_path):
+    class NoExtendedShorts(PaperBroker):
+        def submit_order(self, symbol, side, quantity, order_type, **kwargs):
+            if side is OrderSide.SHORT and kwargs.get("trading_session") != "CORE":
+                raise RuntimeError("HTTP Status: 417, Code: OPENAPI_SIM_REJECTION, Message: short not allowed")
+            return super().submit_order(symbol, side, quantity, order_type, **kwargs)
+
+    now = [datetime(2026, 11, 30, 5, tzinfo=EASTERN)]
+    fades = [(symbol, 2.85, 40.0, 2.80, 3.50) for symbol in ("AAA", "BBB", "CCC", "DDD")]
+    broker, loop = _extended_short_loop(tmp_path, now, fades, NoExtendedShorts(10_000))
+    events = []
+    for _ in range(12):
+        events += loop.run_once().events
+        now[0] += timedelta(seconds=30)
+    assert sorted(event.symbol for event in events if event.kind == "entry_blocked") == ["AAA", "BBB", "CCC"]
+    assert [event.kind for event in events].count("extended_short_paused") == 1
+    assert not loop._short_entry_open() and not loop.performance_store.data.get("submission_uncertain")
+    now[0] = datetime(2026, 11, 30, 10, tzinfo=EASTERN)
+    assert loop._short_entry_open()  # regular hours are never paused
+    now[0] = datetime(2026, 11, 30, 17, tzinfo=EASTERN)
+    assert loop._short_entry_open()  # after-hours starts with a clean slate
+    now[0] = datetime(2026, 11, 30, 19, 59, tzinfo=EASTERN)
+    assert not loop._short_entry_open()  # the shared 19:59 deadline ends short entries

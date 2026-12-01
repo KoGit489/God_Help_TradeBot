@@ -246,7 +246,7 @@ class ResearchBroker(_ReplayBroker):
         self.order_attempts += 1
         if quantity > 199999:
             raise RuntimeError("OPENAPI_SIM_REJECTION: quantity unavailable")
-        if side is OrderSide.SHORT and (self.stress.disable_borrow or symbol not in self.shortable or trading_session != "CORE"):
+        if side is OrderSide.SHORT and (self.stress.disable_borrow or symbol not in self.shortable):
             raise RuntimeError("OPENAPI_SIM_REJECTION: historical borrow unavailable")
         if trading_session != "CORE" and order_type is not OrderType.LIMIT:
             raise RuntimeError("OPENAPI_SIM_REJECTION: outside-hours market order")

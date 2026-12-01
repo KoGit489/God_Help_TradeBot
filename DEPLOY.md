@@ -67,11 +67,17 @@ enable this mode. Backtests retain their selected configuration.
   (relative volume, required signals, spread, confirmation score). These
   `loss_adaptive` gates persist across restarts and review resets, never
   loosen exits, and pause new entries once every gate is at its limit.
-- Eligible long stocks can use pre-market, regular hours, and after-hours
-  sessions. Weekends, holidays, unavailable sessions, short borrow, and
-  symbol eligibility remain broker restrictions. Short entries/covers
-  remain CORE-only; their liquidation deadline is one minute before the
-  calendar's regular close (normally 15:59, early-close days 12:59).
+- Eligible long and short stocks can use pre-market, regular hours, and
+  after-hours sessions (04:00-20:00). Weekends, holidays, unavailable sessions,
+  short borrow, and symbol eligibility remain broker restrictions. Outside
+  regular hours, short entries and covers are marketable limit orders flagged
+  for extended hours, exactly like longs. Shorts share the long liquidation
+  deadline (19:59; 16:59 on early-close days). If three different symbols'
+  extended-hours short entries are definitively rejected (HTTP 417 /
+  `OPENAPI_SIM_REJECTION`) in the same pre-market or after-hours segment, new
+  short entries pause for the rest of that segment only (`extended_short_paused`),
+  so the bot keeps scanning longs. Regular hours are never paused, and
+  after-hours starts fresh.
 - Regular-hours orders prefer market orders. A definite rejection stating
   that the order type is unsupported, or market buying power insufficient,
   falls back to a freshly priced limit. Other rejections are not blindly retried.
@@ -90,7 +96,8 @@ enable this mode. Backtests retain their selected configuration.
   inspect broker orders/fills and reconcile before manually clearing it.
 - `--no-entries` and reconciliation pauses cancel a still-working entry,
   including after restart; confirmed partial positions remain managed. Short
-  entries stop at the CORE liquidation minute even if no exit plan was saved.
+  entries stop at the liquidation minute (19:59, or 16:59 on early-close days)
+  even if no exit plan was saved.
   A replacement uses a quote obtained after cancellation. For managed trades,
   exit size is bounded by the unfilled order quantity when chasing, the broker
   position and the ledger's remaining shares. An old order update cannot
@@ -205,9 +212,12 @@ expect `insufficient_data` for about the first 10 trading days.
 Live inputs:
 - **Discovery:** before 09:30, Webull's DAY_1 lists still show the previous
   day's standings, so pre-market discovery also scans the live PRE_MARKET Top
-  Gainers list, and after-hours discovery scans AFTER_MARKET. These rows are
-  appended after the existing sources, so snapshots already found keep their data;
-  this applies at every level, including 0. Shorts remain core-session only.
+  Gainers list, and after-hours discovery scans AFTER_MARKET. With shorts
+  enabled, the matching PRE_MARKET / AFTER_MARKET Top Losers list is scanned
+  too. These rows are appended after the existing sources, so snapshots already
+  found keep their data; this applies at every level, including 0. Shorts trade
+  in every session, so the research study (`STUDY_VERSION` 2) also replays
+  pre-market and after-hours short picks.
 - **Order flow** now accepts Webull's roughly 15-minute-delayed tick window.
 - **News and market news** fall back to Yahoo Finance RSS headlines when Alpha
   Vantage's `NEWS_SENTIMENT` is unavailable. That endpoint is premium-only on
@@ -936,7 +946,8 @@ Live order submission remains disabled.
 - SDK 3.0.2 documents 200 non-paginated rows per screener ranking. Discovery
   uses daily/3-minute/5-minute gainers and losers plus relative-volume, volume,
   turnover, turnover-rate and amplitude activity lists. With shorts enabled,
-  that is up to 2,200 raw rows, not 2,200 guaranteed unique stocks.
+  that is up to 2,200 raw rows (2,600 pre-market and after-hours, which add the
+  live session's Top Gainers and Top Losers), not guaranteed unique stocks.
   `screener_list_limit` defaults to 200; an existing lower override still applies.
 - Symbols are deduplicated and price-filtered before quote enrichment. A pass
   starts up to four 100-symbol batches and makes at most one invalid-symbol

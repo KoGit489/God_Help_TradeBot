@@ -160,7 +160,7 @@ def run_bot(
             review_loggers[channel] = review_logger
         logger.warning("[daily_peak_mode] sandbox only; no fixed TP/SL; 04:00-20:00 Eastern on market days; "
                        "deadline = 19:59 Eastern (16:59 on early-close days), overrides losses; "
-                       "shorts exit one minute before CORE closes; no overnight entries; "
+                       "longs and shorts share the window (limit orders outside CORE); no overnight entries; "
                        "unsupported sessions defer exits; exact peaks and fills are not guaranteed")
 
     loop = MonitorLoop(

@@ -272,7 +272,7 @@ def apply_mover_levels(items: list[Any], rank_of: Callable[[Any], int | None],
 
 # --- Research backtest: which persistent levels best capture final top-3 movers ---
 
-STUDY_VERSION = 1
+STUDY_VERSION = 2
 STUDY_MIN_DAYS = 10
 STUDY_MIN_COVERAGE = 0.5
 STUDY_MAX_DAYS = 60
@@ -352,17 +352,16 @@ def _study_day(path: Path, day: date, lists: dict[str, list[dict[str, Any]]], co
             last = when
             steps += 1
             final = finals[phase]
-            step_shorts = shorts and phase == "core"
             for snapshot in snapshots:
                 for side, rank in (("gainers", snapshot.gainer_rank), ("losers", snapshot.loser_rank)):
-                    if side == "losers" and not step_shorts:
+                    if side == "losers" and not shorts:
                         continue
                     label = next((name for low, high, name in _RANK_BUCKETS if rank is not None and low <= rank <= high),
                                  "unranked")
                     finish = final[side].get(snapshot.symbol)
                     buckets[side][label][0] += 1
                     buckets[side][label][1] += finish is not None and finish <= TOP_RANK
-            roster = _study_roster(snapshots, config, step_shorts)
+            roster = _study_roster(snapshots, config, shorts)
             for combo in STUDY_COMBOS:
                 item = counts[f"{combo[0]},{combo[1]}"]
                 item[0] += 1
