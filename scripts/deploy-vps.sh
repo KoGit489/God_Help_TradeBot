@@ -14,12 +14,16 @@ py="$PWD/.venv/bin/python"
 preflight() {
   "$py" - <<'PY'
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from god_help_tradebot.schedule import EASTERN, equity_order_session
 
-if equity_order_session(datetime.now(EASTERN)) != "CLOSED":
-    raise SystemExit("Deploy outside the trading window so position management is not interrupted.")
+# TRADEBOT_DEPLOY_WHEN_FLAT=1 permits a 04:00-20:00 deploy, but only while the ledger below is flat;
+# the check repeats after the service stops, so an entry placed meanwhile aborts and restarts it.
+if equity_order_session(datetime.now(EASTERN)) != "CLOSED" and os.environ.get("TRADEBOT_DEPLOY_WHEN_FLAT") != "1":
+    raise SystemExit("Deploy outside the trading window so position management is not interrupted "
+                     "(or set TRADEBOT_DEPLOY_WHEN_FLAT=1 to deploy now while the ledger is flat).")
 state = json.loads(Path("equity_performance.json").read_text())
 if state["paused"] or state["active"] or state["orders"] or state.get("allocation") or state.get("submission_uncertain"):
     raise SystemExit("Ledger is not clear. Reconcile in the sandbox before deploying; do not erase state.")

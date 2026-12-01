@@ -615,7 +615,9 @@ class WebullSandboxBroker:
         if not tickers or self.session is None:
             return {}
         peak_mode = getattr(self, "daily_peak_mode", False)
-        options = {"extend_hour_required": True, "overnight_required": True} if peak_mode else {}
+        # overnight_required makes Webull return only ovn_* fields (no bid/ask/extend_hour_*),
+        # which would drop every extended-hours candidate; the bot trades 04:00-20:00 only.
+        options = {"extend_hour_required": True} if peak_mode else {}
         response = self.session.data_client.market_data.get_snapshot(tickers, US_STOCK_CATEGORY, **options)
         quotes: dict[str, Quote] = {}
         for record in _payload_records(response):

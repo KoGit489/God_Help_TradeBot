@@ -502,7 +502,14 @@ def test_extended_discovery_and_limit_use_webull_snapshot_and_depth_fields(monke
            "extend_hour_last_price": "99.5", "extend_hour_change_ratio": "0.025", "extend_hour_volume": "12000"}
     depth = {"symbol": "TEST", "quote_time": str(now_ms), "bids": [{"price": "99", "size": "50"}],
              "asks": [{"price": "100", "size": "25"}]}
-    market = SimpleNamespace(get_snapshot=lambda *a, **kw: SimpleNamespace(status_code=200, json=lambda: [row]),
+
+    def snapshot_rows(*args, **kwargs):
+        # Like Webull: overnight_required returns only ovn_* quote fields (no bid/ask/extend_hour_*).
+        if kwargs.get("overnight_required"):
+            return SimpleNamespace(status_code=200, json=lambda: [{"symbol": "TEST", "price": "95", "ovn_price": "99"}])
+        return SimpleNamespace(status_code=200, json=lambda: [row])
+
+    market = SimpleNamespace(get_snapshot=snapshot_rows,
                              get_quotes=lambda *a, **kw: SimpleNamespace(status_code=200, json=lambda: depth))
     broker = WebullSandboxBroker(session=SimpleNamespace(data_client=SimpleNamespace(market_data=market)),
                                  config=WebullSessionConfig())

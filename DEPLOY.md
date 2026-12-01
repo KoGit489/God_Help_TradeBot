@@ -575,6 +575,14 @@ the new systemd invocation, not old logs. If a step after stopping fails, inspec
 the service and the printed backup path before restarting; readiness is not
 assumed. This is not a first-time installer or a broker flatness check.
 
+To deploy during the 04:00-20:00 window (for example an urgent fix), prefix the
+updater with `TRADEBOT_DEPLOY_WHEN_FLAT=1`:
+`git show "${rev}:scripts/deploy-vps.sh" | TRADEBOT_DEPLOY_WHEN_FLAT=1 bash -s -- "$rev"`.
+It still refuses unless the ledger has no active position, order, allocation,
+pause or uncertain submission, and it re-checks after stopping the service (an
+entry placed meanwhile restarts the old service and aborts). The bot resumes
+from its saved state with today's entry allowance intact.
+
 **Optional log reset only** (not part of a routine deployment):
 
 Stop the service before replacing installed code or rotating files. Back up
