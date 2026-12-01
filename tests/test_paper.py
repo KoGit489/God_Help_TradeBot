@@ -7,25 +7,30 @@ from god_help_tradebot.broker import BrokerAdapter, OrderPreview, WebullSandboxB
 from god_help_tradebot.settings import load_webull_config
 
 
-def test_buying_power_refreshes_without_using_account_equity():
+def test_buying_power_reads_unleveraged_usd_cash_from_webull_sandbox_balance():
     from types import SimpleNamespace
 
-    payload = {"buying_power": 0, "cash_balance": "100", "net_liquidation_value": "1000000"}
+    # Field shape returned by the Webull sandbox for the M22A margin account (no `buying_power` key).
+    asset = {"currency": "USD", "net_liquidation_value": "1085989.08", "cash_balance": "1085989.08",
+             "option_buying_power": "1085989.08", "day_buying_power": "4343956.32",
+             "overnight_buying_power": "2171978.16", "night_trading_buying_power": "1085989.08"}
+    payload = {"total_asset_currency": "USD", "total_net_liquidation_value": "1085989.08",
+               "total_cash_balance": "1085989.08", "account_currency_assets": [asset]}
     requested = []
 
     def balance(account_id):
         requested.append(account_id)
-        return SimpleNamespace(json=lambda: payload)
+        return SimpleNamespace(status_code=200, json=lambda: payload)
 
     adapter = WebullSandboxBroker.__new__(WebullSandboxBroker)
     adapter._resolve_account_id = lambda: "margin-test"
     adapter.session = SimpleNamespace(trade_client=SimpleNamespace(
         account_v2=SimpleNamespace(get_account_balance=balance)
     ))
+    assert adapter.get_buying_power() == Decimal("1085989.08")
+    asset["buying_power"] = "0"
     assert adapter.get_buying_power() == Decimal("0")
-    payload["buying_power"] = "500"
-    assert adapter.get_buying_power() == Decimal("500")
-    payload.pop("buying_power")
+    del asset["buying_power"], asset["cash_balance"]
     assert adapter.get_buying_power() is None
     assert requested == ["margin-test"] * 3
 

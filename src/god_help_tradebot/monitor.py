@@ -1089,8 +1089,12 @@ class MonitorLoop:
             touch = quote.bid if side is OrderSide.SHORT else quote.ask
         from .risk import allocation_quantity
 
-        remaining = Decimal(str(account_value))
-        quantity = allocation_quantity(remaining, touch, remaining, OrderType.LIMIT)
+        power = Decimal(str(account_value))
+        remaining = power
+        if side is OrderSide.SHORT:
+            # Short proceeds raise cash; they must never fund shorting beyond the starting budget.
+            remaining = min(power, Decimal(str(allocation["budget"])) - Decimal(str(trade["entry_notional"])))
+        quantity = allocation_quantity(power, touch, remaining, OrderType.LIMIT)
         if quantity < 1:
             self._stop_allocation(summary, f"deployable remainder ${max(Decimal('0'), remaining)} cannot fund another whole share")
             return

@@ -195,9 +195,13 @@ Market orders retain the broker's 2% headroom on each submission; subsequent
 chunks consume the remainder. When headroom prevents the last affordable
 share, a limit order is used, at the executable ask if the normal buffer
 would make it unaffordable. Whole-share dust, fees, broker restrictions and
-unavailable liquidity can prevent literal zero cash. Buying power is not
-the same as cash balance, particularly in a margin account.
-If Webull omits buying power, the bot waits; it does not substitute cash.
+unavailable liquidity can prevent literal zero cash. The Webull sandbox
+balance response has no `buying_power` field: it reports USD `cash_balance`
+plus leveraged `day_buying_power` (4x) and `overnight_buying_power` (2x). The
+bot uses `buying_power` when Webull reports it, otherwise the USD
+`cash_balance`; it never sizes from margin multipliers or account equity. If
+both fields are missing, the bot waits. Short proceeds raise cash, so short
+follow-up chunks are capped at the starting budget minus filled notional.
 Partial canceled/unpriced fills, exits, deadlines and reconciliation pauses
 stop or suspend further allocation. Each liquidation order is also capped;
 all chunks remain one ledger trade until matched exits and flatness.
@@ -743,11 +747,12 @@ uses 98% for legacy market-order sizing, rounds down to whole shares, and retain
 share limit. Long sizing uses the latest ask; short sizing uses the latest bid.
 Missing or nonpositive buying power blocks entries, with no fixed-budget fallback.
 Zero buying power is preserved; account equity is never substituted for missing
-buying power. Cash balance is used only when the buying-power field is absent.
+buying power. Cash balance is used only when the buying-power field is absent,
+which is the normal Webull sandbox response.
 Missing funds block entry scans without disabling existing-position exit management.
 Whole shares, the share cap, market-price changes, and broker margin rules can
-leave funds unused or cause rejection. Margin buying power may include leverage;
-it is not the cash balance or equity. Full-budget sizing is highly concentrated.
+leave funds unused or cause rejection. Webull's day and overnight margin buying
+power include leverage and are not used. Full-budget sizing is highly concentrated.
 The installed command's full-allocation mode instead continues with follow-up
 chunks and a limit-order remainder, as described above.
 

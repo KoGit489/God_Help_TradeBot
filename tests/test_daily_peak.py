@@ -102,6 +102,30 @@ def test_full_allocation_spends_all_power_in_capped_chunks_and_limit_tail(tmp_pa
     assert not ledger.data["active"]
 
 
+def test_short_allocation_chunks_stop_at_starting_budget_despite_short_proceeds(tmp_path):
+    from god_help_tradebot.screen import MarketSnapshot, RankedCandidate, ProfiledCandidate
+
+    budget = Decimal(199999 * 2 + 1245)
+    broker = PaperBroker(budget)
+    broker.get_buying_power = lambda: broker.cash  # short fills credit proceeds, like Webull cash_balance
+    quote = Quote("TEST", Decimal("1"), Decimal("1"), Decimal("1"))
+    broker.last_quotes["TEST"] = quote
+    ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
+    config = BotConfig(daily_peak_mode=True, account_price_priority=True, full_account_allocation=True)
+    loop = MonitorLoop(broker, config, now_provider=_now, performance_store=ledger, allow_entries=True,
+                       allow_shorts=True, snapshot_provider=lambda: [])
+    snapshot = MarketSnapshot("TEST", 1, 2, 100000, 100000, 1, 1, 1, 1)
+    summary = LoopSummary()
+    loop._enter((ProfiledCandidate(RankedCandidate(snapshot, 0.9), "loser"), False), summary)
+    for _ in range(6):
+        broker.process_quote(quote)
+        loop.run_once(summary)
+    assert [(order.side, order.quantity) for order in summary.entries] == [
+        (OrderSide.SHORT, 199999), (OrderSide.SHORT, 199999), (OrderSide.SHORT, 1245)]
+    assert broker.positions["TEST"].quantity == -int(budget)
+    assert ledger.data["allocation"] is None
+
+
 def test_allocation_resumes_after_priced_fill_without_tracked_order(tmp_path):
     from god_help_tradebot.screen import MarketSnapshot, RankedCandidate, ProfiledCandidate
 

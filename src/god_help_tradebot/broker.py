@@ -660,7 +660,11 @@ class WebullSandboxBroker:
         return order
 
     def get_buying_power(self) -> Decimal | None:
-        """Current broker-reported buying power, never cash or account equity."""
+        """Unleveraged USD buying power: Webull's `buying_power` field when reported, else USD cash.
+
+        The sandbox balance response has no `buying_power` field; it reports `cash_balance` plus
+        margin day/overnight multipliers. Margin multipliers and account equity are never used.
+        """
         self._require_session()
         response = self.session.trade_client.account_v2.get_account_balance(self._resolve_account_id())
         if getattr(response, "status_code", 200) != 200:
@@ -677,7 +681,7 @@ class WebullSandboxBroker:
             if len(usd) != 1:
                 return None
             payload = usd[0]
-        value = _optional_decimal_field(payload, "buying_power")
+        value = _optional_decimal_field(payload, "buying_power", "cash_balance")
         return value if value is not None and value.is_finite() else None
 
     def get_order_status(self, client_order_id: str) -> dict[str, Any] | None:
