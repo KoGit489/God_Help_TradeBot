@@ -197,10 +197,28 @@ def test_pending_genuine_confirmation_does_not_trigger_paradox() -> None:
     assert second.entries[0].side.value == "BUY"
 
 
+def test_two_profiles_in_one_poll_do_not_complete_double_confirmation() -> None:
+    loop = MonitorLoop(
+        _broker_with_quote(), BotConfig(allow_shorts=True, prepop_fast_trigger=False),
+        confirmation=_always_pass, snapshot_provider=lambda: [_snap(change=3.0)],
+        now_provider=_open_now, allow_entries=True, flatten_before_close=False,
+    )
+    first = loop.run_once()
+    assert not first.entries
+    assert any(e.kind == "confirmation_pending" for e in first.events)
+    assert loop.run_once().entries[0].side.value == "BUY"
+
+
 def test_budget_exhaustion_is_not_a_failed_signal() -> None:
+    calls = []
+
+    def reject(symbol):
+        calls.append(symbol)
+        return SimpleNamespace(score=0.1, passed=False, signals_present=3)
+
     loop = MonitorLoop(
         _broker_with_quote(), BotConfig(allow_shorts=True, max_confirmations_per_cycle=1),
-        confirmation=lambda symbol: SimpleNamespace(score=0.1, passed=False, signals_present=3),
+        confirmation=reject,
         snapshot_provider=lambda: [_snap("FIRST"), _snap("SECOND")],
         now_provider=_open_now, allow_entries=True, flatten_before_close=False,
     )
@@ -208,3 +226,52 @@ def test_budget_exhaustion_is_not_a_failed_signal() -> None:
     assert not result.entries
     assert any(event.kind == "confirmation_budget" for event in result.events)
     assert not any(event.kind == "paradox_fallback" for event in result.events)
+    loop.run_once(result)
+    assert calls == ["FIRST", "SECOND"]
+    assert len(result.entries) == 1 and result.entries[0].side.value == "SHORT"
+    assert any(event.kind == "fallback_entry" for event in result.events)
+
+
+def test_deferred_main_candidate_gets_both_confirmations_before_fallback() -> None:
+    calls = []
+
+    def confirm(symbol):
+        calls.append(symbol)
+        return SimpleNamespace(score=0.9 if symbol == "SECOND" else 0.1,
+                               passed=symbol == "SECOND", signals_present=3)
+
+    loop = MonitorLoop(
+        _broker_with_quote(), BotConfig(allow_shorts=True, max_confirmations_per_cycle=1),
+        confirmation=confirm, snapshot_provider=lambda: [_snap("FIRST"), _snap("SECOND")],
+        now_provider=_open_now, allow_entries=True, flatten_before_close=False,
+    )
+    result = loop.run_once()
+    loop.run_once(result)
+    assert not result.entries
+    loop.run_once(result)
+    assert calls == ["FIRST", "SECOND", "SECOND"]
+    assert [(order.symbol, order.side.value) for order in result.entries] == [("SECOND", "BUY")]
+    assert not any(event.kind == "fallback_entry_candidate" for event in result.events)
+
+
+def test_rotating_rankings_cannot_starve_fallback_or_invert_an_unchecked_main() -> None:
+    from dataclasses import replace
+
+    calls = []
+
+    def reject(symbol):
+        calls.append(symbol)
+        return SimpleNamespace(score=0.1, passed=False, signals_present=3)
+
+    snapshots = [_snap("FIRST"), _snap("SECOND")]
+    loop = MonitorLoop(
+        _broker_with_quote(), BotConfig(allow_shorts=True, max_confirmations_per_cycle=1),
+        confirmation=reject, snapshot_provider=lambda: snapshots,
+        now_provider=_open_now, allow_entries=True, flatten_before_close=False,
+    )
+    result = loop.run_once()
+    # A weaker but still main-ranked new read must not be faded before examination.
+    snapshots[:] = [_snap("SECOND"), replace(_snap("NEW"), volume=210_000)]
+    loop.run_once(result)
+    assert calls == ["FIRST", "SECOND"]
+    assert [(order.symbol, order.side.value) for order in result.entries] == [("SECOND", "SHORT")]

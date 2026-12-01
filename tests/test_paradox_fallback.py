@@ -352,6 +352,31 @@ def test_paradox_fallback_targets_the_weakest_conviction() -> None:
     assert summary.entries[0].side is OrderSide.SHORT
 
 
+@pytest.mark.parametrize("permitted", ["WEAK1", None])
+def test_full_allocation_tries_next_eligible_fallback_or_stands_down(tmp_path, monkeypatch, permitted):
+    from god_help_tradebot.state import EquityPerformanceStore
+
+    broker = PaperBroker(10_000)
+    broker.get_buying_power = lambda: broker.cash
+    for snap in _two_bullish_survivors():
+        broker.last_quotes[snap.symbol] = Quote(snap.symbol, Decimal("3.99"), Decimal("4.01"), Decimal("4"))
+    ledger = EquityPerformanceStore(tmp_path / "ledger.json", "sandbox")
+    loop = MonitorLoop(
+        broker, BotConfig(daily_peak_mode=True, full_account_allocation=True, highest_score_priority=True,
+                          allow_shorts=True), performance_store=ledger, snapshot_provider=_two_bullish_survivors,
+        now_provider=_open_now, allow_entries=True,
+    )
+    monkeypatch.setattr(loop, "_paradox_tape_ok", lambda symbol, direction, summary: symbol == permitted)
+    summary = loop.run_once()
+    if permitted is None:
+        assert not summary.entries
+        assert any(e.kind == "fallback_no_pick" for e in summary.events)
+    else:
+        order, = summary.entries
+        assert (order.symbol, order.side) == (permitted, OrderSide.SHORT)
+        assert ledger.data["orders"][ledger.key(order)]["fallback"] is True
+
+
 def test_with_grain_fallback_keeps_the_strongest_conviction() -> None:
     broker = PaperBroker(10_000)
     loop = MonitorLoop(

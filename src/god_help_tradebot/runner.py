@@ -173,6 +173,9 @@ def run_bot(
     )
     if config.daily_peak_mode:
         daily = performance_store.data["daily_reviews"]
+        logger.info("[fallback_policy] enabled=%s inverse=%s tape_guard=%s shorts_enabled=%s main_checks_per_poll=%s",
+                    loop.config.allow_fallback, loop.config.paradox_fallback, loop.config.paradox_trend_guard,
+                    loop.allow_shorts, loop.config.max_confirmations_per_cycle)
         logger.info("[daily_reviews_ready] epoch=%s new_completed=%s main_graded=%s fallback_graded=%s reserve=$%s",
                     daily["started_at"], len(performance_store.data["trades"]) - daily["trade_offset"],
                     sum(result["strategy"] == "main" for result in daily["peak_results"].values()),

@@ -570,7 +570,7 @@ class WebullSandboxBroker:
 
     def _get_session_quote(self, ticker: str) -> Quote | None:
         from datetime import datetime
-        from .orderflow import market_time
+        from .orderflow import depth_quote_time
         from .schedule import EASTERN, equity_order_session
 
         now = datetime.now(EASTERN)
@@ -594,7 +594,7 @@ class WebullSandboxBroker:
             return None
         if str(payload.get("symbol") or basic.get("symbol") or "").upper() != ticker:
             return None
-        timestamp = market_time(payload.get("time") or payload.get("timestamp") or basic.get("timestamp"))
+        timestamp = depth_quote_time(payload)
         if timestamp is None or not 0 <= (now - timestamp).total_seconds() <= 30:
             return None
         bids = payload.get("bids", [])
@@ -613,12 +613,13 @@ class WebullSandboxBroker:
         tickers = list(dict.fromkeys(s.upper() for s in symbols if s and s.strip()))
         if not tickers or self.session is None:
             return {}
-        options = {"extend_hour_required": True, "overnight_required": True} if getattr(self, "daily_peak_mode", False) else {}
+        peak_mode = getattr(self, "daily_peak_mode", False)
+        options = {"extend_hour_required": True, "overnight_required": True} if peak_mode else {}
         response = self.session.data_client.market_data.get_snapshot(tickers, US_STOCK_CATEGORY, **options)
         quotes: dict[str, Quote] = {}
         for record in _payload_records(response):
             try:
-                quote = _quote_from_snapshot(record)
+                quote = _quote_from_snapshot(record, require_spread=peak_mode)
             except ValueError:
                 continue
             quotes[quote.symbol] = quote
@@ -867,21 +868,28 @@ def webull_error_code(error: Exception) -> str:
     return f"HTTP_{status}" if status is not None else type(error).__name__
 
 
+def _optional_decimal_field(record: dict[str, Any], *names: str) -> Decimal | None:
+    for name in names:
+        value = record.get(name)
+        if value not in (None, ""):
+            return Decimal(str(value))
+    return None
+
+
 def _decimal_field(
     record: dict[str, Any],
     *names: str,
     default: Decimal | None = None,
 ) -> Decimal:
-    for name in names:
-        value = record.get(name)
-        if value not in (None, ""):
-            return Decimal(str(value))
+    value = _optional_decimal_field(record, *names)
+    if value is not None:
+        return value
     if default is not None:
         return default
     raise ValueError(f"record is missing a numeric value for {names[0]}")
 
 
-def _quote_from_snapshot(record: dict[str, Any]) -> Quote:
+def _quote_from_snapshot(record: dict[str, Any], *, require_spread: bool = False) -> Quote:
     last = _decimal_field(record, "price", "close", "last")
     symbol = str(record.get("symbol") or record.get("ticker") or "").upper()
     if not symbol:
@@ -889,21 +897,21 @@ def _quote_from_snapshot(record: dict[str, Any]) -> Quote:
     overnight_price = Decimal(str(record["ovn_price"])) if record.get("ovn_price") not in (None, "") else None
     overnight_change = Decimal(str(record["ovn_change_ratio"])) * Decimal("100") if record.get("ovn_change_ratio") not in (None, "") else None
     overnight_volume = Decimal(str(record["ovn_volume"])) if record.get("ovn_volume") not in (None, "") else None
-    extended_price = Decimal(str(record["ext_price"])) if record.get("ext_price") not in (None, "") else None
-    extended_change = Decimal(str(record["ext_change_ratio"])) * Decimal("100") if record.get("ext_change_ratio") not in (None, "") else None
-    extended_volume = Decimal(str(record["ext_volume"])) if record.get("ext_volume") not in (None, "") else None
+    extended_price = _optional_decimal_field(record, "extend_hour_last_price", "ext_price")
+    extended_change = _optional_decimal_field(record, "extend_hour_change_ratio", "ext_change_ratio")
+    extended_volume = _optional_decimal_field(record, "extend_hour_volume", "ext_volume")
     return Quote(
         symbol=symbol,
-        bid=_decimal_field(record, "bid", default=last),
-        ask=_decimal_field(record, "ask", default=last),
+        bid=_decimal_field(record, "bid", default=None if require_spread else last),
+        ask=_decimal_field(record, "ask", default=None if require_spread else last),
         last=last,
-        bid_volume=(Decimal(str(record["bid_volume"])) if record.get("bid_volume") not in (None, "") else None),
-        ask_volume=(Decimal(str(record["ask_volume"])) if record.get("ask_volume") not in (None, "") else None),
+        bid_volume=_optional_decimal_field(record, "bid_size", "bid_volume"),
+        ask_volume=_optional_decimal_field(record, "ask_size", "ask_volume"),
         overnight_price=overnight_price,
         overnight_change_ratio=overnight_change,
         overnight_volume=overnight_volume,
         extended_price=extended_price,
-        extended_change_ratio=extended_change,
+        extended_change_ratio=extended_change * 100 if extended_change is not None else None,
         extended_volume=extended_volume,
     )
 

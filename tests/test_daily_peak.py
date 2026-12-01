@@ -466,6 +466,34 @@ def test_overnight_quotes_require_matching_symbol_and_fresh_timestamp(monkeypatc
     assert broker._get_session_quote("TEST") is None
 
 
+def test_extended_discovery_and_limit_use_webull_snapshot_and_depth_fields(monkeypatch):
+    from god_help_tradebot.autoscreen import enrich_with_quotes
+    from god_help_tradebot.broker import WebullSandboxBroker, WebullSessionConfig
+    from god_help_tradebot.screen import MarketSnapshot
+    import god_help_tradebot.schedule as schedule
+
+    monkeypatch.setattr(schedule, "equity_order_session", lambda now: "ALL")
+    now_ms = int(datetime.now(EASTERN).timestamp() * 1000)
+    row = {"symbol": "TEST", "price": "95", "bid": "99", "ask": "100",
+           "extend_hour_last_price": "99.5", "extend_hour_change_ratio": "0.025", "extend_hour_volume": "12000"}
+    depth = {"symbol": "TEST", "quote_time": str(now_ms), "bids": [{"price": "99", "size": "50"}],
+             "asks": [{"price": "100", "size": "25"}]}
+    market = SimpleNamespace(get_snapshot=lambda *a, **kw: SimpleNamespace(status_code=200, json=lambda: [row]),
+                             get_quotes=lambda *a, **kw: SimpleNamespace(status_code=200, json=lambda: depth))
+    broker = WebullSandboxBroker(session=SimpleNamespace(data_client=SimpleNamespace(market_data=market)),
+                                 config=WebullSessionConfig())
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), now_provider=_now)
+    snapshot = MarketSnapshot("TEST", 95, 1, 1000, 1000, 95, 95, 94, 96)
+    enriched, = enrich_with_quotes(broker, [snapshot])
+    assert (enriched.price, enriched.change_percent, enriched.volume) == (99.5, 2.5, 12000)
+    assert loop._execution_terms("TEST", OrderSide.BUY, "ALL") == (OrderType.LIMIT, 100.5)
+    depth.update(quote_time=str(now_ms - 60_000), timestamp=now_ms)
+    with pytest.raises(ValueError, match="valid executable quote"):
+        loop._execution_terms("TEST", OrderSide.BUY, "ALL")
+    del row["ask"]
+    assert not enrich_with_quotes(broker, [snapshot])
+
+
 def test_night_discovery_uses_overnight_quote_fields(monkeypatch):
     from god_help_tradebot.autoscreen import enrich_with_quotes
     from god_help_tradebot.screen import MarketSnapshot

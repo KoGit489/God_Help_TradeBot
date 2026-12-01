@@ -1,6 +1,7 @@
 ﻿from datetime import datetime, time
 from dataclasses import replace
 from decimal import Decimal
+from time import monotonic
 
 import pytest
 
@@ -17,8 +18,9 @@ from god_help_tradebot import (
     WebullSandboxBroker,
 )
 from god_help_tradebot.monitor import LoopSummary
-from god_help_tradebot.screen import MarketSnapshot
+from god_help_tradebot.screen import MarketSnapshot, ProfiledCandidate, RankedCandidate
 from god_help_tradebot.schedule import EASTERN
+from god_help_tradebot.state import EquityPerformanceStore
 
 
 def _open_market_now() -> datetime:
@@ -169,6 +171,7 @@ def test_missing_or_invalid_quote_uses_screen_price_during_core_market(quote):
     broker.get_latest_quote = lambda symbol: quote
     loop = MonitorLoop(broker, now_provider=_open_market_now, flatten_before_close=False)
     loop._discovery_cache = [_snapshot("TEST", 10.25, 9.0, 11.0)]
+    loop._discovery_at = monotonic()
 
     summary = LoopSummary()
     assert loop._spread_ok_at_entry("TEST", summary)
@@ -193,10 +196,73 @@ def test_core_screener_price_fallback_skips_live_quote_request():
     broker.get_latest_quote = lambda symbol: pytest.fail("CORE fallback should not request a live quote")
     loop = MonitorLoop(broker, now_provider=_open_market_now, flatten_before_close=False)
     loop._discovery_cache = [replace(_snapshot("TEST", 10.25, 9.0, 11.0), live_quote_available=False)]
+    loop._discovery_at = monotonic()
 
     summary = LoopSummary()
     assert loop._spread_ok_at_entry("TEST", summary)
     assert summary.events[-1].kind == "quote_fallback"
+
+
+@pytest.mark.parametrize("profile,side", [("momentum", OrderSide.BUY), ("loser", OrderSide.SHORT)])
+def test_core_screener_estimate_reaches_full_allocation_market_order(tmp_path, profile, side):
+    broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
+    broker.session = None
+    broker.get_latest_quote = lambda symbol: None
+    power = iter([Decimal("2000"), Decimal("1000")])
+    broker.get_buying_power = lambda: next(power)
+    paper = PaperBroker(2000)
+    broker.submit_order = paper.submit_order
+    loop = MonitorLoop(broker, BotConfig(full_account_allocation=True, daily_peak_mode=True),
+                       allow_shorts=True, now_provider=_open_market_now,
+                       performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"))
+    snapshot = replace(_snapshot("TEST", 10, 9, 11), bid=10, ask=10, live_quote_available=False)
+    loop._discovery_cache = [snapshot]
+    loop._discovery_at = monotonic()
+    summary = LoopSummary()
+    loop._enter((ProfiledCandidate(RankedCandidate(snapshot, 1.0), profile), False), summary)
+
+    order, = summary.entries
+    assert (order.side, order.order_type, order.quantity) == (side, OrderType.MARKET, 98)
+    assert order.limit_price is None
+    assert loop._entry_quote is None
+
+
+def test_expired_screener_cache_cannot_authorize_quote_fallback():
+    from god_help_tradebot.autoscreen import DISCOVERY_REFRESH_SECONDS
+
+    broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
+    broker.get_latest_quote = lambda symbol: None
+    loop = MonitorLoop(broker, now_provider=_open_market_now)
+    loop._discovery_cache = [replace(_snapshot("TEST", 10, 9, 11), live_quote_available=False)]
+    loop._discovery_at = monotonic() - DISCOVERY_REFRESH_SECONDS - 1
+    summary = LoopSummary()
+    assert not loop._spread_ok_at_entry("TEST", summary)
+    assert summary.events[-1].kind == "quote_rejected"
+
+
+def test_short_market_rejection_cannot_turn_screen_price_into_limit(tmp_path):
+    broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
+    broker.session = None
+    broker.get_latest_quote = lambda symbol: None
+    broker.get_buying_power = lambda: Decimal("1000")
+    attempts = []
+
+    def reject_market(symbol, side, quantity, order_type, **kwargs):
+        attempts.append(order_type)
+        raise RuntimeError("HTTP Status: 417, Code: OPENAPI_ORDER_TYPE_NOT_SUPPORT")
+
+    broker.submit_order = reject_market
+    loop = MonitorLoop(broker, BotConfig(full_account_allocation=True, daily_peak_mode=True),
+                       allow_shorts=True, now_provider=_open_market_now,
+                       performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"))
+    snapshot = replace(_snapshot("TEST", 10, 9, 11), bid=10, ask=10, live_quote_available=False)
+    loop._discovery_cache = [snapshot]
+    loop._discovery_at = monotonic()
+    summary = LoopSummary()
+    loop._enter((ProfiledCandidate(RankedCandidate(snapshot, 1.0), "loser"), False), summary)
+    assert attempts == [OrderType.MARKET]
+    assert not summary.entries
+    assert summary.events[-1].kind == "entry_quote_wait"
 
 
 def test_valid_but_wide_live_quote_remains_rejected():

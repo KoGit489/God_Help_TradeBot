@@ -74,6 +74,10 @@ class _AccountReadUnavailable(RuntimeError):
     pass
 
 
+class _EntryPricingUnavailable(ValueError):
+    pass
+
+
 class MonitorLoop:
     """Poll-driven position monitor and bracket-exit manager."""
 
@@ -163,8 +167,12 @@ class MonitorLoop:
         self._startup_positions_checked = False
         # Consecutive confirmation passes per symbol/direction for double
         # confirmation; entries need two in a row when the config requires it.
-        self._confirm_streak: dict[tuple[str, str], int] = {}
-        self._confirm_streak_date: Any | None = None
+        self._confirmed_last_poll: set[tuple[str, str]] = set()
+        self._confirmed_this_poll: set[tuple[str, str]] = set()
+        self._selection_session: tuple[date, str] | None = None
+        # An interrupted main pass keeps identities, never quotes or tradable picks.
+        # True = ruled out in this pass; False = still needs a confirmation.
+        self._main_review: dict[tuple[str, str], bool] = {}
         # Deep confirmations spent this cycle; wide nets stay within budget.
         self._confirm_budget_used = 0
         self._discovery_cache: list[MarketSnapshot] = []
@@ -232,6 +240,7 @@ class MonitorLoop:
         A single cycle failure is logged and the loop keeps running (resilience).
         """
         summary = summary or LoopSummary()
+        self._confirmed_last_poll, self._confirmed_this_poll = self._confirmed_this_poll, set()
         try:
             if self._account_recovery_required:
                 self._verify_account_recovery()
@@ -602,7 +611,7 @@ class MonitorLoop:
             raise ValueError("no supported outside-hours session for this order")
         quote = self.broker.get_latest_quote(symbol)
         if quote is None or any(not value.is_finite() or value <= 0 for value in (quote.bid, quote.ask, quote.last)) or quote.ask < quote.bid:
-            raise ValueError("outside-hours order requires a valid executable quote")
+            raise _EntryPricingUnavailable("limit order requires a valid executable quote")
         buffer = Decimal(str(self.config.max_limit_slippage_percent)) / 100
         price = quote.ask * (1 + buffer) if side is OrderSide.BUY else quote.bid * (1 - buffer)
         tick = Decimal("0.01") if price >= 1 else Decimal("0.0001")
@@ -625,7 +634,7 @@ class MonitorLoop:
     def _submit_execution_order(self, symbol: str, side: OrderSide, quantity: int,
                                 order_type: OrderType, summary: LoopSummary, *,
                                 trading_session: str, limit_price: float | None = None,
-                                entry: bool = False) -> PaperOrder:
+                                entry: bool = False, use_screen_estimate: bool = False) -> PaperOrder:
         """Fall back only after a definite rejection, never an uncertain write."""
         if self.performance_store is not None and self.performance_store.data.get("submission_uncertain"):
             raise ValueError("uncertain earlier submission requires broker reconciliation")
@@ -636,14 +645,22 @@ class MonitorLoop:
             if entry and self.config.full_account_allocation:
                 from .risk import allocation_quantity
                 buying_power = self._account_value()
-                quote = self.broker.get_latest_quote(symbol) if limit_price is None else None
-                if quote is None and limit_price is None:
-                    quote = self._entry_quote
-                price = (Decimal(str(limit_price)) if limit_price is not None else
-                         quote.bid if quote is not None and side is OrderSide.SHORT else
-                         quote.ask if quote is not None else None)
-                if buying_power is None or price is None:
-                    raise ValueError("fresh buying power and execution price required")
+                if buying_power is None or not Decimal(str(buying_power)).is_finite() or buying_power <= 0:
+                    raise _EntryPricingUnavailable("positive current buying power required")
+                if limit_price is not None:
+                    price = Decimal(str(limit_price))
+                elif use_screen_estimate and order_type is OrderType.MARKET:
+                    snapshot = self._core_sizing_snapshot(symbol)
+                    if trading_session != "CORE" or snapshot is None:
+                        raise _EntryPricingUnavailable("no current CORE screener price for market sizing")
+                    price = Decimal(str(snapshot.price))
+                else:
+                    quote = self.broker.get_latest_quote(symbol) or self._entry_quote
+                    if quote is None or quote.symbol != symbol:
+                        raise _EntryPricingUnavailable("current execution quote required")
+                    price = quote.bid if side is OrderSide.SHORT else quote.ask
+                    if not price.is_finite() or price <= 0:
+                        raise _EntryPricingUnavailable("positive execution price required")
                 power = Decimal(str(buying_power))
                 requested = min(quantity, allocation_quantity(power, price, power, order_type))
                 if requested < 1 and order_type is OrderType.MARKET:
@@ -658,7 +675,7 @@ class MonitorLoop:
                         requested = min(quantity, allocation_quantity(power, touch, power, OrderType.LIMIT))
                         limit_price = float(touch)
                 if requested < 1:
-                    raise ValueError("available buying power cannot fund another whole share at the limit")
+                    raise _EntryPricingUnavailable("available buying power cannot fund another whole share at the limit")
             plan = self.exit_plans.get(symbol)
             if (self.config.daily_peak_mode and not entry and limit_price is not None
                     and plan is not None and not plan.liquidation_requested and not self._at_flatten_time()):
@@ -810,7 +827,7 @@ class MonitorLoop:
                     order_type,
                     summary,
                     trading_session=trading_session,
-                    **({"limit_price": limit_price} if limit_price is not None else {}),
+                    limit_price=limit_price,
                 )
                 if requested < quantity:
                     summary.events.append(
@@ -1024,22 +1041,28 @@ class MonitorLoop:
             return
         account_value = self._account_value()
         quote = self._entry_quote
-        if account_value is None or quote is None:
+        if account_value is None:
             return
-        order_type, limit_price = self._execution_terms(symbol, side, self._exit_trading_session())
+        if quote is None:
+            snapshot = self._core_sizing_snapshot(symbol)
+            if snapshot is None:
+                return
+            touch = Decimal(str(snapshot.price))
+        else:
+            touch = quote.bid if side is OrderSide.SHORT else quote.ask
         from .risk import allocation_quantity
 
         remaining = Decimal(str(account_value))
-        touch = quote.bid if side is OrderSide.SHORT else quote.ask
         quantity = allocation_quantity(remaining, touch, remaining, OrderType.LIMIT)
         if quantity < 1:
             self._stop_allocation(summary, f"deployable remainder ${max(Decimal('0'), remaining)} cannot fund another whole share")
             return
         try:
+            order_type, limit_price = self._execution_terms(symbol, side, self._exit_trading_session())
             order = self._submit_execution_order(symbol, side, quantity, order_type, summary,
-                                             trading_session=self._exit_trading_session(),
-                                             entry=True,
-                                             **({"limit_price": limit_price} if limit_price is not None else {}))
+                                                 trading_session=self._exit_trading_session(),
+                                                 entry=True, use_screen_estimate=quote is None,
+                                                 limit_price=limit_price)
         except ValueError as error:
             summary.events.append(LoopEvent("allocation_wait", symbol, str(error)))
             return
@@ -1083,11 +1106,14 @@ class MonitorLoop:
         if self._entry_blocked_date != today:
             self._entry_blocked.clear()
             self._entry_blocked_date = today
-        if self._confirm_streak_date != today:
-            self._confirm_streak.clear()
-            self._confirm_streak_date = today
+        selection_session = (today, self._exit_trading_session())
+        if self._selection_session != selection_session:
+            self._confirmed_last_poll.clear()
+            self._main_review.clear()
+            self._selection_session = selection_session
         snapshots = [s for s in self._gather_snapshots() if s.symbol not in self._entry_blocked]
         if not snapshots:
+            self._main_review.clear()
             return
         self._record(snapshots)
 
@@ -1181,7 +1207,6 @@ class MonitorLoop:
 
         Returns (profiled_candidate, is_fallback) or None when nothing qualifies.
         """
-        awaiting_confirmation = False
         self._selection_budget = None
         if self.config.account_price_priority or self.config.full_account_allocation:
             from .risk import MARKET_ORDER_HEADROOM
@@ -1197,9 +1222,23 @@ class MonitorLoop:
                          and self.config.accepts_price(snapshot.bid)
                          and 0 < Decimal(str(snapshot.ask)) <= budget
                          and Decimal(str(snapshot.price)) <= budget]
-        for profiled in self._ranked_profiles(snapshots):
-            symbol = profiled.candidate.snapshot.symbol
-            if self.config.daily_peak_mode and not self._core_session_open() and profiled.profile in ("fade", "loser"):
+        ranked = {(p.candidate.snapshot.symbol, p.profile): p for p in self._ranked_profiles(snapshots)}
+        carried = self._main_review
+        work = sorted((key for key in ranked if not carried.get(key)), key=lambda key: (
+            key not in carried, (key[0], self._profile_side(key[1])) not in self._confirmed_last_poll,
+        ))
+        examined = {key for key in ranked if carried.get(key)}
+        pending: set[tuple[str, str]] = set()
+        deferred: set[tuple[str, str]] = set()
+        for index, key in enumerate(work):
+            symbol, profile = key
+            profiled = ranked[key]
+            if self._confirm_budget_used >= self.config.max_confirmations_per_cycle:
+                deferred.update(work[index:])
+                summary.events.append(LoopEvent("confirmation_budget", symbol, f"{len(deferred)} main checks deferred"))
+                break
+            examined.add(key)
+            if self.config.daily_peak_mode and profile in ("fade", "loser") and not self._short_entry_open():
                 continue
             if self.config.account_price_priority or self.config.full_account_allocation:
                 direction = "short" if profiled.profile in ("fade", "loser") else "long"
@@ -1209,32 +1248,38 @@ class MonitorLoop:
                     execution_price = self._entry_quote.bid if direction == "short" else self._entry_quote.ask
                     if execution_price > budget:
                         continue
-            if self._confirm_budget_used >= self.config.max_confirmations_per_cycle:
-                summary.events.append(
-                    LoopEvent("confirmation_budget", symbol, "deep-check budget spent; resumes next poll")
-                )
-                return None
-            previous_events = len(summary.events)
+            direction = self._profile_side(profile)
             if self._passes_confirmation(
-                symbol,
-                summary,
-                direction=self._profile_side(profiled.profile),
-                fast=profiled.profile == "prepop",
+                symbol, summary, direction=direction, fast=profile == "prepop",
             ):
+                self._main_review.clear()
                 return profiled, False
-            awaiting_confirmation |= any(
-                event.kind == "confirmation_pending" for event in summary.events[previous_events:]
-            )
+            if (symbol, direction) in self._confirmed_this_poll:
+                pending.add(key)
+                examined.remove(key)
 
-        if awaiting_confirmation:
+        if pending or (deferred and (not carried or not deferred.isdisjoint(carried))):
+            # Finish this pass before fallback. A rotating feed cannot extend
+            # its original roster indefinitely with newly discovered tickers.
+            self._main_review = {
+                key: key in examined for key in ranked if not carried or key in carried or key in pending
+            }
             return None
 
-        # Forced fallback: relax gates progressively and take the best-odds survivor.
+        self._main_review = dict.fromkeys(deferred, False)
         if not self.config.allow_fallback:
             return None
         if not self._fallback_window_open():
             return None  # the tape hasn't developed yet — no fading blind
-        return self._best_odds_fallback(snapshots, summary)
+        if deferred:
+            unchecked_symbols = {symbol for symbol, _ in deferred}
+            snapshots = [s for s in snapshots if s.symbol not in unchecked_symbols]
+        chosen = self._best_odds_fallback(snapshots, summary)
+        if chosen is None:
+            summary.events.append(LoopEvent("fallback_no_pick", "scan", "no eligible fallback after main review"))
+        else:
+            self._main_review.clear()
+        return chosen
 
     def _paradox_tape_ok(self, symbol: str, direction: str, summary: LoopSummary) -> bool:
         """Never fade a read the tape is actively confirming.
@@ -1352,7 +1397,7 @@ class MonitorLoop:
         if self.allow_shorts:
             relaxed_bear = dataclasses.replace(relaxed, min_change_percent=1.0)
             bears = screen_loser_candidates(snapshots, relaxed_bear)
-        if self.config.daily_peak_mode and not self._core_session_open():
+        if self.config.daily_peak_mode and not self._short_entry_open():
             if self.config.paradox_fallback:
                 bulls = []
             else:
@@ -1362,13 +1407,19 @@ class MonitorLoop:
         # target (screens sort best-first, so take the tail). With-grain mode
         # wants the strongest survivor, as before.
         weakest = self.config.paradox_fallback
-        if self.config.account_price_priority:
+        if self.config.account_price_priority or self.config.full_account_allocation:
+            if weakest and not self.config.account_price_priority:
+                # The score-first strategy takes the tail of each ranked list on ties.
+                bulls = bulls[::-1]
+                bears = bears[::-1]
             candidates = [(candidate, "fallback") for candidate in bulls] + [
                 (candidate, "fallback_loser") for candidate in bears
             ]
             if not candidates:
                 return None
-            if weakest:
+            if not self.config.account_price_priority:
+                candidates.sort(key=lambda item: item[0].score, reverse=not weakest)
+            elif weakest:
                 candidates.sort(key=lambda item: (item[0].score, -item[0].snapshot.price))
             else:
                 candidates.sort(key=lambda item: (-item[0].snapshot.price, -item[0].score))
@@ -1391,10 +1442,11 @@ class MonitorLoop:
                 return None
             chosen, profile = selected
             read = "bullish" if profile == "fallback" else "bearish"
-            reason = (
-                f"weakest eligible {read} read (score {chosen.score}); inverse execution"
-                if weakest else "highest-priced affordable fallback"
-            )
+            reason = f"best-odds eligible {read} read (score {chosen.score})"
+            if weakest:
+                reason = f"weakest eligible {read} read (score {chosen.score}); inverse execution"
+            elif self.config.account_price_priority:
+                reason = "highest-priced affordable fallback"
             summary.events.append(LoopEvent("fallback_entry_candidate", chosen.snapshot.symbol,
                                             reason))
             return ProfiledCandidate(chosen, profile), True
@@ -1772,9 +1824,8 @@ class MonitorLoop:
             self._pending_entry = None
             return
         replacement = self._submit_execution_order(order.symbol, order.side, quantity, order_type, summary,
-                                               trading_session=self._exit_trading_session(),
-                                               entry=True,
-                                               **({"limit_price": price} if price is not None else {}))
+                                                   trading_session=self._exit_trading_session(),
+                                                   entry=True, limit_price=price)
         self._entry_order_ids.add(replacement.order_id)
         if self.performance_store:
             self.performance_store.track_order(replacement, "ENTRY", fallback=fallback, chase_anchor=anchor)
@@ -1816,7 +1867,7 @@ class MonitorLoop:
                         )
                     )
                 return  # shorting not enabled
-            if not self._core_session_open():
+            if not self._short_entry_open():
                 return  # Webull only accepts shorts during regular hours
             if paradox and profiled.profile == "fallback":
                 if not self._paradox_tape_ok(symbol, "short", summary):
@@ -1861,8 +1912,8 @@ class MonitorLoop:
             order = self._submit_execution_order(
                 snapshot.symbol, OrderSide.BUY, plan.quantity, order_type, summary,
                 trading_session=self._exit_trading_session(),
-                entry=True,
-                **({"limit_price": limit_price} if limit_price is not None else {}),
+                entry=True, use_screen_estimate=isinstance(self.broker, WebullSandboxBroker) and self._entry_quote is None,
+                limit_price=limit_price,
             )
         except ValueError as exc:
             if not self.config.daily_peak_mode:
@@ -1910,10 +1961,7 @@ class MonitorLoop:
 
     def _enter_short(self, profiled: ProfiledCandidate, summary: LoopSummary) -> None:
         """Enter a short on a fade/loser candidate: stop above, target below."""
-        if self.config.daily_peak_mode and not self._core_session_open():
-            return
-        session = get_trading_session(self._now().astimezone(EASTERN).date())
-        if self.config.daily_peak_mode and session is not None and self._now() >= session.exit_time:
+        if not self._short_entry_open():
             return
         snapshot = profiled.candidate.snapshot
         is_fallback = profiled.profile in ("fallback", "fallback_loser")
@@ -1941,7 +1989,11 @@ class MonitorLoop:
             order = self._submit_execution_order(
                 snapshot.symbol, OrderSide.SHORT, plan.quantity, order_type, summary,
                 trading_session="CORE", entry=True, limit_price=limit_price,
+                use_screen_estimate=isinstance(self.broker, WebullSandboxBroker) and self._entry_quote is None,
             )
+        except _EntryPricingUnavailable as exc:
+            summary.events.append(LoopEvent("entry_quote_wait", snapshot.symbol, str(exc)))
+            return
         except Exception as exc:
             if self._is_deterministic_rejection(exc):
                 self._entry_blocked.add(snapshot.symbol)
@@ -1980,21 +2032,22 @@ class MonitorLoop:
                 LoopEvent("fallback_entry", snapshot.symbol, "entered on relaxed best-odds gates")
             )
 
+    def _core_sizing_snapshot(self, symbol: str) -> MarketSnapshot | None:
+        from .autoscreen import DISCOVERY_REFRESH_SECONDS
+
+        if (not isinstance(self.broker, WebullSandboxBroker) or not self._core_session_open()
+                or self._discovery_at is None or time.monotonic() - self._discovery_at >= DISCOVERY_REFRESH_SECONDS):
+            return None
+        return next(
+            (s for s in self._discovery_cache if s.symbol == symbol and Decimal(str(s.price)).is_finite() and s.price > 0),
+            None,
+        )
+
     def _spread_ok_at_entry(self, symbol: str, summary: LoopSummary) -> bool:
         """Use a CORE screener-price fallback or re-check an available live spread."""
         self._entry_quote = None
-        screen_snapshot = next(
-            (snapshot for snapshot in self._discovery_cache if snapshot.symbol == symbol),
-            None,
-        )
-        if (
-            isinstance(self.broker, WebullSandboxBroker)
-            and self._core_session_open()
-            and screen_snapshot is not None
-            and not screen_snapshot.live_quote_available
-            and Decimal(str(screen_snapshot.price)).is_finite()
-            and screen_snapshot.price > 0
-        ):
+        screen_snapshot = self._core_sizing_snapshot(symbol)
+        if screen_snapshot is not None and not screen_snapshot.live_quote_available:
             summary.events.append(LoopEvent(
                 "quote_fallback", symbol,
                 f"using screener price ${screen_snapshot.price:.4f} for CORE market order; live spread unavailable",
@@ -2011,11 +2064,10 @@ class MonitorLoop:
                 or quote.ask < quote.bid
                 or quote.last <= 0
             ):
-                screen_price = screen_snapshot.price if screen_snapshot is not None else None
-                if self._core_session_open() and screen_price is not None and Decimal(str(screen_price)).is_finite() and screen_price > 0:
+                if screen_snapshot is not None:
                     summary.events.append(LoopEvent(
                         "quote_fallback", symbol,
-                        f"live quote unavailable; using current screener price ${screen_price:.4f} for CORE market-order sizing; spread not rechecked",
+                        f"live quote unavailable; using current screener price ${screen_snapshot.price:.4f} for CORE market-order sizing; spread not rechecked",
                     ))
                     return True
                 summary.events.append(
@@ -2097,15 +2149,15 @@ class MonitorLoop:
             fast and self.config.prepop_fast_trigger
         )
         if passed and require_double:
-            streak = self._confirm_streak.get(key, 0) + 1
-            self._confirm_streak[key] = streak
-            if streak < 2:
+            self._confirmed_this_poll.add(key)
+            if key not in self._confirmed_last_poll:
                 summary.events.append(
                     LoopEvent("confirmation_pending", symbol, f"{direction} pass 1/2; needs a second consecutive pass")
                 )
                 passed = False
         elif not passed:
-            self._confirm_streak.pop(key, None)
+            self._confirmed_last_poll.discard(key)
+            self._confirmed_this_poll.discard(key)
         summary.events.append(
             LoopEvent(
                 "confirmation",
@@ -2168,6 +2220,13 @@ class MonitorLoop:
         now = self._now()
         session = get_trading_session(now.date())
         return session is not None and session.market_open <= now < session.market_close
+
+    def _short_entry_open(self) -> bool:
+        now = self._now().astimezone(EASTERN)
+        session = get_trading_session(now.date())
+        return session is not None and session.market_open <= now < (
+            session.exit_time if self.config.daily_peak_mode else session.market_close
+        )
 
     def _market_open(self) -> bool:
         """True during the entry window; new entries stop at the flatten cutoff."""

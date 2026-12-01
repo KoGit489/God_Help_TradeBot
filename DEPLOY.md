@@ -28,10 +28,15 @@ During CORE hours, discovery uses screener prices without requesting batched
 quotes. Unknown liquidity receives no spread-based ranking bonus and a small
 pre-pop score penalty. The final per-symbol quote refresh is skipped for these
 fallback-priced candidates; `quote_fallback` records the estimated price used
-for sandbox market-order sizing. No executable spread is claimed for these
-entries. Paths that have an actual live quote still face the configured spread
+for sandbox market-order sizing. Full-account entries may use this estimate
+only for the same symbol during CORE, within the 60-second discovery refresh
+interval. They still re-read buying power at submission. The estimate never
+sets a limit price. Paths that have an actual live quote still face the configured spread
 check. Exits still use quotes, and outside-hours entries still require
-executable quotes for limit pricing. Market fills can differ from the scan
+executable quotes for limit pricing. Extended discovery reads Webull's
+`extend_hour_last_price` from snapshots with both sides of the spread. Limit
+pricing checks the depth response's `quote_time` and rejects quotes more than
+30 seconds old. Market fills can differ from the scan
 price; this fallback does not guarantee execution price or profitability.
 
 ## Trading-Period Peak Workflow
@@ -151,6 +156,23 @@ and `research_enabled` alongside peak mode. Main candidates are sorted by their
 screening scores rather than price or profile priority. Affordability, quote,
 confirmation, and tape checks still apply. The inverse fallback keeps targeting
 the weakest eligible read; its strategy is unchanged.
+
+Main takes the first look at each scan. If the confirmation budget runs out,
+`confirmation_budget` means that remaining symbol/profile checks resume on
+the next poll using current snapshots, not cached order prices. A main pick
+needing double confirmation must pass on **two consecutive polls**. A pending
+second check is not a rejection. When the main pass finishes without a pick,
+the bot evaluates fallback in the same poll. Newly arrived main candidates
+that did not fit the budget cannot be used as fallback before examination.
+
+In the installed peak strategy, fallback is eligible within the trading
+window, not only after the legacy first-hour delay. It checks relaxed volume
+and spread filters, review tightening, allowed direction, buying power and
+the configured tape guard. If the weakest inverse pick is ineligible it checks
+the next one; if none qualifies it logs `fallback_no_pick` and stands down.
+`fallback_policy` at startup shows the effective switches.
+`fallback_entry_candidate` is a selection, **not** a broker fill. Main and
+fallback still share the same daily trade allowance.
 
 Full allocation uses current broker buying power without a profit reserve
 or a fixed initial campaign budget. The ledger persists one

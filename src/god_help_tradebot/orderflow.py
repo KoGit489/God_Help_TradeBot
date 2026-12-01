@@ -19,6 +19,13 @@ def market_time(value: Any) -> datetime | None:
         return None
 
 
+def depth_quote_time(row: dict[str, Any]) -> datetime | None:
+    if "quote_time" in row:
+        return market_time(row["quote_time"])
+    basic = row.get("basic")
+    return market_time(row.get("time") or row.get("timestamp") or (basic.get("timestamp") if isinstance(basic, dict) else None))
+
+
 def records(payload: Any) -> list[dict[str, Any]]:
     if isinstance(payload, dict):
         for key in ("result", "data"):

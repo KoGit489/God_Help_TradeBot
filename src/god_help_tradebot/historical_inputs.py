@@ -309,7 +309,7 @@ class WebullInputCollector:
         return self.client.market_data.client.get_response(ApiRequest(path, version="v3", method="GET", query_params=parameters))
 
     def tick(self, now: datetime) -> dict[str, Any]:
-        from .orderflow import records
+        from .orderflow import depth_quote_time, records
 
         path = self.root / "collection.json"
         state = read_json(path, {"series": {}, "offset": 0})
@@ -344,9 +344,8 @@ class WebullInputCollector:
                 elif item["kind"] == "analysts":
                     result["available_at"] = now.isoformat()
                 elif item["kind"] == "quotes":
-                    basic = row.get("basic", {})
                     bids, asks = row.get("bids", []), row.get("asks", [])
-                    stamp = market_time(row.get("timestamp") or basic.get("timestamp"))
+                    stamp = depth_quote_time(row)
                     if not bids or not asks or stamp is None or stamp > now:
                         continue
                     result = {"available_at": stamp.isoformat(), "bid": bids[0]["price"], "ask": asks[0]["price"],
