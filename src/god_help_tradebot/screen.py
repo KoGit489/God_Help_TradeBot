@@ -25,6 +25,9 @@ class MarketSnapshot:
     extended_change_ratio: float | None = None
     extended_volume: float | None = None
     live_quote_available: bool = True
+    # Best live rank on the session's Top Gainer / Top Loser lists (1 = top), if listed.
+    gainer_rank: int | None = None
+    loser_rank: int | None = None
 
     @property
     def gap_percent(self) -> float | None:

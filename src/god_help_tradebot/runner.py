@@ -23,6 +23,7 @@ from .recorder import SessionRecorder, list_recorded_days
 from .state import StateStore, EquityPerformanceStore
 from .study import load_study_state, run_study, save_study_state, write_config_file
 from .schedule import get_trading_session
+from .topmovers import MoverListArchive
 
 LOG_FILE = Path("bot.log")
 
@@ -47,11 +48,14 @@ def _log_events(logger: logging.Logger, summary: LoopSummary, seen: int,
         log = logger.warning if event.kind == "service_unavailable_backoff" else logger.info
         log("[%s] %s: %s", event.kind, event.symbol, event.detail)
         if review_loggers:
-            channel = "all" if event.kind in ("trade_completed", "trade_performance_review", "loss_refinement") else (
-                "main" if event.kind.startswith("main_peak_") else
-                "fallback" if event.kind.startswith("fallback_peak_") else None
+            kind = event.kind
+            channel = "all" if kind in ("trade_completed", "trade_performance_review", "loss_refinement") else (
+                "main" if kind.startswith("main_peak_") else
+                "fallback" if kind.startswith("fallback_peak_") else
+                "top_mover" if kind.startswith("top_mover_") else
+                "top3" if kind.startswith("top3_mover_") else None
             )
-            if channel:
+            if channel and channel in review_loggers:
                 review_loggers[channel].info("[%s] %s: %s", event.kind, event.symbol, event.detail)
     return len(summary.events)
 
@@ -142,7 +146,8 @@ def run_bot(
         raise RuntimeError("daily peak mode requires the persistent execution and review ledger")
     review_loggers = {}
     if config.daily_peak_mode:
-        for channel, filename in (("all", "trade_accuracy.log"), ("main", "main_peak.log"), ("fallback", "fallback_peak.log")):
+        for channel, filename in (("all", "trade_accuracy.log"), ("main", "main_peak.log"), ("fallback", "fallback_peak.log"),
+                                  ("top_mover", "top_mover.log"), ("top3", "top3_mover.log")):
             review_logger = logging.getLogger(f"god_help_tradebot.review.{channel}")
             review_logger.setLevel(logging.INFO)
             review_logger.propagate = False
@@ -170,6 +175,7 @@ def run_bot(
         recorder=SessionRecorder(data_dir) if record_data else None,
         poll_seconds=poll_seconds,
         max_polls=max_polls,
+        mover_archive=MoverListArchive(Path(data_dir) / "top_movers") if config.daily_peak_mode else None,
     )
     if config.daily_peak_mode:
         daily = performance_store.data["daily_reviews"]
@@ -181,6 +187,11 @@ def run_bot(
                     sum(result["strategy"] == "main" for result in daily["peak_results"].values()),
                     sum(result["strategy"] == "fallback" for result in daily["peak_results"].values()),
                     performance_store.data["profit_reserve_usd"])
+        movers = performance_store.ensure_top_movers(loop._now())
+        logger.info("[top_mover_ready] list_level=%s/4 top3_level=%s/4 graded=%s pending=%s research_floor=%s target=4/5 (persistent)",
+                    performance_store.top_mover_level("list"), performance_store.top_mover_level("top3"),
+                    sum(result["status"] == "graded" for result in movers["results"].values()),
+                    len(performance_store.top_mover_pending()), movers["research_floor"])
 
     stop_requested = {"flag": False}
     research_worker = None
@@ -234,6 +245,10 @@ def run_bot(
                     research_worker.tick(loop._base_config)
                 except Exception as error:
                     logger.warning("[research_wait] %s: research error; account execution continues", type(error).__name__)
+                try:
+                    execution_controller.sync_top_mover_floor(loop, summary)
+                except Exception as error:
+                    logger.warning("[research_wait] %s: top-mover study sync error; account execution continues", type(error).__name__)
             loop.run_once(summary)
             if webull_history is not None and not loop._account_recovery_required:
                 try:

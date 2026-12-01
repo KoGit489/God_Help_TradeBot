@@ -1,8 +1,9 @@
 """Chart-pattern detection for intraday penny-stock momentum.
 
 Analyzes recent OHLCV bars (1m/5m/15m) for the classic day-trade setups that fit
-a single-day-hold strategy: bull flags, higher-low bases, and high-of-day
-breakouts with volume. Each detector returns a 0-1 score; the best pattern wins.
+a single-day-hold strategy: bull flags, higher-low bases, high-of-day breakouts
+with volume, and inverse head-and-shoulders bottoms (bearish mirrors include the
+head-and-shoulders top). Each detector returns a 0-1 score; the best pattern wins.
 Missing bar data degrades to neutral rather than failing the candidate.
 """
 
@@ -132,6 +133,62 @@ def breakout_score(bars: list[Bar]) -> float:
     return round(break_strength * 0.6 + vol_expansion * 0.4, 4)
 
 
+def _swing_points(values: list[float], *, highs: bool, window: int = 2) -> list[int]:
+    """Indices of local extremes that dominate `window` bars on each side."""
+    points: list[int] = []
+    for index in range(window, len(values) - window):
+        neighborhood = values[index - window:index + window + 1]
+        if values[index] == (max(neighborhood) if highs else min(neighborhood)) and (
+            not points or index - points[-1] > window
+        ):
+            points.append(index)
+    return points
+
+
+def _shoulders_score(bars: list[Bar], *, top: bool) -> float:
+    """Head-and-shoulders (top) or inverse (bottom) completed by a recent neckline break."""
+    if len(bars) < 15:
+        return 0.0
+    pivots = [b.high for b in bars] if top else [b.low for b in bars]
+    troughs = [b.low for b in bars] if top else [b.high for b in bars]
+    close = bars[-1].close
+    best = 0.0
+    points = _swing_points(pivots, highs=top)
+    for left_index, head_index, right_index in zip(points, points[1:], points[2:]):
+        if right_index < len(bars) - 12:
+            continue  # the right shoulder must be recent for the break to matter now
+        left, head, right = pivots[left_index], pivots[head_index], pivots[right_index]
+        if min(left, head, right) <= 0:
+            continue
+        if top:
+            beyond = head - max(left, right)
+            retested = any(value > right for value in pivots[right_index + 1:])
+            neckline = min(min(troughs[left_index:head_index + 1]), min(troughs[head_index:right_index + 1]))
+            depth = (neckline - close) / neckline if neckline > 0 else 0.0
+        else:
+            beyond = min(left, right) - head
+            retested = any(value < right for value in pivots[right_index + 1:])
+            neckline = max(max(troughs[left_index:head_index + 1]), max(troughs[head_index:right_index + 1]))
+            depth = (close - neckline) / neckline if neckline > 0 else 0.0
+        gap = abs(left - right) / max(left, right)
+        if beyond < head * 0.005 or gap > 0.03 or retested or depth <= 0:
+            continue  # head 0.5%+ beyond both shoulders, shoulders within 3%, unbroken since, neckline broken
+        prominence = min(beyond / head / 0.03, 1.0)
+        symmetry = 1 - gap / 0.03
+        best = max(best, round(0.35 * symmetry + 0.25 * prominence + 0.4 * min(depth / 0.02, 1.0), 4))
+    return best
+
+
+def head_shoulders_score(bars: list[Bar]) -> float:
+    """Bearish head-and-shoulders top: three swing highs (middle highest), close below the neckline."""
+    return _shoulders_score(bars, top=True)
+
+
+def inverse_head_shoulders_score(bars: list[Bar]) -> float:
+    """Bullish inverse head-and-shoulders: three swing lows (middle lowest), close above the neckline."""
+    return _shoulders_score(bars, top=False)
+
+
 def detect_pattern(bars: list[Bar], symbol: str) -> PatternReport:
     """Score all patterns and report the strongest one found."""
     if not bars:
@@ -141,6 +198,7 @@ def detect_pattern(bars: list[Bar], symbol: str) -> PatternReport:
         "bull_flag": bull_flag_score(bars),
         "higher_lows": higher_lows_score(bars),
         "breakout": breakout_score(bars),
+        "inverse_head_shoulders": inverse_head_shoulders_score(bars),
     }
     best_name = max(scores, key=scores.get)
     best = scores[best_name]
@@ -215,6 +273,7 @@ def detect_bear_pattern(bars: list[Bar], symbol: str) -> PatternReport:
         "bear_flag": bear_flag_score(bars),
         "lower_highs": lower_highs_score(bars),
         "breakdown": breakdown_score(bars),
+        "head_shoulders": head_shoulders_score(bars),
     }
     best_name = max(scores, key=scores.get)
     best = scores[best_name]
@@ -300,7 +359,9 @@ __all__ = [
     "bull_flag_score",
     "detect_bear_pattern",
     "detect_pattern",
+    "head_shoulders_score",
     "higher_lows_score",
+    "inverse_head_shoulders_score",
     "lower_highs_score",
     "pattern_score_for_symbol",
     "trend_direction",

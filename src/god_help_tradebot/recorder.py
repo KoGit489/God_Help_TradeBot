@@ -66,6 +66,8 @@ class SessionRecorder:
             "extended_volume": snapshot.extended_volume,
             "open_price": snapshot.open_price,
             "previous_close": snapshot.previous_close,
+            "gainer_rank": snapshot.gainer_rank,
+            "loser_rank": snapshot.loser_rank,
         }
 
     @staticmethod

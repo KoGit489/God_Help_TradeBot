@@ -87,6 +87,42 @@ class StateStore:
         self.save(plans)
 
 
+def _validate_top_movers(section: Any, trades: list[dict[str, Any]]) -> None:
+    """Strictly check the persistent Top Gainer/Loser review section."""
+    if not isinstance(section, dict) or type(section.get("trade_offset")) is not int \
+            or not 0 <= section["trade_offset"] <= len(trades):
+        raise ValueError("invalid top mover epoch")
+    results = section.get("results")
+    if not isinstance(results, dict):
+        raise ValueError("invalid top mover results")
+    eligible = {trade["trade_id"] for trade in trades[section["trade_offset"]:]
+                if trade.get("daily_peak") and not trade.get("fallback")}
+    if not set(results) <= eligible:
+        raise ValueError("invalid top mover trade IDs")
+    graded = 0
+    for result in results.values():
+        if not isinstance(result, dict) or result.get("status") not in ("graded", "unavailable"):
+            raise ValueError("invalid top mover result")
+        if result["status"] == "graded":
+            graded += 1
+            if type(result.get("on_list")) is not bool or type(result.get("top3")) is not bool \
+                    or (result["top3"] and not result["on_list"]):
+                raise ValueError("invalid top mover placement")
+    for kind in ("list", "top3"):
+        history = section.get(kind)
+        if not isinstance(history, list) or any(
+            not isinstance(review, dict) or type(review.get("wins")) is not int
+            or not 0 <= review["wins"] <= 5 or review.get("through_trade") != (index + 1) * 5
+            for index, review in enumerate(history)
+        ) or len(history) * 5 > graded:
+            raise ValueError("invalid top mover review history")
+    floor = section.get("research_floor")
+    if not isinstance(floor, dict) or set(floor) != {"list", "top3"} or any(
+        type(value) is not int or not 0 <= value <= 4 for value in floor.values()
+    ) or not isinstance(section.get("floor_history"), list):
+        raise ValueError("invalid top mover research floor")
+
+
 class EquityPerformanceStore:
     def __init__(self, path: str | Path, account_id: str) -> None:
         self.path = Path(path)
@@ -99,6 +135,7 @@ class EquityPerformanceStore:
             "allocation": None,
             "execution_refinements": {"active": None, "history": [], "rejected": []},
             "loss_adaptive": {}, "loss_refinement_history": [],
+            "top_movers": None,
         }
         if self.path.exists():
             try:
@@ -209,6 +246,8 @@ class EquityPerformanceStore:
                     or not 0 <= review["wins"] <= 5 for review in fallback_reviews
                 ) or len(fallback_reviews) * 5 > sum(trade.get("fallback") is True for trade in loaded["trades"]):
                     raise ValueError("invalid fallback reviews")
+                if self.data["top_movers"] is not None:
+                    _validate_top_movers(self.data["top_movers"], loaded["trades"])
             except (OSError, ValueError, TypeError, KeyError, InvalidOperation) as error:
                 raise RuntimeError("Equity performance ledger unreadable or belongs to another account; reconcile before startup") from error
         else:
@@ -452,6 +491,108 @@ class EquityPerformanceStore:
             start += 5
         self.save()
         return reviews
+
+    # --- Top Gainer / Top Loser reviews (main strategy only) -----------------------
+
+    @staticmethod
+    def _is_main_peak_trade(trade: dict[str, Any]) -> bool:
+        return bool(trade.get("daily_peak")) and not trade.get("fallback")
+
+    def ensure_top_movers(self, now: datetime) -> dict[str, Any]:
+        """Create the persistent top-mover section once; grading starts with the newest gradable day."""
+        section = self.data.get("top_movers")
+        if section is not None:
+            return section
+        from .topmovers import capturable_day, trade_day
+
+        reference = capturable_day(now) or now.astimezone(EASTERN).date()
+        trades = self.data["trades"]
+        offset = next((index for index, trade in enumerate(trades) if trade_day(trade) >= reference), len(trades))
+        section = {"started_at": now.isoformat(), "trade_offset": offset, "results": {},
+                   "list": [], "top3": [], "research_floor": {"list": 0, "top3": 0}, "floor_history": []}
+        self.data["top_movers"] = section
+        self.save()
+        return section
+
+    def top_mover_trades(self) -> list[dict[str, Any]]:
+        section = self.data.get("top_movers")
+        if section is None:
+            return []
+        return [trade for trade in self.data["trades"][section["trade_offset"]:] if self._is_main_peak_trade(trade)]
+
+    def top_mover_pending(self) -> list[dict[str, Any]]:
+        section = self.data.get("top_movers")
+        if section is None:
+            return []
+        return [trade for trade in self.top_mover_trades() if trade["trade_id"] not in section["results"]]
+
+    def top_mover_level(self, kind: str) -> int:
+        """Persistent tightening level 0-4: missed 4/5 reviews, never below the research floor."""
+        from .topmovers import review_level
+
+        section = self.data.get("top_movers")
+        if section is None:
+            return 0
+        return max(review_level(section[kind]), section["research_floor"][kind])
+
+    def record_top_mover(self, trade: dict[str, Any], result: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
+        """Store one trade's list placement (or unavailability) and run any due 5-trade reviews."""
+        section = self.data["top_movers"]
+        if trade["trade_id"] in section["results"] or not self._is_main_peak_trade(trade):
+            return []
+        from .topmovers import trade_day
+
+        section["results"][trade["trade_id"]] = {
+            **result, "symbol": trade["symbol"], "direction": trade["direction"],
+            "day": trade_day(trade).isoformat(), "graded_at": now.isoformat(),
+        }
+        reviews = self._review_top_movers(now)
+        self.save()
+        return reviews
+
+    def _review_top_movers(self, now: datetime) -> list[dict[str, Any]]:
+        from .topmovers import KINDS, MAX_LEVEL, review_level
+
+        section = self.data["top_movers"]
+        graded = []
+        for trade in self.top_mover_trades():
+            result = section["results"].get(trade["trade_id"])
+            if result is None:
+                break  # reviews follow trade order; wait for the earliest ungraded trade
+            if result["status"] == "graded":
+                graded.append((trade, result))
+        reviews = []
+        for kind in KINDS:
+            history = section[kind]
+            hit = "on_list" if kind == "list" else "top3"
+            start = len(history) * 5
+            while len(graded) - start >= 5:
+                window = graded[start:start + 5]
+                wins = sum(result[hit] is True for _, result in window)
+                review = {"kind": kind, "wins": wins, "trades": 5, "target_wins": 4,
+                          "through_trade": start + 5, "reviewed_at": now.isoformat(),
+                          "symbols": [trade["symbol"] for trade, _ in window],
+                          "ranks": [result["best_rank"] for _, result in window],
+                          "review_level": min(MAX_LEVEL, review_level(history) + (wins < 4))}
+                history.append(review)
+                review["level"] = self.top_mover_level(kind)
+                reviews.append(review)
+                start += 5
+        return reviews
+
+    def raise_top_mover_floor(self, kind: str, level: int, now: datetime, source: str) -> bool:
+        """Research can only raise (never lower) a persistent minimum level."""
+        from .topmovers import MAX_LEVEL
+
+        section = self.ensure_top_movers(now)
+        level = max(0, min(MAX_LEVEL, int(level)))
+        if level <= section["research_floor"][kind]:
+            return False
+        section["floor_history"].append({"kind": kind, "from": section["research_floor"][kind], "to": level,
+                                         "raised_at": now.isoformat(), "source": source})
+        section["research_floor"][kind] = level
+        self.save()
+        return True
 
     def _review_fallback(self, now: datetime) -> list[dict[str, Any]]:
         history = self.data["fallback_reviews"]

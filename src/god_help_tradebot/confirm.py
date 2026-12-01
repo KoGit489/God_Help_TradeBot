@@ -32,6 +32,11 @@ class ConfirmationReport:
     signals_present: int | None = None
     passed: bool = False
     orderflow_score: float | None = None
+    market_tape: str | None = None
+
+
+# Broad-market (SPY/QQQ) tape trading against the entry adds this to the bar; weights are unchanged.
+HOSTILE_TAPE_PENALTY = 0.03
 
 
 def _float(value: Any) -> float:
@@ -132,11 +137,14 @@ def confirm_candidate(
     pattern_provider: Callable[[str], PatternReport] | None = None,
     include_patterns: bool = True,
     include_orderflow: bool = False,
+    market_tape: str | None = None,
 ) -> ConfirmationReport:
     """Combine flow, analyst, news, and market-backdrop signals into a pass/fail.
 
     `market_news` is the broad macro/world backdrop fetched once per loop run and
     shared across candidates. When omitted, it is fetched on demand (cached).
+    `market_tape` ("up"/"down") is the broad-index trend; a falling tape raises
+    the bar for longs by HOSTILE_TAPE_PENALTY.
     """
     flow_score, large_ratio, net_flow = capital_flow_score(broker, symbol)
     rating_score, buy_ratio = analyst_rating_score(broker, symbol)
@@ -169,6 +177,8 @@ def confirm_candidate(
             market_articles = market.article_count
             # A hostile macro backdrop raises the bar; a favorable one lowers it.
             threshold = round(min_score - market_adjustment(market), 4)
+    if market_tape == "down":
+        threshold = round(threshold + HOSTILE_TAPE_PENALTY, 4)
 
     pattern_score: float | None = None
     pattern_name: str | None = None
@@ -219,6 +229,7 @@ def confirm_candidate(
         signals_present=signals_present,
         passed=score >= threshold,
         orderflow_score=tape_flow,
+        market_tape=market_tape,
     )
 
 
@@ -249,12 +260,13 @@ def confirm_candidate_bearish(
     pattern_provider: Callable[[str], PatternReport] | None = None,
     include_patterns: bool = True,
     include_orderflow: bool = False,
+    market_tape: str | None = None,
 ) -> ConfirmationReport:
     """Bearish mirror of confirm_candidate: every signal read in reverse.
 
     Capital outflow, sell-side analyst share, bearish news, and bearish chart
     patterns all push the score up. A hostile macro backdrop lowers the bar for
-    shorts instead of raising it.
+    shorts instead of raising it; a rising broad-index tape raises it.
     """
     flow_score, large_ratio, net_flow = _bear_flow_score(broker, symbol)
     rating_score, buy_ratio = _bear_rating_score(broker, symbol)
@@ -289,6 +301,8 @@ def confirm_candidate_bearish(
             market_articles = market.article_count
             # A hostile backdrop (score < 0.5) helps shorts: lower the bar.
             threshold = round(min_score + market_adjustment(market), 4)
+    if market_tape == "up":
+        threshold = round(threshold + HOSTILE_TAPE_PENALTY, 4)
 
     pattern_score: float | None = None
     pattern_name: str | None = None
@@ -336,6 +350,7 @@ def confirm_candidate_bearish(
         signals_present=signals_present,
         passed=score >= threshold,
         orderflow_score=tape_flow,
+        market_tape=market_tape,
     )
 
 

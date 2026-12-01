@@ -77,6 +77,8 @@ def _snapshot_from(data: dict[str, Any]) -> MarketSnapshot:
         extended_change_ratio=float(data["extended_change_ratio"]) if data.get("extended_change_ratio") is not None else None,
         extended_volume=float(data["extended_volume"]) if data.get("extended_volume") is not None else None,
         live_quote_available=data.get("live_quote_available", True) is True,
+        gainer_rank=int(data["gainer_rank"]) if data.get("gainer_rank") is not None else None,
+        loser_rank=int(data["loser_rank"]) if data.get("loser_rank") is not None else None,
     )
 
 

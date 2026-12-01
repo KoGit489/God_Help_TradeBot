@@ -37,7 +37,13 @@ def records(payload: Any) -> list[dict[str, Any]]:
     return []
 
 
+ORDERFLOW_WINDOW = timedelta(seconds=60)
+# Webull's tick feed arrives ~15 minutes delayed; older prints no longer describe the tape.
+ORDERFLOW_MAX_AGE = timedelta(minutes=20)
+
+
 def orderflow_score(broker: Any, symbol: str, now: datetime | None = None) -> float | None:
+    """Buy share of the 60 s of prints ending at the newest same-day print (None if stale/unknown)."""
     now = now or datetime.now(EASTERN)
     try:
         response = broker.session.data_client.market_data.get_tick(
@@ -47,11 +53,21 @@ def orderflow_score(broker: Any, symbol: str, now: datetime | None = None) -> fl
             if response.status_code == 429:
                 raise RuntimeError("HTTP Status: 429; orderflow rate limited")
             return None
-        buy = Decimal("0")
-        sell = Decimal("0")
+        prints = []
         for row in records(response.json()):
             timestamp = market_time(row.get("time"))
-            if timestamp is None or not 0 <= (now - timestamp).total_seconds() <= 60:
+            if timestamp is None or timestamp > now + timedelta(seconds=5):
+                continue
+            prints.append((timestamp, row))
+        if not prints:
+            return None
+        newest = max(timestamp for timestamp, _ in prints)
+        if now - newest > ORDERFLOW_MAX_AGE or newest.astimezone(EASTERN).date() != now.astimezone(EASTERN).date():
+            return None
+        buy = Decimal("0")
+        sell = Decimal("0")
+        for timestamp, row in prints:
+            if not timedelta(0) <= newest - timestamp <= ORDERFLOW_WINDOW:
                 continue
             size = Decimal(str(row.get("volume", 0)))
             if not size.is_finite() or size <= 0:

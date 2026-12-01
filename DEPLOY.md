@@ -156,6 +156,72 @@ batches retain prior levels. Durable histories have no time-based expiry;
 these are bounded heuristics, not proven accuracy improvements or promises
 of finding tomorrow's exact extrema. Keep backups through upgrades.
 
+### Top Gainer / Top Loser reviews (add-on)
+
+Two more main-strategy loggers sit on top of the reviews above; nothing above
+changes. After each market day's extended close (+5 minutes, until 03:55 the
+next trading morning), the bot captures Webull's final Top Gainer and Top Loser
+lists once (DAY_1, PRE_MARKET, AFTER_MARKET; up to 200 rows each) into
+`data/top_movers/YYYY-MM-DD.json`. A capture is refused if the lists still show
+another day's standings. Each completed **main** trade (never fallback) is then graded:
+
+- `top_mover.log`: did the ticker finish on its direction's list (Top Gainers
+  for longs, Top Losers for shorts)? Pre-market holds also use PRE_MARKET,
+  after-hours holds use AFTER_MARKET, and core holds use DAY_1.
+- `top3_mover.log`: did it finish in the top 3 of that list?
+
+Every five graded main trades form a review with a 4/5 target. Each missed
+review raises that logger's level by one, up to 4. Levels persist in the
+account ledger (`equity_performance.json`) with no time-based or seasonal
+expiry, and passing reviews never lower them. A day whose lists could not be
+captured is logged as `top_mover_unavailable` and does not count against a review.
+Levels only reorder or filter the **main** roster by live list rank:
+
+| Level | Top Gainer/Loser logger | Top-3 logger |
+| --- | --- | --- |
+| 0 | unchanged strategy | unchanged strategy |
+| 1 | listed candidates first | order by best live rank |
+| 2 | rank 1-200 only | rank 1-50 only |
+| 3 | rank 1-100 only | rank 1-25 only |
+| 4 | rank 1-50 only | rank 1-10 only |
+
+The tightest active cutoff applies. Fallback selection, sizing, exits, the
+04:00-20:00 window and the 19:59 deadline are unchanged. If no main candidate
+survives, the existing fallback rules apply as before. Startup logs
+`[top_mover_ready] list_level=…/4 top3_level=…/4 graded=… pending=… research_floor=…`.
+
+Research backtest: the research worker replays recorded main rosters (sampled
+every 5 minutes) against the archived final lists for all 25 level pairs and
+writes `research/top-mover-study.json` (per-day cache
+`research/top-mover-study-cache.json`). It recommends a pair only after at
+least 10 archived days with picks, when the pair keeps at least 50% of
+level 0's coverage, beats its top-3 rate, and does not lower its list rate.
+The bot applies a recommendation as a persistent **floor**
+(`top_mover_research_floor` / `top3_mover_research_floor`) that only rises;
+the effective level is the higher of the floor and the review level. The
+archive starts filling at the first nightly capture after deployment, so
+expect `insufficient_data` for about the first 10 trading days.
+
+Live inputs:
+- **Discovery:** before 09:30, Webull's DAY_1 lists still show the previous
+  day's standings, so pre-market discovery also scans the live PRE_MARKET Top
+  Gainers list, and after-hours discovery scans AFTER_MARKET. These rows are
+  appended after the existing sources, so snapshots already found keep their data;
+  this applies at every level, including 0. Shorts remain core-session only.
+- **Order flow** now accepts Webull's roughly 15-minute-delayed tick window.
+- **News and market news** fall back to Yahoo Finance RSS headlines when Alpha
+  Vantage's `NEWS_SENTIMENT` is unavailable. That endpoint is premium-only on
+  the current key.
+- **Market action:** when SPY and QQQ 5-minute trends agree (cached for 5
+  minutes), a falling tape raises the main long confirmation bar by 0.03 and a
+  rising tape raises the short bar by 0.03.
+- **Patterns:** head-and-shoulders tops and inverse head-and-shoulders (with
+  a completed neckline break) join the existing bull/bear flag patterns.
+- **Volume and relative volume** are unchanged.
+
+These are bounded heuristics; they do not guarantee that a pick finishes on
+either list.
+
 The legacy review sections below describe direct callers with peak mode
 disabled. The trading-period workflow replaces their bracket, close-time,
 fallback win-review, and 30%-session behaviors in the server command.
@@ -611,6 +677,8 @@ find . -maxdepth 1 -type f \( -name 'bot.log' -o -name 'bot.log.[0-9]*' \
   -o -name 'trade_accuracy.log' -o -name 'trade_accuracy.log.[0-9]*' \
   -o -name 'main_peak.log' -o -name 'main_peak.log.[0-9]*' \
   -o -name 'fallback_peak.log' -o -name 'fallback_peak.log.[0-9]*' \
+  -o -name 'top_mover.log' -o -name 'top_mover.log.[0-9]*' \
+  -o -name 'top3_mover.log' -o -name 'top3_mover.log.[0-9]*' \
   -o -name 'webull_data_sdk.log*' -o -name 'webull_trade_sdk.log*' \) \
   -exec cp -p -- {} "$backup/" \; -exec truncate -s 0 -- {} \;
 if [ -f research/worker.log ]; then

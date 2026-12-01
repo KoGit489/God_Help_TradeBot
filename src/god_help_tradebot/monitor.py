@@ -125,6 +125,7 @@ class MonitorLoop:
         allow_shorts: bool | None = None,
         recorder: Any | None = None,
         performance_store: Any | None = None,
+        mover_archive: Any | None = None,
     ) -> None:
         self.broker = broker
         self.config = config or BotConfig()
@@ -144,6 +145,13 @@ class MonitorLoop:
         self.allow_shorts = self.config.allow_shorts if allow_shorts is None else allow_shorts
         self.recorder = recorder
         self.performance_store = performance_store
+        # Day-by-day archive of final Top Gainer/Loser lists for the top-mover reviews.
+        self.mover_archive = mover_archive
+        self._mover_review_at: float | None = None
+        self._market_news_at: float | None = None
+        self._market_tape_value: str | None = None
+        self._market_tape_at: float | None = None
+        self._tape_check = False
         if self.config.full_account_allocation and performance_store is None:
             raise ValueError("full-account allocation requires a persistent execution ledger")
         self._base_config = self.config
@@ -447,6 +455,7 @@ class MonitorLoop:
         self._persist_plans()
         if self.config.daily_peak_mode and self.performance_store is not None:
             self._review_daily_peaks(summary)
+            self._review_top_movers(summary)
         if self.performance_store is not None and not self.config.daily_peak_mode:
             for day, hit, hits, count in self.performance_store.review_take_profit(
                 self._now(), observe=self.allow_entries and not self.performance_store.data["paused"],
@@ -1020,6 +1029,60 @@ class MonitorLoop:
                 summary.events.append(LoopEvent(f"{review['strategy']}_peak_review", "account",
                                                f"{review['wins']}/5 peak exits; target=4/5; tightening={review['tightening_level']}/4"))
 
+    def _review_top_movers(self, summary: LoopSummary) -> None:
+        """Archive each day's final Top Gainer/Loser lists, then grade main trades against them."""
+        if self.mover_archive is None or not isinstance(self.broker, WebullSandboxBroker) or self.broker.session is None:
+            return
+        clock = time.monotonic()
+        if self._mover_review_at is not None and clock - self._mover_review_at < 300:
+            return
+        self._mover_review_at = clock
+        from .topmovers import TOP_RANK, capturable_day, capture_closed, grade_trade, trade_day
+
+        now = self._now()
+        store = self.performance_store
+        store.ensure_top_movers(now)
+        day = capturable_day(now)
+        if day is not None and self.mover_archive.load(day) is None:
+            try:
+                captured = self.mover_archive.capture(self.broker, now)
+            except Exception as error:
+                if is_rate_limit_error(error):
+                    raise
+                summary.events.append(LoopEvent(
+                    "top_mover_capture_wait", "market",
+                    f"{day.isoformat()} final lists not archived yet ({type(error).__name__}: {error}); retrying in 5 minutes",
+                ))
+            else:
+                if captured is not None:
+                    summary.events.append(LoopEvent("top_mover_capture", "market",
+                                                    f"archived final Top Gainer/Loser lists for {captured.isoformat()}"))
+        for trade in store.top_mover_pending():
+            day = trade_day(trade)
+            lists = self.mover_archive.load(day)
+            if lists is None:
+                if not capture_closed(day, now):
+                    continue
+                reviews = store.record_top_mover(trade, {"status": "unavailable", "best_rank": None}, now)
+                summary.events.append(LoopEvent("top_mover_unavailable", trade["symbol"],
+                                                f"{day.isoformat()} final lists were never archived; excluded from the 4/5 reviews"))
+            else:
+                result = grade_trade(trade, lists)
+                reviews = store.record_top_mover(trade, result, now)
+                side = "Top Gainer" if result["side"] == "gainers" else "Top Loser"
+                where = f"#{result['best_rank']} on {result['best_list']}" if result["on_list"] else "not listed"
+                summary.events.append(LoopEvent("top_mover_result", trade["symbol"],
+                                                f"{trade['direction']} {day.isoformat()}: {side} list {'hit' if result['on_list'] else 'miss'} ({where})"))
+                summary.events.append(LoopEvent("top3_mover_result", trade["symbol"],
+                                                f"{trade['direction']} {day.isoformat()}: {side} top {TOP_RANK} {'hit' if result['top3'] else 'miss'} ({where})"))
+            for review in reviews:
+                listed = "finished on their Top Gainer/Loser list" if review["kind"] == "list" else f"finished top {TOP_RANK} on their list"
+                summary.events.append(LoopEvent(
+                    "top_mover_review" if review["kind"] == "list" else "top3_mover_review", "account",
+                    f"{review['wins']}/5 main trades {listed}; target 4/5; level {review['level']}/4 (persistent); "
+                    f"symbols={','.join(review['symbols'])} ranks={review['ranks']}",
+                ))
+
     def _stop_allocation(self, summary: LoopSummary, reason: str) -> None:
         allocation = self.performance_store.data.get("allocation") if self.performance_store else None
         if allocation is not None:
@@ -1227,6 +1290,7 @@ class MonitorLoop:
             self.broker, self.config, allow_shorts=self.allow_shorts,
             quote_offset=self._discovery_offset,
             allow_price_fallback=self._core_session_open(),
+            now=self._now(),
         )
         self._discovery_at = time.monotonic()
         self._discovery_offset = result.next_offset
@@ -1291,7 +1355,7 @@ class MonitorLoop:
                         continue
             direction = self._profile_side(profile)
             if self._passes_confirmation(
-                symbol, summary, direction=direction, fast=profile == "prepop",
+                symbol, summary, direction=direction, fast=profile == "prepop", tape=True,
             ):
                 self._main_review.clear()
                 return profiled, False
@@ -1396,7 +1460,7 @@ class MonitorLoop:
                             or abs(item.candidate.snapshot.change_percent) <= max(2, self.config.momentum_max_change_percent - 2 * level)]
         if self.config.highest_score_priority:
             combined.sort(key=lambda item: (-item.candidate.score, priority.get(item.profile, 9), item.candidate.snapshot.symbol))
-            return combined
+            return self._apply_mover_levels(combined)
         combined.sort(key=lambda item: (priority.get(item.profile, 9), -item.candidate.score))
         if self.config.account_price_priority:
             combined.sort(key=lambda item: (-item.candidate.snapshot.price, -item.candidate.score, priority.get(item.profile, 9)))
@@ -1406,7 +1470,27 @@ class MonitorLoop:
                     key=lambda item: item.profile != "prepop",
                 ))
                 combined = [next(long_profiles) if item.profile in ("momentum", "prepop") else item for item in combined]
-        return combined
+        return self._apply_mover_levels(combined)
+
+    def _apply_mover_levels(self, combined: list[ProfiledCandidate]) -> list[ProfiledCandidate]:
+        """Main roster only: tighten by live Top Gainer/Loser rank once a top-mover review is missed."""
+        if not self.config.daily_peak_mode or self.performance_store is None:
+            return combined
+        level_of = getattr(self.performance_store, "top_mover_level", None)
+        if not callable(level_of):
+            return combined
+        list_level, top3_level = level_of("list"), level_of("top3")
+        if not list_level and not top3_level:
+            return combined
+        from .topmovers import apply_mover_levels
+
+        return apply_mover_levels(combined, self._mover_rank, list_level, top3_level)
+
+    @staticmethod
+    def _mover_rank(item: ProfiledCandidate) -> int | None:
+        """Shorts finish on the losers list and longs on the gainers list, so rank on that list."""
+        snapshot = item.candidate.snapshot
+        return snapshot.loser_rank if item.profile in ("fade", "loser") else snapshot.gainer_rank
 
     def _best_odds_fallback(
         self,
@@ -2175,11 +2259,16 @@ class MonitorLoop:
         summary: LoopSummary,
         direction: str = "bullish",
         fast: bool = False,
+        tape: bool = False,
     ) -> bool:
         if self.confirmation is None:
             return True
         self._confirm_budget_used += 1
-        report = self._confirm(symbol, direction)
+        self._tape_check = tape
+        try:
+            report = self._confirm(symbol, direction)
+        finally:
+            self._tape_check = False
         score = getattr(report, "score", None)
         passed = getattr(report, "passed", None)
         if passed is None and score is not None:
@@ -2221,7 +2310,10 @@ class MonitorLoop:
         return bool(passed)
 
     def _confirm(self, symbol: str, direction: str = "bullish") -> Any:
-        """Run confirmation, supplying the shared market backdrop when available."""
+        """Run confirmation, supplying the shared market backdrop when available.
+
+        Main-strategy entry checks (`_tape_check`) also supply the broad-index trend.
+        """
         if (self.confirmation in (confirm_candidate, None)) and isinstance(self.broker, WebullSandboxBroker):
             confirm = confirm_candidate if direction == "bullish" else confirm_candidate_bearish
             report = confirm(
@@ -2230,6 +2322,7 @@ class MonitorLoop:
                 min_score=self.min_confirmation_score,
                 market_news=self._market_news_report(),
                 include_orderflow=self.config.daily_peak_mode,
+                market_tape=self._market_tape() if self._tape_check else None,
             )
         else:
             report = self.confirmation(symbol)
@@ -2241,8 +2334,10 @@ class MonitorLoop:
         return report
 
     def _market_news_report(self) -> Any | None:
-        """Fetch the broad market backdrop once per loop run and reuse it."""
-        if self._market_news is None:
+        """Fetch the broad market backdrop and refresh it every 30 minutes."""
+        clock = time.monotonic()
+        if self._market_news is None or self._market_news_at is None or clock - self._market_news_at >= 1800:
+            self._market_news_at = clock
             try:
                 from .worldnews import fetch_market_news
 
@@ -2250,6 +2345,18 @@ class MonitorLoop:
             except Exception:
                 self._market_news = None
         return self._market_news
+
+    def _market_tape(self) -> str | None:
+        """Broad-index tape: "up"/"down" when SPY and QQQ 5m trends agree, else None (cached 5 min)."""
+        clock = time.monotonic()
+        if self._market_tape_at is not None and clock - self._market_tape_at < 300:
+            return self._market_tape_value
+        from .patterns import trend_direction
+
+        trends = {trend_direction(self.broker, symbol) for symbol in ("SPY", "QQQ")}
+        self._market_tape_value = trends.pop() if len(trends) == 1 else None
+        self._market_tape_at = clock
+        return self._market_tape_value
 
     def _account_value(self) -> float | None:
         """Buying power for account-percentage sizing, when the broker supports it."""

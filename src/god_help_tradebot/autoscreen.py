@@ -275,13 +275,29 @@ def discover_market_snapshots(
     allow_shorts: bool,
     quote_offset: int = 0,
     allow_price_fallback: bool = False,
+    now: Any | None = None,
 ) -> DiscoveryResult:
-    """Union supported rankings and rotate bounded quote batches after deduplication."""
+    """Union supported rankings and rotate bounded quote batches after deduplication.
+
+    With `now`, extended sessions also scan their live session list (PRE_MARKET
+    before the open, AFTER_MARKET after the close; DAY_1 keeps the prior day's
+    standings before the open) and every snapshot carries its best live
+    Top Gainer / Top Loser rank for the top-mover reviews.
+    """
+    from .schedule import equity_order_session
+    from .topmovers import live_ranks, session_rank_lists
+
+    session_lists = session_rank_lists(now) if now is not None else ()
+    rank_sources = set(session_lists)
+    if now is not None and equity_order_session(now) == "CORE":
+        rank_sources.update(("MIN_3", "MIN_5"))  # short-term surge lists are live during the core session
     sources = [(fetch_top_gainers, rank) for rank in MOVER_RANKS]
     if allow_shorts:
         sources.extend((fetch_top_losers, rank) for rank in MOVER_RANKS)
     sources.extend((fetch_most_active, rank) for rank in ACTIVITY_RANKS)
+    sources.extend((fetch_top_gainers, rank) for rank in session_lists if rank not in MOVER_RANKS)
     seen: dict[str, MarketSnapshot] = {}
+    ranked_lists: dict[str, list[dict[str, Any]]] = {}
     for fetch, rank in sources:
         try:
             rows = fetch(broker, limit=config.screener_list_limit, rank_type=rank)
@@ -292,10 +308,16 @@ def discover_market_snapshots(
                 "[scan_source_error] %s %s: %s", fetch.__name__, rank, webull_error_code(exc)
             )
             continue
+        if rank in rank_sources and fetch in (fetch_top_gainers, fetch_top_losers):
+            ranked_lists[f"{'gainers' if fetch is fetch_top_gainers else 'losers'}:{rank}"] = rows
         for row in rows:
             snapshot = screener_row_to_snapshot(row)
             if snapshot is not None:
                 seen.setdefault(snapshot.symbol, snapshot)
+    if ranked_lists:
+        ranks = live_ranks(ranked_lists)
+        seen = {symbol: replace(snapshot, gainer_rank=ranks["gainers"].get(symbol), loser_rank=ranks["losers"].get(symbol))
+                for symbol, snapshot in seen.items()}
     eligible = sorted(
         (snapshot for snapshot in seen.values()
          if config.accepts_price(snapshot.price)),

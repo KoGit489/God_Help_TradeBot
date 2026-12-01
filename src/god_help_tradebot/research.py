@@ -426,6 +426,39 @@ class ResearchWorker:
 class ExecutionController:
     def __init__(self, root: Path) -> None:
         self.root = root
+        self._mover_sync_at: float | None = None
+
+    def sync_top_mover_floor(self, loop: Any, summary: Any) -> None:
+        """Raise (never lower) the persistent top-mover floors the research study recommends."""
+        import time
+
+        from .monitor import LoopEvent
+
+        clock = time.monotonic()
+        if self._mover_sync_at is not None and clock - self._mover_sync_at < 600:
+            return
+        self._mover_sync_at = clock
+        ledger = loop.performance_store
+        if ledger is None or not loop.config.daily_peak_mode:
+            return
+        study = read_json(self.root / "top-mover-study.json")
+        recommended = study.get("recommended") if isinstance(study, dict) and study.get("version") == 1 else None
+        if not isinstance(recommended, dict):
+            return
+        best = next((item for item in study.get("combos", []) if isinstance(item, dict)
+                     and item.get("list_level") == recommended.get("list") and item.get("top3_level") == recommended.get("top3")), {})
+        for kind in ("list", "top3"):
+            level = recommended.get(kind)
+            if type(level) is not int or not 0 <= level <= 4:
+                continue
+            before = ledger.top_mover_level(kind)
+            if ledger.raise_top_mover_floor(kind, level, loop._now(), f"research top-mover study {study.get('generated_at')}"):
+                summary.events.append(LoopEvent(
+                    "top_mover_research_floor" if kind == "list" else "top3_mover_research_floor", "account",
+                    f"backtest raised the persistent {kind} floor to {level}/4 (effective level {before}->{ledger.top_mover_level(kind)}); "
+                    f"backtest top3_rate={best.get('top3_rate')} vs level-0 {(study.get('baseline') or {}).get('top3_rate')} "
+                    f"over {best.get('days_with_picks')} days",
+                ))
 
     def restore(self, loop: Any) -> None:
         refinements = loop.performance_store.data["execution_refinements"]
@@ -512,6 +545,15 @@ def main() -> None:
     default_config = replace(load_bot_config(), daily_peak_mode=True, highest_score_priority=True, full_account_allocation=True, research_enabled=True)
     config = BotConfig(**read_json(pipeline.root / "baseline.json", asdict(default_config)))
     pipeline.initialize(config)
+    if not args.audit:
+        try:
+            from .topmovers import run_top_mover_study
+
+            write_json(pipeline.root / "top-mover-study.json",
+                       run_top_mover_study(Path(args.data), config, now=datetime.now(timezone.utc),
+                                           cache_path=pipeline.root / "top-mover-study-cache.json"))
+        except Exception as error:  # the study never blocks the execution research below
+            write_json(pipeline.root / "top-mover-study-error.json", {"error": type(error).__name__, "detail": str(error)})
     try:
         if args.audit:
             report, _ = audit_dataset(pipeline.root / "history", datetime.now(timezone.utc), config)

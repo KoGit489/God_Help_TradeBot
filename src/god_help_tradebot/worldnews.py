@@ -3,17 +3,20 @@
 Queries Alpha Vantage's NEWS_SENTIMENT endpoint by topic (not ticker) to gauge
 the overall market backdrop — the kind of national/global news that moves whole
 sectors. Produces a market-sentiment score that nudges the entry threshold up in
-hostile conditions and down in favorable ones.
+hostile conditions and down in favorable ones. When Alpha Vantage is unavailable
+the broad-index (SPY, QQQ, DIA) Yahoo Finance RSS headlines are scored instead.
 """
 
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import requests
 
+from . import news as _news
 from .news import DEFAULT_TIMEOUT, NEWS_ENDPOINT, NEWS_FUNCTION, _env_api_key, _float
 
 # Topics that capture broad market-moving coverage (macro, policy, world events).
@@ -24,6 +27,8 @@ GLOBAL_TOPICS = (
     "financial_markets",
     "finance",
 )
+MARKET_RSS_SYMBOLS = "SPY,QQQ,DIA"
+_MARKET_RSS_LOOKBACK = timedelta(hours=24)
 
 # Cache the broad market backdrop briefly so rapid successive candidate checks
 # don't hammer the rate-limited API for identical macro news.
@@ -39,6 +44,7 @@ class MarketNewsReport:
     bullish: int
     bearish: int
     neutral: int
+    source: str = "alphavantage"
 
 
 def _label(score: float) -> str:
@@ -47,6 +53,22 @@ def _label(score: float) -> str:
     if score <= -0.15:
         return "bearish"
     return "neutral"
+
+
+def _rss_market_report(now: float) -> MarketNewsReport:
+    latest = datetime.now(timezone.utc)
+    headlines = _news.fetch_rss_headlines(MARKET_RSS_SYMBOLS, earliest=latest - _MARKET_RSS_LOOKBACK, latest=latest)
+    if not headlines:
+        return MarketNewsReport(0.5, 0, None, 0, 0, 0)
+    scores = [_news.headline_sentiment(text) for _, text in headlines]
+    labels = [_label(score) for score in scores]
+    average = sum(scores) / len(scores)
+    report = MarketNewsReport(round(min(max((average + 1.0) / 2.0, 0.0), 1.0), 4), len(scores), round(average, 4),
+                              labels.count("bullish"), labels.count("bearish"), labels.count("neutral"),
+                              source="yahoo_rss")
+    _cache["at"] = now
+    _cache["report"] = report
+    return report
 
 
 def fetch_market_news(
@@ -64,6 +86,8 @@ def fetch_market_news(
 
     key = api_key or _env_api_key() or "demo"
 
+    if time.time() < _news._SOURCE_STATE["av_blocked_until"]:
+        return _rss_market_report(now)
     try:
         response = requests.get(
             NEWS_ENDPOINT,
@@ -79,11 +103,13 @@ def fetch_market_news(
         response.raise_for_status()
         payload = response.json()
     except Exception:
-        return MarketNewsReport(0.5, 0, None, 0, 0, 0)
+        return _rss_market_report(now)
 
-    feed = payload.get("feed")
+    feed = payload.get("feed") if isinstance(payload, dict) else None
     if not isinstance(feed, list):
-        return MarketNewsReport(0.5, 0, None, 0, 0, 0)
+        if _news.alpha_vantage_unavailable(payload):
+            _news._SOURCE_STATE["av_blocked_until"] = time.time() + _news._AV_UNAVAILABLE_SECONDS
+        return _rss_market_report(now)
 
     scores: list[float] = []
     bullish = bearish = neutral = 0
