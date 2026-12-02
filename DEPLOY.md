@@ -45,30 +45,61 @@ The installed `god-help-tradebot` command now enables `daily_peak_mode`.
 Direct library callers retain the legacy brackets unless they explicitly
 enable this mode. Backtests retain their selected configuration.
 
-- Periods use America/New_York, including DST: 04:00 through 20:00 on
-  market days only. There are no Sunday-night or overnight orders.
-  Starting before 04:00 waits for the window; starting within it scans
-  immediately, subject to entry gates. Long liquidation begins at 19:59
-  regardless of profit. Calendar early-close days end extended trading
-  at 17:00, so their deadline is 16:59. Weekends, holidays and
-  `exchange_calendar.json` closure overrides remain respected.
-  No new entry is allowed at or after the deadline.
-- `max_trades_per_day` defaults to 1 per Eastern trading date,
+- Periods use America/New_York, including DST: each market day's period runs
+  from 04:00 to 04:00 the next morning. Pre-market, regular hours and
+  after-hours (04:00-20:00) are followed by Webull's overnight session
+  (20:00-04:00). A night belongs to the period that started at 04:00 the
+  previous morning. Starting the bot at any time checks the clock and
+  scans immediately if the period is open; otherwise it waits for the
+  next 04:00.
+- **The overnight session is buy-only.** Webull rejects short sales overnight
+  (verified on the sandbox: an overnight SHORT returned HTTP 417, while an
+  overnight BUY LIMIT was accepted). Only symbols Webull flags
+  `overnight_trading_supported` can trade. From 19:59 to 03:59 the scan is
+  restricted to those symbols (`overnight_scan`). Main bearish picks and
+  bullish fallback reads, which would be shorts, stand down. Bearish
+  fallback reads are still bought (paradox). Overnight orders, both entries
+  and exits, are LIMIT orders only, flagged `NIGHT`. The broker refuses to
+  build an overnight market order. Overnight discovery prices from Webull's
+  overnight book (`ovn_bid`/`ovn_ask`). The regular snapshot bid/ask is the
+  stale after-hours book at night, so it is used only when no overnight book
+  is reported.
+- Backup liquidation deadlines, for when the peak exit has not fired yet
+  (the bot liquidates at these times regardless of profit):
+  - **Shorts:** 19:59.
+  - **Longs on symbols without overnight trading:** 19:59.
+  - **Longs on overnight-eligible symbols:** 03:59 the next morning. The
+    entry log says `backup deadline … 03:59 Eastern (overnight-eligible hold)`.
+
+  The same rules apply to main and fallback. Calendar early-close days end
+  extended trading at 17:00, so their deadline is 16:59 with no overnight
+  hold. Friday, holiday-eve, early-close and Sunday nights have no overnight
+  session, so every position on those days still goes by 19:59 (16:59).
+  Weekends, holidays and `exchange_calendar.json` closure overrides remain
+  respected. An ineligible long left open after 19:59 (for example, because of
+  missing liquidity) is not sent as an overnight order. It liquidates when the
+  next 04:00 session opens. No new entry is allowed at or after the deadline
+  that applies to it.
+- `max_trades_per_day` defaults to 1 per 04:00-04:00 trading period,
   main and fallback combined.
   Closing early does not grant another entry that period. The ledger count
   survives restarts; one position at a time and pending-order reconciliation
   still apply. Allocation chunks remain one trade. A value of 0 disables
   the period cap. Exit management, completion logging, and reviews continue
   after the cap is reached.
-  A carried trade closed today also consumes today's allowance, preventing
-  a second ticker after recovery. Old Sunday positions are overdue under
+  A carried trade closed in the current period also consumes that period's
+  allowance, preventing a second ticker after recovery. The exception is an
+  overnight-eligible hold whose 03:59 backup exit finishes after 04:00. It
+  counts only toward the period it opened in, so the new period still gets
+  its trade. Old Sunday positions are overdue under
   the new policy and begin liquidation at the next supported session.
 - Every losing completed trade tightens entry gates one bounded step
   (relative volume, required signals, spread, confirmation score). These
   `loss_adaptive` gates persist across restarts and review resets, never
   loosen exits, and pause new entries once every gate is at its limit.
 - Eligible long and short stocks can use pre-market, regular hours, and
-  after-hours sessions (04:00-20:00). Weekends, holidays, unavailable sessions,
+  after-hours sessions (04:00-20:00). Overnight-eligible longs can also use
+  the overnight session (above). Weekends, holidays, unavailable sessions,
   short borrow, and symbol eligibility remain broker restrictions. Outside
   regular hours, short entries and covers are marketable limit orders flagged
   for extended hours, exactly like longs. Shorts share the long liquidation
@@ -122,9 +153,15 @@ enable this mode. Backtests retain their selected configuration.
   seconds apart, or the user's faster interval. Opposing confirmation
   is cached for 30 seconds; discovery remains bounded at 60 seconds.
   API errors and rate-limit backoff override these intervals.
-- All broker-reported available buying power is eligible, including profits.
-  No half-profit reserve accrues. An existing reserve is released on startup,
-  with a `profit_reserve_released` log; execution and review history is retained.
+- **Half-profit reserve.** Each winning trade adds half of its realized
+  profit (rounded down to the cent) to `profit_reserve_usd` in the account
+  ledger and logs `profit_reserve`. Every later entry and allocation chunk
+  sizes from broker buying power minus the whole reserve, floored at $0.
+  As a result, half of every profit already made is never spent. The reserve
+  only grows: losses never draw it down, and it survives restarts. It
+  accrues from this release onward and starts at the ledger's current value
+  ($0.00 on the existing VPS). Apart from this, buying-power usage is
+  unchanged.
 
 ### Three Fresh Reviews
 
@@ -146,8 +183,9 @@ and independent batches of five. A hit means the average exit fill is
 within 1% of the full Eastern period's high (long) or low (short). Grading
 waits until midnight after the CLOSED trade's period ends and pages timestamped
 M5 bars backward through the period's boundary (at most four 1,200-bar pages).
-The range is 04:00 through that date's extended close, not overnight prices.
-The fill must be consistent with the period's range.
+The range is 04:00 through that date's extended close. For an
+overnight-eligible long, the range also includes that night's overnight bars
+through 03:59. The fill must be consistent with the period's range.
 It grades traded bars rather than requiring activity in every
 five-minute slot. Zero-volume slots do not create extrema. Empty/non-progressing,
 malformed or demonstrably truncated responses cannot invent a peak; unavailable
@@ -193,7 +231,10 @@ Levels only reorder or filter the **main** roster by live list rank:
 | 4 | rank 1-50 only | rank 1-10 only |
 
 The tightest active cutoff applies. Fallback selection, sizing, exits, the
-04:00-20:00 window and the 19:59 deadline are unchanged. If no main candidate
+trading period and the backup deadlines are unchanged. Trades entered during
+the overnight session are logged `top_mover_not_applicable`, because no final
+Top Gainer/Loser list covers them. Overnight scans do not apply list levels.
+A day entry held overnight is still graded against its own day's lists. If no main candidate
 survives, the existing fallback rules apply as before. Startup logs
 `[top_mover_ready] list_level=…/4 top3_level=…/4 graded=… pending=… research_floor=…`.
 
@@ -261,8 +302,8 @@ the next one; if none qualifies it logs `fallback_no_pick` and stands down.
 `fallback_entry_candidate` is a selection, **not** a broker fill. Main and
 fallback still share the same daily trade allowance.
 
-Full allocation uses current broker buying power without a profit reserve
-or a fixed initial campaign budget. The ledger persists one
+Full allocation uses current broker buying power minus the half-profit
+reserve, without a fixed initial campaign budget. The ledger persists one
 allocation campaign per selected ticker. It sends at most 199,999 shares per
 order, waits for priced fills and matching broker positions, refreshes buying
 power, and submits the next capped chunk or the exact affordable whole-share
@@ -297,9 +338,23 @@ five minutes of each requested observation. An empty replay does not load that
 archive. These memory improvements do not relax data-quality or promotion requirements.
 
 Execution-rule fingerprints distinguish the new hours, sizing and retries.
-Old pending research candidates are archived and cannot reuse previously
-tested holdout periods. New promotions require evidence under the new rules;
-existing account reviews, loss refinements and execution histories remain.
+The current fingerprint is
+`eastern-0400-0400-overnight-buy-only-half-profit-reserve-v3`. Old pending
+research candidates are archived and cannot reuse previously tested holdout
+periods. New promotions require evidence under the new rules; existing account
+reviews, loss refinements and execution histories remain.
+
+The research replay enforces the same overnight rules as the live bot:
+- Overnight shorts and ineligible symbols are rejected.
+- Overnight orders expire at 04:00.
+- Recorded overnight eligibility carries across quote-only steps.
+- Eligible longs hold to 03:59.
+- The half-profit reserve is deducted from buying power.
+
+Reports include `overnight_trades`, `overnight_gross_pnl` and `profit_reserve`.
+Promotion requires all four stress scenarios. The fourth is an overnight stress
+with 3x overnight spreads, 25% overnight partial fills and 10 bps extra
+slippage. Its results feed promotion only through those existing gates.
 
 The approved, fixed policy permits ONLY:
 
@@ -578,8 +633,8 @@ places no orders, and prints only the last four characters of each account:
 ```
 
 At startup the log also records `[account_ready]` (masked account, type, required
-suffix) and `[account_buying_power]` (live buying power, with no profit
-reserve). Buying power is re-read from Webull before every scan and every
+suffix) and `[account_buying_power]` (live buying power after the protected
+half-profit reserve). Buying power is re-read from Webull before every scan and every
 follow-up order chunk; it is never cached.
 
 ## 5. Run it
@@ -651,8 +706,9 @@ the new systemd invocation, not old logs. If a step after stopping fails, inspec
 the service and the printed backup path before restarting; readiness is not
 assumed. This is not a first-time installer or a broker flatness check.
 
-To deploy during the 04:00-20:00 window (for example an urgent fix), prefix the
-updater with `TRADEBOT_DEPLOY_WHEN_FLAT=1`:
+To deploy during a trading session (04:00-20:00, or the 20:00-04:00 overnight
+session once this release is installed), for example for an urgent fix,
+prefix the updater with `TRADEBOT_DEPLOY_WHEN_FLAT=1`:
 `git show "${rev}:scripts/deploy-vps.sh" | TRADEBOT_DEPLOY_WHEN_FLAT=1 bash -s -- "$rev"`.
 It still refuses unless the ledger has no active position, order, allocation,
 pause or uncertain submission, and it re-checks after stopping the service (an
@@ -874,7 +930,8 @@ Live order submission remains disabled.
   is ignored. Verified early-close notices persist the exact close time; the
   bot submits EOD flatten at close minus one minute (for example, 12:59 p.m.
   for a 1:00 p.m. close or 1:59 p.m. for a 2:00 p.m. close).
-- Entry cutoff (one minute before close) and CORE market close are separate.
+- Legacy mode (peak mode disabled; the installed command uses the trading-period
+  rules above). Entry cutoff (one minute before close) and CORE market close are separate.
   All monitor entries, take-profits, stops, flatten orders, and exit retries
   use MARKET/CORE. They pause outside regular hours; no NIGHT limit-order
   fallback is submitted. An unfinished EOD liquidation request persists and

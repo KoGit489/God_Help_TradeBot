@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -30,7 +30,7 @@ from .config import BotConfig
 from .monitor import LoopSummary, MonitorLoop
 from .paper import OrderSide, OrderStatus, OrderType, PaperOrder, PaperBroker, Position, Quote
 from .screen import MarketSnapshot
-from .schedule import EASTERN, equity_order_session, extended_close, get_trading_session
+from .schedule import EASTERN, equity_order_session, extended_close, get_trading_session, trading_period_day
 from .state import EquityPerformanceStore
 
 
@@ -177,6 +177,9 @@ class ExecutionStress:
     outage_every: int = 0
     disable_borrow: bool = False
     borrow_daily_bps: float = 1.0
+    # Overnight (20:00-04:00) books are thinner: extra spread and partial fills.
+    night_spread_multiplier: float = 1.0
+    night_partial_fraction: float = 1.0
 
 
 class _ReplayBroker(PaperBroker):
@@ -206,15 +209,22 @@ class _ReplayBroker(PaperBroker):
 
     def submit_order(self, symbol: str, side: OrderSide, quantity: int, order_type: OrderType,
                      *, trading_session: str = "CORE", **kwargs: Any) -> PaperOrder:
-        day = get_trading_session(self.now.date())
         session = equity_order_session(self.now)
-        if day is None or session == "CLOSED" or trading_session not in ("CORE", "ALL") or (
+        if session == "CLOSED" or trading_session not in ("CORE", "ALL", "NIGHT") or (
             trading_session == "CORE" and session != "CORE"
-        ):
+        ) or ((trading_session == "NIGHT") != (session == "NIGHT")):
             raise RuntimeError("OPENAPI_SIM_REJECTION: unsupported execution session")
+        if trading_session == "NIGHT" and order_type is not OrderType.LIMIT:
+            raise RuntimeError("OPENAPI_SIM_REJECTION: overnight orders must be limit orders")
         order = super().submit_order(symbol, side, quantity, order_type, trading_session=trading_session, **kwargs)
-        self._expirations[order.order_id] = (day.market_close if trading_session == "CORE" else
-                                              datetime.combine(day.session_date, extended_close(day), EASTERN))
+        if trading_session == "NIGHT":
+            # Overnight DAY orders expire when the overnight session ends at 04:00.
+            expiry = datetime.combine(trading_period_day(self.now) + timedelta(days=1), time(4), EASTERN)
+        else:
+            day = get_trading_session(self.now.date())
+            expiry = (day.market_close if trading_session == "CORE" else
+                      datetime.combine(day.session_date, extended_close(day), EASTERN))
+        self._expirations[order.order_id] = expiry
         return order
 
     def get_buying_power(self) -> Decimal:
@@ -248,6 +258,12 @@ class ResearchBroker(_ReplayBroker):
             raise RuntimeError("OPENAPI_SIM_REJECTION: quantity unavailable")
         if side is OrderSide.SHORT and (self.stress.disable_borrow or symbol not in self.shortable):
             raise RuntimeError("OPENAPI_SIM_REJECTION: historical borrow unavailable")
+        if trading_session == "NIGHT":
+            # Webull overnight: buy-side only (shorts 417), eligible instruments only.
+            if side is OrderSide.SHORT:
+                raise RuntimeError("OPENAPI_SIM_REJECTION: invalid support_trading_session, value: NIGHT")
+            if symbol not in self.overnight_symbols:
+                raise RuntimeError("OPENAPI_SIM_REJECTION: instrument not eligible for overnight trading")
         if trading_session != "CORE" and order_type is not OrderType.LIMIT:
             raise RuntimeError("OPENAPI_SIM_REJECTION: outside-hours market order")
         if self.stress.reject_every and self.order_attempts % self.stress.reject_every == 0:
@@ -261,8 +277,12 @@ class ResearchBroker(_ReplayBroker):
             return []
         self.last_quotes[quote.symbol] = quote
         self.quote_times[quote.symbol] = self.now
-        if quote.symbol in self.halted or equity_order_session(self.now) == "CLOSED":
+        session = equity_order_session(self.now)
+        if quote.symbol in self.halted or session == "CLOSED":
             return []
+        if session == "NIGHT" and quote.symbol not in self.overnight_symbols:
+            return []
+        partial = self.stress.partial_fraction * (self.stress.night_partial_fraction if session == "NIGHT" else 1.0)
         filled = []
         for order in list(self.orders.values()):
             if order.status is not OrderStatus.OPEN or order.symbol != quote.symbol:
@@ -278,7 +298,7 @@ class ResearchBroker(_ReplayBroker):
             depth = quote.ask_volume if order.side is OrderSide.BUY else quote.bid_volume
             if depth is None or not depth.is_finite() or depth < 1:
                 continue
-            quantity = min(remaining, max(1, int(remaining * self.stress.partial_fraction)), int(depth))
+            quantity = min(remaining, max(1, int(remaining * partial)), int(depth))
             if quantity < 1:
                 continue
             clone = replace(order, quantity=quantity, filled_quantity=0, status=OrderStatus.OPEN)
@@ -316,7 +336,8 @@ def run_research_backtest(timeline: list[dict[str, Any]], config: BotConfig, dir
     if not ordered:
         return {"trades": 0, "net_pnl": 0.0, "drawdown": 0.0, "loss_severity": 0.0,
                 "open_exposure": False, "errors": 0, "missing_signals": 0, "fill_events": 0,
-                "closed_drawdown": 0.0, "win_rate": 0.0, "fees": 0.0, "gross_pnl": 0.0, "trade_keys": []}
+                "closed_drawdown": 0.0, "win_rate": 0.0, "fees": 0.0, "gross_pnl": 0.0, "trade_keys": [],
+                "overnight_trades": 0, "overnight_gross_pnl": 0.0, "profit_reserve": 0.0}
     broker.now = ordered[0][0]
     current_signals: dict[str, Any] = {}
     missing = 0
@@ -339,6 +360,7 @@ def run_research_backtest(timeline: list[dict[str, Any]], config: BotConfig, dir
     seen_events = 0
     previous_day = ordered[0][0].date()
     income = Decimal("0")
+    overnight_known: dict[str, bool] = {}
     for index, (when, step) in enumerate(ordered):
         broker.now = when
         elapsed_days = (when.date() - previous_day).days
@@ -350,6 +372,9 @@ def run_research_backtest(timeline: list[dict[str, Any]], config: BotConfig, dir
             previous_day = when.date()
         current_signals = step.get("confirmations", {})
         broker.shortable = {symbol for symbol, allowed in step.get("shortable", {}).items() if allowed is True}
+        # Eligibility is an instrument attribute: keep it across steps that only carry held-position quotes.
+        overnight_known.update({str(symbol).upper(): allowed is True for symbol, allowed in step.get("overnight", {}).items()})
+        broker.overnight_symbols = {symbol for symbol, allowed in overnight_known.items() if allowed}
         broker.halted = set(step.get("halted", []))
         broker.outage = bool(stress.outage_every and (index + 1) % stress.outage_every == 0)
         for action in step.get("corporate_actions", []):
@@ -382,10 +407,13 @@ def run_research_backtest(timeline: list[dict[str, Any]], config: BotConfig, dir
                         stop_price=plan.stop_price / ratio, favorable_extreme=plan.favorable_extreme / ratio if plan.favorable_extreme else None,
                         last_sample_price=None, last_sample_time=None, reversal_samples=0)
         quotes = []
+        night = equity_order_session(when) == "NIGHT"
+        spread_multiplier = Decimal(str(stress.spread_multiplier)) * (
+            Decimal(str(stress.night_spread_multiplier)) if night else Decimal("1"))
         for raw in step.get("quotes", []):
             quote = _quote_from(raw)
             midpoint = (quote.bid + quote.ask) / 2
-            width = (quote.ask - quote.bid) * Decimal(str(stress.spread_multiplier)) / 2
+            width = (quote.ask - quote.bid) * spread_multiplier / 2
             quote = replace(quote, bid=max(Decimal("0.0001"), midpoint - width), ask=midpoint + width)
             quotes.append(quote)
             broker.process_quote(quote)
@@ -425,4 +453,8 @@ def run_research_backtest(timeline: list[dict[str, Any]], config: BotConfig, dir
             "open_exposure": bool(ledger.data["active"] or ledger.data["orders"]),
             "errors": sum(event.kind == "error" for event in summary.events), "missing_signals": missing,
             "fill_events": broker.fill_events, "fees": float(broker.costs), "gross_pnl": float(gross),
+            "overnight_trades": sum(trade.get("overnight_hold") is True for trade in ledger.data["trades"]),
+            "overnight_gross_pnl": float(sum((Decimal(trade["realized_pnl_usd"]) for trade in ledger.data["trades"]
+                                              if trade.get("overnight_hold") is True), Decimal("0"))),
+            "profit_reserve": float(Decimal(str(ledger.data["profit_reserve_usd"]))),
             "trade_keys": [f"{trade['symbol']}:{trade['direction']}:{trade['research_intent']}" for trade in ledger.data["trades"] if trade.get("research_intent")]}

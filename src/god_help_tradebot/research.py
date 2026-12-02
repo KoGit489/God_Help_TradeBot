@@ -17,7 +17,15 @@ from .config import BotConfig
 
 BOUNDS = {"max_limit_slippage_percent": (0.1, 0.5), "entry_chase_polls": (1, 4), "exit_chase_polls": (1, 4)}
 MINIMUMS = {"training": 100, "validation": 50, "holdout": 30, "shadow": 30}
-EXECUTION_RULES = "eastern-0400-2000-full-buying-power-v2"
+EXECUTION_RULES = "eastern-0400-0400-overnight-buy-only-half-profit-reserve-v3"
+# Every promotion must survive each scenario. The last models the 20:00-04:00
+# overnight session: wider spreads, thin partial fills, and no borrow (no shorts).
+STRESS_SCENARIOS = (
+    ExecutionStress(spread_multiplier=2, slippage_bps=10),
+    ExecutionStress(partial_fraction=0.5, reject_every=7),
+    ExecutionStress(outage_every=5, disable_borrow=True),
+    ExecutionStress(night_spread_multiplier=3, night_partial_fraction=0.25, slippage_bps=10),
+)
 POLICY = {"version": 1, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
           "minimum_trades": MINIMUMS, "requires_positive_net_pnl": True, "no_worse_drawdown": True,
           "execution_only": True, "requires_flat_promotion": True}
@@ -56,7 +64,7 @@ def merge_steps(paths: list[Path], *, now: datetime, max_bytes: int = 128_000_00
             stamp = datetime.fromisoformat(str(step["time"]))
             if stamp.tzinfo is None or stamp > now:
                 raise ValueError("naive or future historical timestamp")
-            merged = grouped.setdefault(stamp, {"time": stamp.isoformat(), "snapshots": [], "quotes": [], "confirmations": {}, "shortable": {}, "corporate_actions": [], "halted": []})
+            merged = grouped.setdefault(stamp, {"time": stamp.isoformat(), "snapshots": [], "quotes": [], "confirmations": {}, "shortable": {}, "overnight": {}, "corporate_actions": [], "halted": []})
             for name in ("snapshots", "quotes"):
                 by_symbol = {item["symbol"]: item for item in merged[name]}
                 by_symbol.update({item["symbol"]: item for item in step.get(name, [])})
@@ -64,6 +72,7 @@ def merge_steps(paths: list[Path], *, now: datetime, max_bytes: int = 128_000_00
             for symbol, reports in step.get("confirmations", {}).items():
                 merged["confirmations"].setdefault(symbol, {}).update(reports)
             merged["shortable"].update(step.get("shortable", {}))
+            merged["overnight"].update(step.get("overnight", {}))
             merged["halted"] = sorted(set(merged["halted"]) | set(step.get("halted", [])))
             for action in step.get("corporate_actions", []):
                 if action not in merged["corporate_actions"]:
@@ -341,9 +350,7 @@ class ResearchPipeline:
             self.save(state, "rejected_holdout")
             return False
         state.setdefault("stress", [])
-        scenarios = (ExecutionStress(spread_multiplier=2, slippage_bps=10), ExecutionStress(partial_fraction=0.5, reject_every=7),
-                     ExecutionStress(outage_every=5, disable_borrow=True))
-        for scenario in scenarios[len(state["stress"]):]:
+        for scenario in STRESS_SCENARIOS[len(state["stress"]):]:
             base = self.evaluate(holdout, config, scenario)
             candidate = self.evaluate(holdout, candidate_config, scenario)
             state["stress"].append({"scenario": asdict(scenario), "baseline": base, "candidate": candidate})
@@ -372,7 +379,7 @@ def valid_promotion(promotion: Any) -> bool:
             return False
         if not acceptable(**evidence["holdout"], minimum=MINIMUMS["holdout"]):
             return False
-        if len(evidence["stress"]) != 3 or not all(acceptable(item["baseline"], item["candidate"], 1, improvement=False) for item in evidence["stress"]):
+        if len(evidence["stress"]) != len(STRESS_SCENARIOS) or not all(acceptable(item["baseline"], item["candidate"], 1, improvement=False) for item in evidence["stress"]):
             return False
         shadow = evidence["shadow"]
         actual_pairs = len(set(shadow["baseline"].get("trade_keys", [])) & set(shadow["candidate"].get("trade_keys", [])))

@@ -10,6 +10,7 @@ EASTERN = ZoneInfo("America/New_York")
 
 
 def equity_order_session(now: datetime) -> str:
+    """CORE (9:30-close), ALL (4:00-9:30 and close-20:00), NIGHT (20:00-4:00 overnight) or CLOSED."""
     now = now.astimezone(EASTERN)
     today = get_trading_session(now.date())
     if today is not None:
@@ -17,6 +18,8 @@ def equity_order_session(now: datetime) -> str:
             return "CORE"
         if time(4) <= now.time() < extended_close(today):
             return "ALL"
+    if overnight_session_open(now):
+        return "NIGHT"
     return "CLOSED"
 
 
@@ -25,9 +28,37 @@ def extended_close(session: "TradingSession") -> time:
     return time(17) if session.market_close.time() < time(16) else time(20)
 
 
-def trading_period_day(day: date) -> date:
-    """Each Eastern calendar date has its own entry allowance."""
-    return day
+def overnight_follows(day: date) -> bool:
+    """True when market day `day` has a 20:00-04:00 overnight session that ends on another market day.
+
+    Webull's overnight session runs into the next market day, so Friday, holiday-eve
+    and early-close nights have none, and nights that start on a non-market day
+    (e.g. Sunday) belong to no market day's 04:00-04:00 trading period.
+    """
+    session = get_trading_session(day)
+    return (session is not None and extended_close(session) == time(20)
+            and get_trading_session(day + timedelta(days=1)) is not None)
+
+
+def overnight_session_open(now: datetime) -> bool:
+    now = now.astimezone(EASTERN)
+    if now.time() >= time(20):
+        return overnight_follows(now.date())
+    if now.time() < time(4):
+        return overnight_follows(now.date() - timedelta(days=1))
+    return False
+
+
+def trading_period_day(when: date | datetime) -> date:
+    """The market day whose 04:00-04:00 trading period contains `when`.
+
+    A datetime before 04:00 Eastern belongs to the previous day's period (its
+    overnight session); a plain date is already a period day.
+    """
+    if isinstance(when, datetime):
+        moment = when.astimezone(EASTERN) if when.tzinfo is not None else when.replace(tzinfo=EASTERN)
+        return moment.date() - timedelta(days=1) if moment.time() < time(4) else moment.date()
+    return when
 
 
 def trading_period_start(day: date) -> datetime:
@@ -35,11 +66,23 @@ def trading_period_start(day: date) -> datetime:
 
 
 def last_trading_minute(day: date) -> datetime | None:
-    """Final tradable minute of an Eastern calendar day, derived from the exchange calendar."""
+    """Final 04:00-20:00 tradable minute of a market day (shorts and non-overnight longs)."""
     session = get_trading_session(day)
     if session is None:
         return None
     return datetime.combine(day, extended_close(session), EASTERN) - timedelta(minutes=1)
+
+
+def period_deadline(day: date, overnight_hold: bool = False) -> datetime | None:
+    """Backup liquidation minute for a position opened in `day`'s trading period.
+
+    Overnight-eligible longs may hold through the overnight session until 03:59
+    the next morning; shorts and other longs keep the 19:59 (16:59 early-close)
+    deadline.
+    """
+    if overnight_hold and overnight_follows(day):
+        return datetime.combine(day + timedelta(days=1), time(3, 59), EASTERN)
+    return last_trading_minute(day)
 
 
 @dataclass(frozen=True)

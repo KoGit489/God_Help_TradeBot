@@ -49,7 +49,7 @@ def _log_events(logger: logging.Logger, summary: LoopSummary, seen: int,
         log("[%s] %s: %s", event.kind, event.symbol, event.detail)
         if review_loggers:
             kind = event.kind
-            channel = "all" if kind in ("trade_completed", "trade_performance_review", "loss_refinement") else (
+            channel = "all" if kind in ("trade_completed", "trade_performance_review", "loss_refinement", "profit_reserve") else (
                 "main" if kind.startswith("main_peak_") else
                 "fallback" if kind.startswith("fallback_peak_") else
                 "top_mover" if kind.startswith("top_mover_") else
@@ -158,10 +158,12 @@ def run_bot(
             handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
             review_logger.addHandler(handler)
             review_loggers[channel] = review_logger
-        logger.warning("[daily_peak_mode] sandbox only; no fixed TP/SL; 04:00-20:00 Eastern on market days; "
-                       "deadline = 19:59 Eastern (16:59 on early-close days), overrides losses; "
-                       "longs and shorts share the window (limit orders outside CORE); no overnight entries; "
-                       "unsupported sessions defer exits; exact peaks and fills are not guaranteed")
+        logger.warning("[daily_peak_mode] sandbox only; no fixed TP/SL; 04:00-04:00 Eastern trading period on market days; "
+                       "04:00-19:59 longs and shorts (limit orders outside CORE); 20:00-03:59 overnight session is buy-only "
+                       "for Webull overnight-eligible symbols; backup deadline = 19:59 Eastern (16:59 on early-close days) "
+                       "for shorts and non-overnight longs, 03:59 next morning for overnight-eligible longs, overrides losses; "
+                       "half of each realized profit is reserved; unsupported sessions defer exits; "
+                       "exact peaks and fills are not guaranteed")
 
     loop = MonitorLoop(
         broker,
@@ -213,8 +215,9 @@ def run_bot(
     if config.account_price_priority or config.full_account_allocation:
         buying_power = loop._account_value()
         if buying_power is not None and Decimal(str(buying_power)).is_finite() and buying_power >= 0:
-            logger.info("[account_buying_power] sandbox: startup buying power $%.2f (no profit reserve; full allocation in whole-share chunks)",
-                        buying_power)
+            reserve = performance_store.data["profit_reserve_usd"] if config.daily_peak_mode and performance_store else "0.00"
+            logger.info("[account_buying_power] sandbox: startup buying power $%.2f (after $%s protected profit reserve "
+                        "= half of realized profits; full allocation in whole-share chunks)", buying_power, reserve)
         else:
             logger.warning("[account_buying_power] sandbox: startup buying power unavailable; entry scans blocked until it recovers")
 

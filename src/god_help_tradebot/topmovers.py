@@ -126,7 +126,23 @@ def _trade_time(trade: dict[str, Any], field: str) -> datetime:
 
 
 def trade_day(trade: dict[str, Any]) -> date:
-    return trading_period_day(_trade_time(trade, "closed_at").date())
+    """Trading period (04:00-04:00) the trade closed in; an overnight hold closed by 03:59 maps to the prior day."""
+    return trading_period_day(_trade_time(trade, "closed_at"))
+
+
+def opened_after_lists_final(trade: dict[str, Any]) -> bool:
+    """True when the trade opened after its period's lists were final (overnight-session entry).
+
+    The day's Top Gainer/Loser standings freeze at the extended close, so an
+    overnight entry cannot appear on them and is excluded from the 4/5 reviews,
+    even when its exit finishes after the next 04:00.
+    """
+    opened = _trade_time(trade, "opened_at")
+    day = trading_period_day(opened)
+    session = get_trading_session(day)
+    if session is None:
+        return False
+    return opened >= datetime.combine(day, extended_close(session), EASTERN)
 
 
 def applicable_lists(trade: dict[str, Any]) -> tuple[str, ...]:
@@ -338,7 +354,7 @@ def _study_day(path: Path, day: date, lists: dict[str, list[dict[str, Any]]], co
                 when = datetime.fromisoformat(match.group(1)).astimezone(EASTERN)
             except ValueError:
                 continue
-            if when > now or trading_period_day(when.date()) != day or (last is not None and when - last < sample):
+            if when > now or trading_period_day(when) != day or (last is not None and when - last < sample):
                 continue
             phase = _study_phase(when, day)
             if phase is None:

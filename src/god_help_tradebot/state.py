@@ -12,7 +12,7 @@ import os
 import uuid
 from dataclasses import replace
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +54,7 @@ class StateStore:
                 last_sample_time=record.get("last_sample_time"),
                 reversal_samples=int(record.get("reversal_samples", 0)),
                 opened_day=record.get("opened_day"),
+                overnight_hold=record.get("overnight_hold") is True,
             )
             for symbol, record in plans.items()
             if isinstance(record, dict)
@@ -73,6 +74,7 @@ class StateStore:
                     "last_sample_time": plan.last_sample_time,
                     "reversal_samples": plan.reversal_samples,
                     "opened_day": plan.opened_day,
+                    "overnight_hold": plan.overnight_hold,
                 }
                 for symbol, plan in plans.items()
             }
@@ -101,7 +103,7 @@ def _validate_top_movers(section: Any, trades: list[dict[str, Any]]) -> None:
         raise ValueError("invalid top mover trade IDs")
     graded = 0
     for result in results.values():
-        if not isinstance(result, dict) or result.get("status") not in ("graded", "unavailable"):
+        if not isinstance(result, dict) or result.get("status") not in ("graded", "unavailable", "not_applicable"):
             raise ValueError("invalid top mover result")
         if result["status"] == "graded":
             graded += 1
@@ -202,7 +204,7 @@ class EquityPerformanceStore:
                 for trade in list(loaded["active"].values()) + loaded["trades"]:
                     if not isinstance(trade, dict) or trade["direction"] not in ("long", "short"):
                         raise ValueError("invalid trade")
-                    if any(name in trade and type(trade[name]) is not bool for name in ("fallback", "daily_peak")):
+                    if any(name in trade and type(trade[name]) is not bool for name in ("fallback", "daily_peak", "overnight_hold")):
                         raise ValueError("invalid strategy attribution")
                     if not isinstance(trade["entry_quantity"], int) or not isinstance(trade["exit_quantity"], int) or not 0 <= trade["exit_quantity"] <= trade["entry_quantity"] or trade["entry_quantity"] <= 0:
                         raise ValueError("invalid trade quantities")
@@ -290,7 +292,7 @@ class EquityPerformanceStore:
         return frozenset(self.data["orders"])
 
     def track_order(self, order: PaperOrder, role: str, *, fallback: bool = False,
-                    chase_anchor: Decimal | None = None) -> None:
+                    chase_anchor: Decimal | None = None, overnight_hold: bool = False) -> None:
         key = self.key(order)
         if key not in self.data["orders"]:
             self.data["orders"][key] = {
@@ -302,6 +304,8 @@ class EquityPerformanceStore:
             }
             if role == "ENTRY" and fallback:
                 self.data["orders"][key]["fallback"] = True
+            if role == "ENTRY" and overnight_hold and order.side.value == "BUY":
+                self.data["orders"][key]["overnight_hold"] = True
             self.save()
 
     def record_fill(self, order: PaperOrder, role: str, now: datetime) -> None:
@@ -348,6 +352,8 @@ class EquityPerformanceStore:
                 }
                 if self.data["orders"].get(key, {}).get("fallback") is True:
                     trade["fallback"] = True
+                if self.data["orders"].get(key, {}).get("overnight_hold") is True:
+                    trade["overnight_hold"] = True
                 if self.data["daily_reviews"] is not None:
                     trade["daily_peak"] = True
                 self.data["active"][order.symbol] = trade
@@ -392,6 +398,14 @@ class EquityPerformanceStore:
                       "exit_average_price": str(Decimal(trade["exit_notional"]) / trade["exit_quantity"]),
                       "outcome": "win" if pnl > 0 else "loss" if pnl < 0 else "flat"}
             self.data["trades"].append(record)
+            if pnl > 0 and self.data["daily_reviews"] is not None:
+                # Half of every realized profit stays untouched: it is withheld from
+                # buying power for all later entries and never spent on losses.
+                added = (pnl / 2).quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
+                reserve = Decimal(str(self.data["profit_reserve_usd"])) + added
+                self.data["profit_reserve_usd"] = str(reserve.quantize(Decimal("0.01")))
+                record["reserve_added_usd"] = str(added)
+                record["profit_reserve_usd"] = self.data["profit_reserve_usd"]
             if pnl < 0:
                 record["loss_refinement"] = self._refine_after_loss(record, now, config, min_confirmation)
             completed.append(record)
@@ -458,7 +472,7 @@ class EquityPerformanceStore:
         if daily is None or not trade.get("daily_peak") or trade["trade_id"] in daily["peak_results"]:
             return []
         closed = datetime.fromisoformat(trade["closed_at"]).astimezone(EASTERN)
-        if now.astimezone(EASTERN).date() <= trading_period_day(closed.date()):
+        if trading_period_day(now) <= trading_period_day(closed):
             return []
         if any(not value.is_finite() or value <= 0 for value in (high, low)) or low > high:
             return []

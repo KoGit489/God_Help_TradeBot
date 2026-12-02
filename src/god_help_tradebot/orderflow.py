@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Any
 
 from .broker import US_STOCK_CATEGORY, is_rate_limit_error
-from .schedule import EASTERN, last_trading_minute, trading_period_start
+from .schedule import EASTERN, period_deadline, trading_period_start
 
 
 def market_time(value: Any) -> datetime | None:
@@ -84,22 +84,27 @@ def orderflow_score(broker: Any, symbol: str, now: datetime | None = None) -> fl
         return None
 
 
-def full_day_extremes(broker: Any, symbol: str, day: date) -> tuple[Decimal, Decimal] | None:
-    """Validated extrema for the tradable 04:00-to-extended-close window."""
+def full_day_extremes(broker: Any, symbol: str, day: date, *, overnight: bool = False) -> tuple[Decimal, Decimal] | None:
+    """Validated extrema for the tradable 04:00-to-extended-close window.
+
+    With `overnight`, the window extends through the 20:00-04:00 overnight session
+    so an overnight-held long is graded against the moves it could actually capture.
+    """
     from .patterns import bars_from_response
 
-    deadline = last_trading_minute(day)
+    deadline = period_deadline(day, overnight)
     if deadline is None:
         return None
     start = trading_period_start(day)
     end = deadline + timedelta(minutes=1)
+    sessions = ["PRE", "RTH", "ATH", "OVN"] if end.date() > day else ["PRE", "RTH", "ATH"]
     cursor = int(end.timestamp() * 1000) - 1
     valid = {}
     covered = False
     for _ in range(4):
         response = broker.session.data_client.market_data.get_batch_history_bar(
             [symbol], US_STOCK_CATEGORY, "M5", count=1200, real_time_required=True,
-            trading_sessions=["PRE", "RTH", "ATH"], end_time=cursor,
+            trading_sessions=sessions, end_time=cursor,
         )
         if response.status_code != 200:
             if response.status_code == 429:

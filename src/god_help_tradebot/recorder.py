@@ -32,6 +32,7 @@ class SessionRecorder:
         when: datetime,
         snapshots: list[MarketSnapshot],
         quotes: list[Quote],
+        overnight: dict[str, bool] | None = None,
     ) -> None:
         """Append one cycle's data to that day's timeline file."""
         if not snapshots and not quotes:
@@ -42,6 +43,9 @@ class SessionRecorder:
             "snapshots": [self._snapshot_to_dict(s) for s in snapshots],
             "quotes": [self._quote_to_dict(q) for q in quotes],
         }
+        if overnight:
+            # Webull overnight (20:00-04:00) eligibility, replayed by the research worker.
+            step["overnight"] = {symbol: value is True for symbol, value in overnight.items()}
         with self._path_for(when).open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(step) + "\n")
 

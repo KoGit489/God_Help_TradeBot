@@ -69,7 +69,12 @@ class PaperBroker:
         self.positions: dict[str, Position] = {}
         self.orders: dict[int, PaperOrder] = {}
         self.last_quotes: dict[str, Quote] = {}
+        # Symbols eligible for Webull's 20:00-04:00 overnight session (none by default).
+        self.overnight_symbols: set[str] = set()
         self._next_order_id = 1
+
+    def overnight_supported(self, symbols: list[str]) -> dict[str, bool]:
+        return {symbol.upper(): symbol.upper() in self.overnight_symbols for symbol in symbols}
 
     def submit_order(
         self,

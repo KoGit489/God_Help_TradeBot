@@ -70,7 +70,7 @@ class HistoricalInputArchive:
                     "orderflow": ("buy_total", "sell_total", "interval_seconds"),
                     "corporate_actions": ("type", "ratio", "amount", "effective_at"),
                     "quotes": ("bid", "ask", "last", "bid_volume", "ask_volume", "reference_price_basis"),
-                    "borrow": ("shortable",), "universe": ("listed_at", "delisted_at"),
+                    "borrow": ("shortable", "overnight_trading_supported"), "universe": ("listed_at", "delisted_at"),
                 }[kind]
                 record.update({name: row[name] for name in allowed if name in row})
                 if kind == "corporate_actions":
@@ -84,6 +84,8 @@ class HistoricalInputArchive:
                         continue
                 if kind == "borrow" and type(record.get("shortable")) is not bool:
                     continue
+                if kind == "borrow" and "overnight_trading_supported" in record and type(record["overnight_trading_supported"]) is not bool:
+                    record.pop("overnight_trading_supported")
             identity = record
             if kind == "news":
                 identity = {name: record.get(name) for name in ("symbol", "kind", "source", "news_id", "publish_time", "sentiment", "title")}
@@ -223,10 +225,13 @@ class HistoricalInputArchive:
                         step.setdefault("quotes", []).append({"symbol": symbol, **{field: quote[field] for field in ("bid", "ask", "last", "bid_volume", "ask_volume")}})
                         augmented += 1
                 borrow = self.at(symbol, "borrow", when)
-                if symbol not in step.get("shortable", {}) and borrow:
+                if borrow:
                     row = borrow[-1]
-                    if type(row.get("shortable")) is bool and (when - datetime.fromisoformat(row["available_at"])).total_seconds() <= 86400:
+                    fresh = (when - datetime.fromisoformat(row["available_at"])).total_seconds() <= 86400
+                    if symbol not in step.get("shortable", {}) and type(row.get("shortable")) is bool and fresh:
                         step.setdefault("shortable", {})[symbol] = row["shortable"]
+                    if symbol not in step.get("overnight", {}) and type(row.get("overnight_trading_supported")) is bool and fresh:
+                        step.setdefault("overnight", {})[symbol] = row["overnight_trading_supported"]
                 for action in self.at(symbol, "corporate_actions", when):
                     effective = market_time(action.get("effective_at"))
                     if effective is None or effective > when or (previous_time is not None and effective <= previous_time):

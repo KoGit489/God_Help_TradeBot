@@ -22,7 +22,16 @@ from .config import BotConfig
 from .confirm import confirm_candidate, confirm_candidate_bearish
 from .paper import OrderSide, OrderStatus, OrderType, PaperOrder, Position, Quote
 from .risk import TradePlan, build_short_plan, build_trade_plan
-from .schedule import EASTERN, TradingSession, equity_order_session, get_trading_session, last_trading_minute, trading_period_day
+from .schedule import (
+    EASTERN,
+    TradingSession,
+    equity_order_session,
+    get_trading_session,
+    last_trading_minute,
+    overnight_follows,
+    period_deadline,
+    trading_period_day,
+)
 from .screen import (
     MarketSnapshot,
     ProfiledCandidate,
@@ -50,6 +59,9 @@ class ExitPlan:
     last_sample_time: str | None = None
     reversal_samples: int = 0
     opened_day: str | None = None
+    # Long on an overnight-eligible symbol: backup deadline is 03:59 next morning
+    # instead of 19:59 (shorts and other longs keep 19:59).
+    overnight_hold: bool = False
 
 
 @dataclass(frozen=True)
@@ -182,6 +194,8 @@ class MonitorLoop:
         self._entry_blocked: set[str] = set()
         self._entry_blocked_date: Any | None = None
         self._daily_limit_reported: Any | None = None
+        self._overnight_scan_reported: tuple[Any, bool] | None = None
+        self._record_overnight_retry_at = 0.0
         # Symbol with an entry order in flight (submitted but not yet visible as
         # a position); prevents double-entering during the settlement gap.
         self._pending_entry: str | None = None
@@ -231,14 +245,6 @@ class MonitorLoop:
         if self.performance_store is not None:
             if self.config.daily_peak_mode:
                 self.performance_store.start_daily_reviews(self._now())
-                if Decimal(self.performance_store.data["profit_reserve_usd"]) != 0:
-                    import logging
-                    released = self.performance_store.data["profit_reserve_usd"]
-                    self.performance_store.data["profit_reserve_usd"] = "0.00"
-                    self.performance_store.save()
-                    logging.getLogger("god_help_tradebot").info(
-                        "[profit_reserve_released] $%s no longer withheld from buying power", released,
-                    )
             self.config = self.performance_store.effective_config(self._base_config)
             self.min_confirmation_score = max(
                 self._base_confirmation_score,
@@ -249,12 +255,15 @@ class MonitorLoop:
                 self._entry_fills[symbol] = Decimal(trade["entry_notional"]) / trade["entry_quantity"]
                 remaining = trade["entry_quantity"] - trade["exit_quantity"]
                 if symbol not in self.exit_plans and remaining > 0:
-                    self.exit_plans[symbol] = self._fill_exit_plan(symbol, self._entry_fills[symbol], remaining, trade["direction"])
+                    self.exit_plans[symbol] = self._fill_exit_plan(symbol, self._entry_fills[symbol], remaining, trade["direction"],
+                                                                   overnight_hold=trade.get("overnight_hold") is True)
                     self._persist_plans()
                 if self.config.daily_peak_mode and symbol in self.exit_plans:
                     from datetime import datetime
                     self.exit_plans[symbol] = dataclasses.replace(
-                        self.exit_plans[symbol], opened_day=datetime.fromisoformat(trade["opened_at"]).astimezone(EASTERN).date().isoformat(),
+                        self.exit_plans[symbol],
+                        opened_day=trading_period_day(datetime.fromisoformat(trade["opened_at"])).isoformat(),
+                        overnight_hold=trade.get("overnight_hold") is True and trade["direction"] == "long",
                     )
                     self._persist_plans()
             for client_id, record in self.performance_store.data["orders"].items():
@@ -391,6 +400,12 @@ class MonitorLoop:
                 summary.events.append(LoopEvent("trade_completed", trade["symbol"],
                                                 f"P&L ${trade['realized_pnl_usd']} [{trade['outcome']}]"))
                 refinement = trade.get("loss_refinement")
+                if trade.get("reserve_added_usd") is not None:
+                    summary.events.append(LoopEvent(
+                        "profit_reserve", trade["symbol"],
+                        f"protected ${trade['reserve_added_usd']} (half of ${trade['realized_pnl_usd']} profit); "
+                        f"total untouched reserve ${trade['profit_reserve_usd']}; later entries size from buying power minus the reserve",
+                    ))
                 if refinement is not None:
                     summary.events.append(LoopEvent("loss_refinement", trade["symbol"],
                                                     f"tightened={refinement['changes']}; paused={refinement['paused']}"))
@@ -555,7 +570,9 @@ class MonitorLoop:
         self._record_quotes([quote])
         if not self._can_trade_now():
             return
-        session = self._exit_trading_session()
+        session = self._exit_trading_session(symbol)
+        if session == "CLOSED":
+            return  # e.g. an ineligible symbol during the overnight session; resumes at 04:00
         if self._exit_blocked.get(symbol) == session:
             return  # already rejected this session; retry when the session changes
 
@@ -713,7 +730,7 @@ class MonitorLoop:
                     raise _EntryPricingUnavailable("available buying power cannot fund another whole share at the limit")
             plan = self.exit_plans.get(symbol)
             if (self.config.daily_peak_mode and not entry and limit_price is not None
-                    and plan is not None and not plan.liquidation_requested and not self._at_flatten_time()):
+                    and plan is not None and not plan.liquidation_requested and not self._at_flatten_time(symbol)):
                 basis = self._entry_fills.get(symbol)
                 if basis is not None and (
                     (side is OrderSide.SELL and Decimal(str(limit_price)) <= basis)
@@ -721,8 +738,9 @@ class MonitorLoop:
                 ):
                     raise ValueError("reversal limit would realize a loss; waiting for a profitable exit or deadline")
             if entry and self.config.daily_peak_mode and (
-                not self._market_open() or self._exit_trading_session() != trading_session
+                not self._market_open() or self._exit_trading_session(symbol) != trading_session
                 or (side is OrderSide.SHORT and not self._short_entry_open())
+                or (side is OrderSide.BUY and not self._long_entry_open(symbol))
             ):
                 raise _EntryPricingUnavailable("entry window changed before submission; no order sent")
             try:
@@ -769,7 +787,7 @@ class MonitorLoop:
         samples = plan.reversal_samples + 1 if adverse else 0
         plan = dataclasses.replace(plan, favorable_extreme=extreme, last_sample_price=price,
                                    last_sample_time=now.isoformat(), reversal_samples=samples,
-                                   opened_day=plan.opened_day or now.date().isoformat())
+                                   opened_day=plan.opened_day or trading_period_day(now).isoformat())
         self.exit_plans[symbol] = plan
         self._persist_plans()
         entry = self._entry_fills.get(symbol, position.average_price)
@@ -843,7 +861,9 @@ class MonitorLoop:
         if not self.config.daily_peak_mode and (order_type is not OrderType.MARKET or trading_session != "CORE"):
             raise ValueError("monitor exits must be CORE market orders")
         if self.config.daily_peak_mode:
-            trading_session = self._exit_trading_session()
+            trading_session = self._exit_trading_session(symbol)
+            if trading_session == "CLOSED":
+                raise ValueError(f"{symbol} cannot trade in the current session; exit waits for the next session")
             if self._pending_limit is not None and self._pending_limit["symbol"] == symbol:
                 if not self._cancel_confirmed(self._pending_limit["order_id"], symbol, summary):
                     raise ValueError("entry cancellation not confirmed; exit waits for reconciliation")
@@ -897,21 +917,51 @@ class MonitorLoop:
             return self._exit_trading_session() != "CLOSED"
         return self._core_session_open()
 
-    def _exit_trading_session(self) -> str:
+    def _exit_trading_session(self, symbol: str | None = None) -> str:
+        """Order session for `symbol`; an ineligible symbol has no overnight (NIGHT) session."""
         if self.config.daily_peak_mode:
-            return equity_order_session(self._now())
+            session = equity_order_session(self._now())
+            if session == "NIGHT" and symbol is not None and not self._overnight_eligible(symbol):
+                return "CLOSED"
+            return session
         if self._core_session_open():
             return "CORE"
         return "CLOSED"
 
+    def _overnight_eligible(self, symbol: str) -> bool:
+        return self._overnight_supported([symbol]).get(symbol.upper(), False)
+
+    def _overnight_supported(self, symbols: list[str]) -> dict[str, bool]:
+        """Broker-reported overnight eligibility; unknown or failed lookups are ineligible."""
+        lookup = getattr(self.broker, "overnight_supported", None)
+        tickers = [symbol.upper() for symbol in symbols]
+        if not callable(lookup) or not tickers:
+            return {symbol: False for symbol in tickers}
+        try:
+            result = lookup(tickers)
+        except Exception as error:
+            if is_rate_limit_error(error):
+                raise
+            return {symbol: False for symbol in tickers}
+        return {symbol: result.get(symbol) is True for symbol in tickers}
+
     def _maybe_flatten(self, positions: dict[str, Position], summary: LoopSummary) -> None:
-        """Close all open positions at the trading-period cutoff."""
-        at_cutoff = self._at_flatten_time()
-        if at_cutoff:
-            self._stop_allocation(summary, "daily liquidation deadline")
-            for symbol, position in positions.items():
-                if position.quantity == 0:
-                    continue
+        """Close each open position at its trading-period backup deadline.
+
+        Shorts and longs without overnight eligibility are due at 19:59 Eastern;
+        overnight-eligible longs are due at 03:59 the next morning.
+        """
+        if self.config.daily_peak_mode:
+            due = {symbol for symbol, position in positions.items()
+                   if position.quantity != 0 and self._at_flatten_time(symbol)}
+        else:
+            due = {symbol for symbol, position in positions.items() if position.quantity != 0} if self._at_flatten_time() else set()
+        if due:
+            allocation = self.performance_store.data.get("allocation") if self.performance_store else None
+            if allocation is None or allocation["symbol"] in due:
+                self._stop_allocation(summary, "daily liquidation deadline")
+            for symbol in due:
+                position = positions[symbol]
                 plan = self.exit_plans.get(symbol)
                 if plan is None:
                     self.exit_plans[symbol] = ExitPlan(
@@ -921,23 +971,25 @@ class MonitorLoop:
                 elif not plan.liquidation_requested:
                     self.exit_plans[symbol] = dataclasses.replace(plan, liquidation_requested=True)
             self._persist_plans()
-        if not at_cutoff and not any(plan.liquidation_requested for plan in self.exit_plans.values()):
+        if not due and not any(plan.liquidation_requested for plan in self.exit_plans.values()):
             return
-        session = self._exit_trading_session()
-        if session == "CLOSED":
+        if self._exit_trading_session() == "CLOSED":
             return
-        today = self._now().date()
+        today = trading_period_day(self._now()) if self.config.daily_peak_mode else self._now().date()
         if self._flattened_date != today:
             self._flattened.clear()
             self._flattened_date = today
         for symbol, position in positions.items():
             plan = self.exit_plans.get(symbol)
-            if not at_cutoff and (plan is None or not plan.liquidation_requested):
+            if symbol not in due and (plan is None or not plan.liquidation_requested):
                 continue
             if position.quantity == 0 or symbol in self._flattened:
                 continue
             if symbol in self._pending_exits:
                 continue  # an exit order is already working; the watchdog chases it
+            session = self._exit_trading_session(symbol)
+            if session == "CLOSED":
+                continue  # ineligible for the overnight session; flattens at 04:00
             if self._exit_blocked.get(symbol) == session:
                 continue  # deterministic rejection: retry only when the session changes
             # Longs sell to flatten; shorts buy to cover.
@@ -971,18 +1023,32 @@ class MonitorLoop:
             self._track_exit(symbol, order, side, submitted_quantity)
             self._flattened.add(symbol)
 
-    def _at_flatten_time(self) -> bool:
+    def _at_flatten_time(self, symbol: str | None = None) -> bool:
+        """Backup liquidation is due.
+
+        With `symbol` (daily-peak mode): that position is past its own deadline
+        (19:59, or 03:59 next morning for an overnight hold) or was opened in an
+        earlier trading period. Without it: the 04:00-20:00 regular window has
+        ended or any position is overdue.
+        """
         now = self._now()
         if self.config.daily_peak_mode:
             now = now.astimezone(EASTERN)
-            day = trading_period_day(now.date())
+            day = trading_period_day(now)
+            if symbol is not None:
+                plan = self.exit_plans.get(symbol)
+                if plan is not None and plan.opened_day is not None and date.fromisoformat(plan.opened_day) < day:
+                    return True
+                deadline = period_deadline(day, plan is not None and plan.overnight_hold)
+                return deadline is not None and now >= deadline
             deadline = last_trading_minute(day)
-            return (deadline is not None and now >= deadline) or any(
-                plan.opened_day is not None and trading_period_day(date.fromisoformat(plan.opened_day)) < day
-                for plan in self.exit_plans.values()
-            )
+            return (deadline is not None and now >= deadline) or self._overdue_plan(day)
         session = get_trading_session(now.date())
         return session is not None and now >= session.exit_time
+
+    def _overdue_plan(self, day: date) -> bool:
+        return any(plan.opened_day is not None and date.fromisoformat(plan.opened_day) < day
+                   for plan in self.exit_plans.values())
 
     def _persist_plans(self) -> None:
         if self.state_store is not None:
@@ -1004,15 +1070,16 @@ class MonitorLoop:
             return
         pending = [trade for trade in self.performance_store.data["trades"][daily["trade_offset"]:]
                    if trade.get("daily_peak") and trade["trade_id"] not in daily["peak_results"]
-                   and trading_period_day(datetime.fromisoformat(trade["closed_at"]).astimezone(EASTERN).date()) < now.date()]
+                   and trading_period_day(datetime.fromisoformat(trade["closed_at"])) < trading_period_day(now)]
         if not pending:
             return
         offset = self._peak_review_offset % len(pending)
         rotated = pending[offset:] + pending[:offset]
         self._peak_review_offset = (offset + min(4, len(pending))) % len(pending)
         for trade in rotated[:4]:
-            day = trading_period_day(datetime.fromisoformat(trade["closed_at"]).astimezone(EASTERN).date())
-            extrema = full_day_extremes(self.broker, trade["symbol"], day)
+            day = trading_period_day(datetime.fromisoformat(trade["closed_at"]))
+            overnight = trade.get("overnight_hold") is True and overnight_follows(day)
+            extrema = full_day_extremes(self.broker, trade["symbol"], day, overnight=overnight)
             if extrema is None:
                 summary.events.append(LoopEvent("peak_review_wait", trade["symbol"], "validated full-day bars unavailable; left ungraded"))
                 continue
@@ -1035,7 +1102,7 @@ class MonitorLoop:
         if self._mover_review_at is not None and clock - self._mover_review_at < 300:
             return
         self._mover_review_at = clock
-        from .topmovers import TOP_RANK, capturable_day, capture_closed, grade_trade, trade_day
+        from .topmovers import TOP_RANK, capturable_day, capture_closed, grade_trade, opened_after_lists_final, trade_day
 
         now = self._now()
         store = self.performance_store
@@ -1057,8 +1124,14 @@ class MonitorLoop:
                                                     f"archived final Top Gainer/Loser lists for {captured.isoformat()}"))
         for trade in store.top_mover_pending():
             day = trade_day(trade)
-            lists = self.mover_archive.load(day)
-            if lists is None:
+            overnight_entry = opened_after_lists_final(trade)
+            lists = None if overnight_entry else self.mover_archive.load(day)
+            if overnight_entry:
+                reviews = store.record_top_mover(trade, {"status": "not_applicable", "best_rank": None}, now)
+                summary.events.append(LoopEvent("top_mover_not_applicable", trade["symbol"],
+                                                f"opened in the {day.isoformat()} overnight session after the day's lists were final; "
+                                                "excluded from the 4/5 reviews"))
+            elif lists is None:
                 if not capture_closed(day, now):
                     continue
                 reviews = store.record_top_mover(trade, {"status": "unavailable", "best_rank": None}, now)
@@ -1105,7 +1178,7 @@ class MonitorLoop:
             return
         symbol = allocation["symbol"]
         plan = self.exit_plans.get(symbol)
-        if self.performance_store.data["paused"] or not self.allow_entries or self._at_flatten_time() or symbol in self._pending_exits or (plan and plan.liquidation_requested):
+        if self.performance_store.data["paused"] or not self.allow_entries or self._at_flatten_time(symbol) or symbol in self._pending_exits or (plan and plan.liquidation_requested):
             self._stop_allocation(summary, "exit, deadline, observation mode or reconciliation pause takes precedence")
             return
         if self.performance_store.data["orders"] or self._pending_limit is not None:
@@ -1125,7 +1198,9 @@ class MonitorLoop:
             self._stop_allocation(summary, "another position exists")
             return
         side = OrderSide(allocation["side"])
-        if not self._market_open() or (side is OrderSide.SHORT and not self._short_entry_open()):
+        if not self._market_open() or (side is OrderSide.SHORT and not self._short_entry_open()) or (
+            side is OrderSide.BUY and not self._long_entry_open(symbol)
+        ):
             return
         if not self._spread_ok_at_entry(symbol, summary):
             return
@@ -1160,9 +1235,10 @@ class MonitorLoop:
             self._stop_allocation(summary, f"deployable remainder ${max(Decimal('0'), remaining)} cannot fund another whole share")
             return
         try:
-            order_type, limit_price = self._execution_terms(symbol, side, self._exit_trading_session())
+            session = self._exit_trading_session(symbol)
+            order_type, limit_price = self._execution_terms(symbol, side, session)
             order = self._submit_execution_order(symbol, side, quantity, order_type, summary,
-                                                 trading_session=self._exit_trading_session(),
+                                                 trading_session=session,
                                                  entry=True, use_screen_estimate=quote is None,
                                                  limit_price=limit_price)
         except ValueError as error:
@@ -1174,7 +1250,8 @@ class MonitorLoop:
                 return
             raise
         self._entry_order_ids.add(order.order_id)
-        self.performance_store.track_order(order, "ENTRY", fallback=allocation["fallback"])
+        self.performance_store.track_order(order, "ENTRY", fallback=allocation["fallback"],
+                                           overnight_hold=trade.get("overnight_hold") is True)
         allocation["key"] = self.performance_store.key(order)
         allocation["quantity"] = order.quantity
         self.performance_store.save()
@@ -1204,7 +1281,7 @@ class MonitorLoop:
                 return
             summary.events.append(LoopEvent("account_buying_power", "account", f"current sandbox buying power ${buying_power:,.2f}"))
         self._confirm_budget_used = 0  # fresh deep-check budget each cycle
-        today = self._now().date()
+        today = trading_period_day(self._now()) if self.config.daily_peak_mode else self._now().date()
         if self._entry_blocked_date != today:
             self._entry_blocked.clear()
             self._entry_blocked_date = today
@@ -1214,6 +1291,8 @@ class MonitorLoop:
             self._main_review.clear()
             self._selection_session = selection_session
         snapshots = [s for s in self._gather_snapshots() if s.symbol not in self._entry_blocked]
+        if snapshots and self.config.daily_peak_mode and not self._regular_window_open():
+            snapshots = self._overnight_roster(snapshots, today, summary)
         if not snapshots:
             self._main_review.clear()
             return
@@ -1224,19 +1303,37 @@ class MonitorLoop:
             return
         self._enter(chosen, summary)
 
+    def _overnight_roster(self, snapshots: list[MarketSnapshot], period: date,
+                          summary: LoopSummary) -> list[MarketSnapshot]:
+        """After the regular window, only overnight-eligible symbols can be bought (never shorted)."""
+        eligible = self._overnight_supported([snapshot.symbol for snapshot in snapshots])
+        roster = [snapshot for snapshot in snapshots if eligible.get(snapshot.symbol.upper())]
+        count = len(roster)
+        if self._overnight_scan_reported != (period, count > 0):
+            self._overnight_scan_reported = (period, count > 0)
+            summary.events.append(LoopEvent(
+                "overnight_scan", "market",
+                f"overnight session (period {period.isoformat()}): buy-only scan of {count}/{len(snapshots)} "
+                "Webull overnight-eligible candidates; main then paradox fallback (bearish reads bought); "
+                "shorts resume 04:00; overnight holds flatten by 03:59",
+            ))
+        return roster
+
     def _daily_trade_limit_reached(self, summary: LoopSummary) -> bool:
-        """Count main and fallback entries in the same Eastern trading period."""
+        """Count main and fallback entries in the same 04:00-04:00 Eastern trading period."""
         limit = self.config.max_trades_per_day
         if not self.config.daily_peak_mode or limit <= 0 or self.performance_store is None:
             return False
         from datetime import datetime
 
-        today = trading_period_day(self._now().astimezone(EASTERN).date())
+        today = trading_period_day(self._now())
         data = self.performance_store.data
+        # A carried trade closed in this period also consumes its allowance, except an
+        # overnight hold: its 03:59 backup exit can legitimately finish just after 04:00.
         opened = sum(
-            trading_period_day(datetime.fromisoformat(trade["opened_at"]).astimezone(EASTERN).date()) == today
-            or (trade.get("closed_at") is not None
-                and datetime.fromisoformat(trade["closed_at"]).astimezone(EASTERN).date() == today)
+            trading_period_day(datetime.fromisoformat(trade["opened_at"])) == today
+            or (trade.get("closed_at") is not None and trade.get("overnight_hold") is not True
+                and trading_period_day(datetime.fromisoformat(trade["closed_at"])) == today)
             for trade in [*data["trades"], *data["active"].values()]
         )
         if opened < limit:
@@ -1245,8 +1342,8 @@ class MonitorLoop:
             self._daily_limit_reported = today
             summary.events.append(LoopEvent(
                 "daily_trade_limit", "account",
-                f"{opened} trade(s) opened in period ending {today.isoformat()} (limit {limit}); "
-                f"next entry no earlier than {(today + timedelta(days=1)).isoformat()} 04:00 Eastern (market days only)",
+                f"{opened} trade(s) opened in the {today.isoformat()} 04:00-04:00 period (limit {limit}); "
+                "next entry no earlier than the next market day's 04:00 Eastern period",
             ))
         return True
 
@@ -1258,8 +1355,14 @@ class MonitorLoop:
             Quote(s.symbol, Decimal(str(s.bid)), Decimal(str(s.ask)), Decimal(str(s.price)))
             for s in snapshots if s.live_quote_available
         ]
+        overnight = None
+        if self.config.daily_peak_mode and time.monotonic() >= self._record_overnight_retry_at:
+            try:
+                overnight = self._overnight_supported([s.symbol for s in snapshots])
+            except Exception:
+                self._record_overnight_retry_at = time.monotonic() + 60  # never let recording add rate pressure
         try:
-            self.recorder.record_step(self._now(), snapshots, quotes)
+            self.recorder.record_step(self._now(), snapshots, quotes, overnight)
         except Exception:
             pass  # recording must never break a trading cycle
 
@@ -1480,6 +1583,10 @@ class MonitorLoop:
         list_level, top3_level = level_of("list"), level_of("top3")
         if not list_level and not top3_level:
             return combined
+        if equity_order_session(self._now()) == "NIGHT":
+            # Lists are frozen at the day's final standings overnight and overnight
+            # entries are not graded against them, so live ranks cannot steer picks.
+            return combined
         from .topmovers import apply_mover_levels
 
         return apply_mover_levels(combined, self._mover_rank, list_level, top3_level)
@@ -1664,7 +1771,7 @@ class MonitorLoop:
                 if position is not None and position.quantity != 0:
                     self._flattened.discard(symbol)
                 continue  # FILLED is logged by _log_fills; CANCELED lets exit logic re-fire fresh
-            session = self._exit_trading_session()
+            session = self._exit_trading_session(symbol)
             if session == "CLOSED":
                 if order is not None and order.status is OrderStatus.OPEN:
                     try:
@@ -1688,7 +1795,7 @@ class MonitorLoop:
                 quote = self.broker.get_latest_quote(symbol)
                 entry = self._entry_fills.get(symbol, position.average_price)
                 price = quote.bid if quote is not None and side is OrderSide.SELL else quote.ask if quote is not None else None
-                forced = (plan is not None and plan.liquidation_requested) or self._at_flatten_time()
+                forced = (plan is not None and plan.liquidation_requested) or self._at_flatten_time(symbol)
                 if price is None:
                     continue
                 profitable = price > entry if side is OrderSide.SELL else price < entry
@@ -1730,7 +1837,7 @@ class MonitorLoop:
                 continue
             except Exception as exc:
                 if self._is_deterministic_rejection(exc):
-                    self._exit_blocked[symbol] = self._exit_trading_session()
+                    self._exit_blocked[symbol] = self._exit_trading_session(symbol)
                     self._pending_exits.pop(symbol, None)
                     summary.events.append(
                         LoopEvent("exit_chase_blocked", symbol, "chase rejected by platform; retrying next session")
@@ -1779,13 +1886,14 @@ class MonitorLoop:
             self._logged_fills.add(order.order_id)
 
     def _fill_exit_plan(self, symbol: str, fill: Decimal, quantity: int, direction: str,
-                        liquidation_requested: bool = False) -> ExitPlan:
+                        liquidation_requested: bool = False, *, overnight_hold: bool = False) -> ExitPlan:
         direction_sign = Decimal("-1" if direction == "short" else "1")
         return ExitPlan(
             symbol, quantity,
             fill * (Decimal("1") + direction_sign * Decimal(str(self.config.target_pct))),
             fill * (Decimal("1") - direction_sign * Decimal(str(self.config.stop_pct))),
             direction, liquidation_requested,
+            overnight_hold=overnight_hold and direction == "long",
         )
 
     def _on_entry_filled(self, order: Any, summary: LoopSummary) -> None:
@@ -1798,7 +1906,8 @@ class MonitorLoop:
         plan = self.exit_plans.get(order.symbol)
         if plan is None and self.performance_store is not None:
             direction = "short" if order.side is OrderSide.SHORT else "long"
-            plan = self._fill_exit_plan(order.symbol, fill, getattr(order, "filled_quantity", 0) or order.quantity, direction)
+            plan = self._fill_exit_plan(order.symbol, fill, getattr(order, "filled_quantity", 0) or order.quantity, direction,
+                                        overnight_hold=trade is not None and trade.get("overnight_hold") is True)
         if plan is not None:
             stop_pct = Decimal(str(self.config.stop_pct))
             target_pct = Decimal(str(self.config.target_pct))
@@ -1819,7 +1928,9 @@ class MonitorLoop:
                 last_sample_price=plan.last_sample_price,
                 last_sample_time=plan.last_sample_time,
                 reversal_samples=plan.reversal_samples,
-                opened_day=plan.opened_day or (self._now().astimezone(EASTERN).date().isoformat() if self.config.daily_peak_mode else None),
+                opened_day=plan.opened_day or (trading_period_day(self._now()).isoformat() if self.config.daily_peak_mode else None),
+                overnight_hold=plan.overnight_hold or (plan.direction == "long" and trade is not None
+                                                       and trade.get("overnight_hold") is True),
             )
             self._persist_plans()
         summary.events.append(
@@ -1898,9 +2009,9 @@ class MonitorLoop:
             return  # FILLED: position management takes over
         symbol = pending["symbol"]
         paused = self.performance_store is not None and self.performance_store.data["paused"]
-        if not self.allow_entries or paused or self._at_flatten_time() or not self._can_trade_now() or (
+        if not self.allow_entries or paused or self._at_flatten_time(symbol) or not self._can_trade_now() or (
             order.side is OrderSide.SHORT and not self._short_entry_open()
-        ):
+        ) or (self.config.daily_peak_mode and order.side is OrderSide.BUY and not self._long_entry_open(symbol)):
             if not self._cancel_confirmed(pending["order_id"], symbol, summary):
                 return
             self._pending_limit = None
@@ -1927,9 +2038,10 @@ class MonitorLoop:
     def _chase_limit_entry(self, pending: dict, order: PaperOrder, summary: LoopSummary) -> None:
         anchor = pending.get("anchor") or order.limit_price
         # Leave the working order alone if there is no executable replacement.
-        self._execution_terms(order.symbol, order.side, self._exit_trading_session())
+        self._execution_terms(order.symbol, order.side, self._exit_trading_session(order.symbol))
         record = self.performance_store.data["orders"].get(self.performance_store.key(order), {}) if self.performance_store else {}
         fallback = record.get("fallback") is True
+        overnight_hold = record.get("overnight_hold") is True
         if not self._cancel_confirmed(order.order_id, order.symbol, summary):
             return
         self._log_fills(summary)
@@ -1938,7 +2050,7 @@ class MonitorLoop:
         if self.performance_store and self.performance_store.data["paused"]:
             return
         quantity = order.quantity - getattr(order, "filled_quantity", 0)
-        session = self._exit_trading_session()
+        session = self._exit_trading_session(order.symbol)
         order_type, price = self._execution_terms(order.symbol, order.side, session)
         if price is None:
             quote = self.broker.get_latest_quote(order.symbol)
@@ -1962,7 +2074,8 @@ class MonitorLoop:
                                                    entry=True, limit_price=price)
         self._entry_order_ids.add(replacement.order_id)
         if self.performance_store:
-            self.performance_store.track_order(replacement, "ENTRY", fallback=fallback, chase_anchor=anchor)
+            self.performance_store.track_order(replacement, "ENTRY", fallback=fallback, chase_anchor=anchor,
+                                               overnight_hold=overnight_hold)
             allocation = self.performance_store.data.get("allocation")
             if allocation is not None and allocation["symbol"] == order.symbol:
                 allocation["key"] = self.performance_store.key(replacement)
@@ -2018,10 +2131,15 @@ class MonitorLoop:
                 LoopEvent("paradox_fallback", symbol, "low-conviction bearish read; buying it instead")
             )
         snapshot = profiled.candidate.snapshot
+        if self.config.daily_peak_mode and not self._long_entry_open(snapshot.symbol):
+            return  # overnight session: only Webull overnight-eligible symbols can be bought
         if not is_fallback and not self._entry_gates_pass(snapshot.symbol, "long", summary):
             return
         if not self._spread_ok_at_entry(snapshot.symbol, summary):
             return
+        overnight_hold = (self.config.daily_peak_mode and overnight_follows(trading_period_day(self._now()))
+                          and self._overnight_eligible(snapshot.symbol))
+        session = self._exit_trading_session(snapshot.symbol)
         # Fixed-percentage bracket: works at the open before a day's range exists.
         entry = Decimal(str(snapshot.price))
         if self.config.account_price_priority or self.config.full_account_allocation:
@@ -2038,14 +2156,14 @@ class MonitorLoop:
                 summary.events.append(LoopEvent("sizing_blocked", snapshot.symbol, "refreshed buying power cannot support this entry"))
             return
         try:
-            order_type, limit_price = self._execution_terms(snapshot.symbol, OrderSide.BUY, self._exit_trading_session())
+            order_type, limit_price = self._execution_terms(snapshot.symbol, OrderSide.BUY, session)
             if limit_price is not None and not self.config.full_account_allocation:
                 account_value = self._account_value()
                 plan = build_trade_plan(limit_price, limit_price * (1 - self.config.stop_pct),
                                         self.config, account_value=account_value, order_type=OrderType.LIMIT)
             order = self._submit_execution_order(
                 snapshot.symbol, OrderSide.BUY, plan.quantity, order_type, summary,
-                trading_session=self._exit_trading_session(),
+                trading_session=session,
                 entry=True, use_screen_estimate=isinstance(self.broker, WebullSandboxBroker) and self._entry_quote is None,
                 limit_price=limit_price,
             )
@@ -2068,17 +2186,20 @@ class MonitorLoop:
         self._pending_entry = snapshot.symbol
         self._entry_order_ids.add(order.order_id)
         if self.performance_store is not None:
-            self.performance_store.track_order(order, "ENTRY", fallback=is_fallback)
+            self.performance_store.track_order(order, "ENTRY", fallback=is_fallback, overnight_hold=overnight_hold)
             self._begin_allocation(order, is_fallback, account_value)
         self._pending_limit = {
             "order_id": order.order_id, "symbol": snapshot.symbol,
             "side": OrderSide.BUY, "quantity": order.quantity, "polls": 0,
         }
+        deadline = period_deadline(trading_period_day(self._now()), overnight_hold) if self.config.daily_peak_mode else None
         summary.events.append(
             LoopEvent(
                 "entry",
                 snapshot.symbol,
-                f"submitted buy {order.quantity} [{profiled.profile}] (score {profiled.candidate.score})",
+                f"submitted buy {order.quantity} [{profiled.profile}] (score {profiled.candidate.score})"
+                + (f"; session={session}; backup deadline {deadline.strftime('%Y-%m-%d %H:%M')} Eastern"
+                   f"{' (overnight-eligible hold)' if overnight_hold else ''}" if deadline is not None else ""),
             )
         )
         self.exit_plans[snapshot.symbol] = ExitPlan(
@@ -2086,7 +2207,8 @@ class MonitorLoop:
             quantity=order.quantity,
             target_price=entry * (Decimal("1") + Decimal(str(self.config.target_pct))),
             stop_price=plan.stop_price,
-            opened_day=self._now().astimezone(EASTERN).date().isoformat() if self.config.daily_peak_mode else None,
+            opened_day=trading_period_day(self._now()).isoformat() if self.config.daily_peak_mode else None,
+            overnight_hold=overnight_hold,
         )
         if is_fallback:
             summary.events.append(
@@ -2163,7 +2285,7 @@ class MonitorLoop:
             target_price=entry * (Decimal("1") - Decimal(str(self.config.target_pct))),
             stop_price=plan.stop_price,
             direction="short",
-            opened_day=self._now().astimezone(EASTERN).date().isoformat() if self.config.daily_peak_mode else None,
+            opened_day=trading_period_day(self._now()).isoformat() if self.config.daily_peak_mode else None,
         )
         if is_fallback:
             summary.events.append(
@@ -2375,6 +2497,10 @@ class MonitorLoop:
         if value is None:
             return None
         value = Decimal(str(value))
+        if self.config.daily_peak_mode and self.performance_store is not None:
+            # Half of every realized profit stays untouched; sizing uses the rest.
+            reserve = Decimal(str(self.performance_store.data.get("profit_reserve_usd", "0")))
+            value = max(Decimal("0"), value - max(Decimal("0"), reserve))
         return float(value)
 
     def _core_session_open(self) -> bool:
@@ -2385,8 +2511,8 @@ class MonitorLoop:
     def _short_entry_open(self) -> bool:
         if self.config.daily_peak_mode:
             # Webull accepts short sales pre-market, regular hours and after-hours
-            # (limit-only outside CORE), so shorts share the long entry window.
-            if not self._market_open():
+            # (limit-only outside CORE) but never overnight, so shorts stop at 19:59.
+            if not self._regular_window_open():
                 return False
             segment = self._extended_segment()
             return segment is None or len(self._extended_short_rejects.get(segment, ())) < EXTENDED_SHORT_REJECTION_LIMIT
@@ -2418,12 +2544,37 @@ class MonitorLoop:
             ))
 
     def _market_open(self) -> bool:
-        """True during the entry window; new entries stop at the flatten cutoff."""
+        """True during the entry window; new entries stop at the flatten cutoff.
+
+        Daily-peak mode: the 04:00-04:00 trading period. After 19:59 only
+        overnight-eligible longs may enter (see _long_entry_open), until 03:59.
+        """
         if self.config.daily_peak_mode:
-            return self._can_trade_now() and not self._at_flatten_time()
+            if not self._can_trade_now():
+                return False
+            now = self._now().astimezone(EASTERN)
+            day = trading_period_day(now)
+            deadline = period_deadline(day, True)
+            return deadline is not None and now < deadline and not self._overdue_plan(day)
         now = self._now()
         session = get_trading_session(now.date())
         return session is not None and session.market_open <= now < session.exit_time
+
+    def _regular_window_open(self) -> bool:
+        """The 04:00-19:59 Eastern window where shorts and every long may enter."""
+        if not self._market_open():
+            return False
+        if not self.config.daily_peak_mode:
+            return True
+        now = self._now().astimezone(EASTERN)
+        deadline = last_trading_minute(trading_period_day(now))
+        return deadline is not None and now < deadline
+
+    def _long_entry_open(self, symbol: str) -> bool:
+        """Longs enter in the regular window; afterwards only Webull overnight-eligible symbols."""
+        if self._regular_window_open():
+            return True
+        return self.config.daily_peak_mode and self._market_open() and self._overnight_eligible(symbol)
 
     def _in_entry_cooldown(self) -> bool:
         """True during the first entry_cooldown_minutes after the open."""

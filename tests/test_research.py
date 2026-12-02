@@ -8,7 +8,7 @@ from god_help_tradebot import BotConfig
 from god_help_tradebot.backtest import ExecutionStress, ResearchBroker, run_research_backtest
 from god_help_tradebot.paper import OrderSide, OrderType, Quote, OrderStatus
 from god_help_tradebot.schedule import EASTERN
-from god_help_tradebot.research import BOUNDS, POLICY, EXECUTION_RULES, ResearchPipeline, ExecutionController, acceptable, fixed_fingerprint, valid_promotion, write_json
+from god_help_tradebot.research import BOUNDS, POLICY, EXECUTION_RULES, STRESS_SCENARIOS, ResearchPipeline, ExecutionController, acceptable, fixed_fingerprint, valid_promotion, write_json
 from god_help_tradebot import MonitorLoop, PaperBroker
 from god_help_tradebot.monitor import LoopSummary
 from god_help_tradebot.state import EquityPerformanceStore
@@ -95,6 +95,76 @@ def test_research_broker_models_extended_hours_shorts_as_limit_only():
         broker.submit_order("TEST", OrderSide.SHORT, 10, OrderType.LIMIT, limit_price=10, trading_session="ALL")
 
 
+def test_research_broker_overnight_is_buy_only_eligible_and_expires_at_0400():
+    broker = ResearchBroker(1000, ExecutionStress(slippage_bps=0, night_partial_fraction=0.5))
+    broker.now = datetime(2026, 11, 30, 21, tzinfo=EASTERN)
+    broker.shortable = {"OVN", "PLAIN"}
+    broker.overnight_symbols = {"OVN"}
+    with pytest.raises(RuntimeError, match="invalid support_trading_session, value: NIGHT"):
+        broker.submit_order("OVN", OrderSide.SHORT, 10, OrderType.LIMIT, limit_price=10, trading_session="NIGHT")
+    with pytest.raises(RuntimeError, match="not eligible for overnight"):
+        broker.submit_order("PLAIN", OrderSide.BUY, 10, OrderType.LIMIT, limit_price=10, trading_session="NIGHT")
+    with pytest.raises(RuntimeError, match="unsupported execution session"):
+        broker.submit_order("OVN", OrderSide.BUY, 10, OrderType.LIMIT, limit_price=10, trading_session="ALL")
+    order = broker.submit_order("OVN", OrderSide.BUY, 10, OrderType.LIMIT, limit_price=10, trading_session="NIGHT")
+    quote = Quote("OVN", Decimal("10"), Decimal("10"), Decimal("10"), ask_volume=Decimal("100"))
+    broker.process_quote(quote)
+    assert order.filled_quantity == 5  # thinner overnight book: night partial fraction applies
+    broker.now = datetime(2026, 12, 1, 3, 59, tzinfo=EASTERN)
+    assert order.status is OrderStatus.OPEN
+    broker.now = datetime(2026, 12, 1, 4, tzinfo=EASTERN)
+    broker.process_quote(quote)
+    assert order.status is OrderStatus.CANCELED and broker.positions["OVN"].quantity == 5
+
+
+def night_timeline(eligible=True):
+    now = datetime(2026, 11, 30, 21, tzinfo=EASTERN)
+    snapshot = dict(symbol="TEST", price=10, change_percent=3, volume=300000, average_volume=100000,
+                    bid=10, ask=10, day_low=9, day_high=11)
+    report = dict(score=0.9, passed=True, signals_present=3)
+    steps = [dict(time=(now + timedelta(seconds=index * 5)).isoformat(), snapshots=[snapshot],
+                  quotes=[dict(symbol="TEST", bid=price, ask=price, last=price, bid_volume=100000, ask_volume=100000)],
+                  confirmations={"TEST": {"bullish": report, "bearish": report}}, overnight={"TEST": eligible},
+                  shortable={"TEST": True})
+             for index, price in enumerate((10,) * 12 + (10.4,) * 3)]
+    start = datetime(2026, 12, 1, 3, 59, tzinfo=EASTERN)
+    # Held-position steps carry quotes only; eligibility is remembered from earlier steps.
+    steps += [dict(time=(start + timedelta(seconds=index * 5)).isoformat(), snapshots=[],
+                   quotes=[dict(symbol="TEST", bid=10.5, ask=10.5, last=10.5, bid_volume=100000, ask_volume=100000)])
+              for index in range(24)]
+    return steps
+
+
+@pytest.mark.parametrize("stress", [None, STRESS_SCENARIOS[-1]])
+def test_research_replays_overnight_hold_and_reserves_half_the_profit(tmp_path, stress):
+    config = BotConfig(daily_peak_mode=True, full_account_allocation=True, highest_score_priority=True,
+                       allow_fallback=False, allow_shorts=True)
+    result = run_research_backtest(night_timeline(), config, tmp_path / "isolated", stress, starting_cash=1000)
+    assert (result["trades"], result["overnight_trades"], result["errors"], result["open_exposure"]) == (1, 1, 0, False)
+    assert result["gross_pnl"] > 0 and result["overnight_gross_pnl"] == result["gross_pnl"]
+    assert result["profit_reserve"] == float((Decimal(str(result["gross_pnl"])) / 2).quantize(Decimal("0.01"), "ROUND_FLOOR"))
+    blocked = run_research_backtest(night_timeline(eligible=False), config, tmp_path / "ineligible", stress, starting_cash=1000)
+    assert (blocked["trades"], blocked["fill_events"], blocked["errors"]) == (0, 0, 0)
+
+
+def test_recorded_overnight_eligibility_survives_merge_for_replay(tmp_path):
+    from god_help_tradebot.backtest import _snapshot_from, load_timeline
+    from god_help_tradebot.recorder import SessionRecorder
+    from god_help_tradebot.research import merge_steps
+
+    now = datetime(2026, 11, 30, 21, tzinfo=EASTERN)
+    broker = PaperBroker(1000)
+    broker.overnight_symbols = {"TEST"}
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), now_provider=lambda: now, recorder=SessionRecorder(tmp_path))
+    snapshot = _snapshot_from(sample_day()[0]["snapshots"][0])
+    loop._record([snapshot, replace(snapshot, symbol="PLAIN")])
+    step, = load_timeline(next(tmp_path.glob("*.jsonl")))
+    assert step["overnight"] == {"TEST": True, "PLAIN": False}
+    write_json(tmp_path / "late.json", [{"time": step["time"], "overnight": {"LATE": True}}])
+    merged, = merge_steps([next(tmp_path.glob("*.jsonl")), tmp_path / "late.json"], now=now)
+    assert merged["overnight"] == {"TEST": True, "PLAIN": False, "LATE": True}
+
+
 @pytest.mark.parametrize("depth", [0, -1, "0.5", "NaN", "Infinity"])
 def test_unexecutable_depth_does_not_count_as_research_evidence(tmp_path, depth):
     from god_help_tradebot.research import audit_dataset
@@ -138,7 +208,7 @@ def artifact(config):
     return {"version": version, "parameters": parameters, "previous": {key: getattr(config, key) for key in BOUNDS},
             "policy": POLICY, "fixed_fingerprint": fixed_fingerprint(config), "training": pair,
             "evidence": {"audit": {"ready": True, "trading_days": 1200, "fingerprint": fingerprint},
-                         "walk_forward": [pair] * 3, "holdout": pair, "stress": [pair] * 3,
+                         "walk_forward": [pair] * 3, "holdout": pair, "stress": [pair] * len(STRESS_SCENARIOS),
                          "shadow": {**pair, "paired_trades": 100}}}
 
 
@@ -241,7 +311,8 @@ def test_sequential_pipeline_reaches_shadow_only_after_all_historical_gates(tmp_
     result = pipeline.run(now)
     assert result["status"] == "awaiting_forward_shadow"
     assert len(result["walk_forward"]) == 3
-    assert len(result["stress"]) == 3
+    assert len(result["stress"]) == len(STRESS_SCENARIOS) == 4
+    assert result["stress"][-1]["scenario"]["night_spread_multiplier"] == 3
     assert not (pipeline.root / "promotion.json").exists()
     first_calls = len(calls)
     pipeline.run(now)
@@ -483,13 +554,15 @@ def test_historical_verified_quotes_and_borrow_overlay_without_invention(tmp_pat
     archive = HistoricalInputArchive(tmp_path)
     archive.ingest("TEST", "quotes", [{"available_at": now.isoformat(), "bid": 10, "ask": 10.1, "last": 10,
                                         "bid_volume": 100, "ask_volume": 200}], now)
-    archive.ingest("TEST", "borrow", [{"available_at": now.isoformat(), "shortable": True}], now)
+    archive.ingest("TEST", "borrow", [{"available_at": now.isoformat(), "shortable": True, "overnight_trading_supported": True}], now)
+    archive.ingest("ODD", "borrow", [{"available_at": now.isoformat(), "shortable": False, "overnight_trading_supported": "yes"}], now)
     before = {"time": (now - timedelta(seconds=1)).isoformat(), "snapshots": [{"symbol": "TEST"}]}
-    after = {"time": now.isoformat(), "snapshots": [{"symbol": "TEST"}]}
+    after = {"time": now.isoformat(), "snapshots": [{"symbol": "TEST"}, {"symbol": "ODD"}]}
     archive.overlay_steps([before, after], tmp_path / "missing-features.jsonl")
-    assert not before.get("quotes")
+    assert not before.get("quotes") and not before.get("overnight")
     assert after["quotes"][0]["bid"] == 10
-    assert after["shortable"]["TEST"] is True
+    assert after["shortable"] == {"TEST": True, "ODD": False}
+    assert after["overnight"] == {"TEST": True}  # a non-boolean eligibility flag is never invented into True/False
 
 
 def test_input_collector_permission_failure_is_not_an_empty_historical_signal(tmp_path):

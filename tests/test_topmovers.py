@@ -40,11 +40,11 @@ def _row(symbol, change, when="2026-11-30T19:59:00-05:00"):
     return {"symbol": symbol, "change_ratio": change, "price": 5.0, "last_trade_time": when}
 
 
-def _close(ledger, number, symbol, now, *, fallback=False):
+def _close(ledger, number, symbol, now, *, fallback=False, opened=None):
     entry = PaperOrder(number * 2, symbol, OrderSide.BUY, 1, OrderType.MARKET,
                        status=OrderStatus.FILLED, fill_price=Decimal("100"))
     ledger.track_order(entry, "ENTRY", fallback=fallback)
-    ledger.record_fill(entry, "ENTRY", now)
+    ledger.record_fill(entry, "ENTRY", opened or now)
     exit_order = PaperOrder(number * 2 + 1, symbol, OrderSide.SELL, 1, OrderType.MARKET,
                             status=OrderStatus.FILLED, fill_price=Decimal("101"))
     ledger.record_fill(exit_order, "EXIT", now)
@@ -298,6 +298,25 @@ def test_monitor_archives_final_lists_then_grades_main_trades(tmp_path):
     summary = LoopSummary()
     loop._review_top_movers(summary)  # throttled to one pass per five minutes
     assert summary.events == [] and len(screener.calls) == 6
+
+
+def test_overnight_entries_skip_list_grading_but_day_entries_held_overnight_are_graded(tmp_path):
+    tuesday = MONDAY + timedelta(days=1)
+    clock = [_at(tuesday, 3)]
+    screener = _ListScreener({"gainers:DAY_1": [_row("HELD", 0.9)], "losers:DAY_1": [_row("ZZZ", -0.5)]})
+    ledger, loop = _review_loop(tmp_path, screener, clock)
+    ledger.start_daily_reviews(_at(MONDAY, 10))
+    held = _close(ledger, 1, "HELD", _at(tuesday, 2), opened=_at(MONDAY, 10))
+    night = _close(ledger, 2, "NITE", _at(tuesday, 2, 30), opened=_at(MONDAY, 21))
+    assert topmovers.trade_day(held) == topmovers.trade_day(night) == MONDAY  # 04:00-04:00 period
+    assert topmovers.opened_after_lists_final({**night, "closed_at": _at(tuesday, 4, 5).isoformat()})
+    events = _review(loop)
+    assert [(event.kind, event.symbol) for event in events] == [
+        ("top_mover_capture", "market"), ("top_mover_result", "HELD"), ("top3_mover_result", "HELD"),
+        ("top_mover_not_applicable", "NITE")]
+    results = ledger.data["top_movers"]["results"]
+    assert results[held["trade_id"]]["best_rank"] == 1
+    assert results[night["trade_id"]]["status"] == "not_applicable" and ledger.top_mover_pending() == []
 
 
 def test_monitor_excludes_a_day_whose_lists_were_never_archived(tmp_path):

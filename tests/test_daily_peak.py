@@ -13,23 +13,27 @@ from god_help_tradebot.orderflow import orderflow_score, full_day_extremes
 
 
 @pytest.mark.parametrize("timestamp, expected", [
-    ("2026-11-24T00:00", "CLOSED"),
-    ("2026-11-30T03:59", "CLOSED"),
+    ("2026-11-24T00:00", "NIGHT"),   # Monday 11-23 overnight session into Tuesday
+    ("2026-11-24T03:59", "NIGHT"),
+    ("2026-11-30T03:59", "CLOSED"),  # Sunday night belongs to no market day's period
     ("2026-11-30T04:00", "ALL"),
     ("2026-11-24T04:00", "ALL"),
     ("2026-11-24T09:30", "CORE"),
     ("2026-11-24T16:00", "ALL"),
-    ("2026-11-24T20:00", "CLOSED"),
-    ("2026-11-24T23:59", "CLOSED"),
+    ("2026-11-24T20:00", "NIGHT"),
+    ("2026-11-24T23:59", "NIGHT"),
+    ("2026-11-25T20:00", "CLOSED"),  # Thanksgiving eve: no overnight into the holiday
+    ("2026-11-26T03:59", "CLOSED"),
     ("2026-11-27T12:59", "CORE"),
     ("2026-11-27T13:00", "ALL"),
     ("2026-11-27T20:00", "CLOSED"),
     ("2026-11-28T00:00", "CLOSED"),
     ("2026-11-20T19:59", "ALL"),
-    ("2026-11-20T20:00", "CLOSED"),
+    ("2026-11-20T20:00", "CLOSED"),  # Friday night
     ("2026-11-29T19:59", "CLOSED"),
     ("2026-11-29T20:00", "CLOSED"),
     ("2027-01-17T20:00", "CLOSED"),  # Monday is MLK Day
+    ("2027-01-15T20:00", "CLOSED"),  # Friday before MLK Day
 ])
 def test_full_day_session_boundaries(timestamp, expected):
     assert equity_order_session(datetime.fromisoformat(timestamp).replace(tzinfo=EASTERN)) == expected
@@ -45,6 +49,18 @@ def test_scheduler_extended_session_builds_valid_broker_limit_payload(timestamp)
                                           limit_price=100, trading_session=session)
     assert payload["support_trading_session"] == "ALL"
     assert payload["order_type"] == "LIMIT"
+
+
+def test_overnight_orders_are_limit_only_at_the_broker():
+    from god_help_tradebot.broker import WebullSandboxBroker
+
+    session = equity_order_session(datetime(2026, 11, 24, 21, tzinfo=EASTERN))
+    broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
+    payload = broker._build_order_payload("TEST", OrderSide.BUY, 1, OrderType.LIMIT,
+                                          limit_price=100, trading_session=session)
+    assert (payload["support_trading_session"], payload["order_type"]) == ("NIGHT", "LIMIT")
+    with pytest.raises(ValueError, match="LIMIT"):
+        broker._build_order_payload("TEST", OrderSide.SELL, 1, OrderType.MARKET, trading_session=session)
 
 
 def test_allocation_quantity_caps_orders_and_buys_exact_remainder():
@@ -198,7 +214,9 @@ def test_loss_is_held_until_deadline_then_limit_exit_intent_survives_restart(tmp
     loop._maybe_exit("TEST", broker.positions["TEST"], summary)
     assert not summary.exits
     now[0] = cutoff
-    assert not loop._market_open()
+    assert not loop._regular_window_open()
+    assert not loop._short_entry_open()
+    assert not loop._long_entry_open("TEST")  # no overnight eligibility: the 19:59 deadline applies
     loop._maybe_flatten(broker.positions, summary)
     assert summary.exits[0].order_type is OrderType.LIMIT
     assert summary.exits[0].limit_price == Decimal("79.6")
@@ -209,7 +227,7 @@ def test_loss_is_held_until_deadline_then_limit_exit_intent_survives_restart(tmp
 
 
 @pytest.mark.parametrize("day, deadline", [
-    ("2026-11-24", "19:59"),  # No overnight trading, including midweek
+    ("2026-11-24", "19:59"),  # regular window ends; shorts and non-overnight longs are due
     ("2026-11-25", "19:59"),  # Thanksgiving eve; no overnight into the holiday
     ("2026-11-27", "16:59"),  # early close; late trading ends at 5 p.m.
     ("2026-12-24", "16:59"),  # early close before Christmas
@@ -320,7 +338,7 @@ def test_each_loss_tightens_and_persists_entry_gates_across_daily_reset(tmp_path
     assert len(restored.data["loss_refinement_history"]) == 2
 
 
-def test_reviews_preserve_history_and_reinvest_all_profits_and_old_reserve(tmp_path):
+def test_reviews_preserve_history_and_reserve_half_of_each_profit(tmp_path):
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
     old = _close(ledger, 1, 10)
     ledger.data["adaptive"] = {"min_relative_volume": 3}
@@ -329,22 +347,29 @@ def test_reviews_preserve_history_and_reinvest_all_profits_and_old_reserve(tmp_p
     assert ledger.data["trades"] == [old]
     assert ledger.data["adaptive"] == {}
     assert ledger.data["review_archives"][0]["adaptive"] == {"min_relative_volume": 3}
+    assert ledger.data["profit_reserve_usd"] == "0.00"  # pre-epoch profits are not retroactively reserved
     first = _close(ledger, 2, 20, fallback=True)
     assert first["daily_peak"]
-    assert ledger.data["profit_reserve_usd"] == "0.00"
-    _close(ledger, 3, -5)
+    assert first["reserve_added_usd"] == "10.00"
+    assert ledger.data["profit_reserve_usd"] == "10.00"
+    loss = _close(ledger, 3, -5)
+    assert "reserve_added_usd" not in loss
+    assert ledger.data["profit_reserve_usd"] == "10.00"  # losses never spend the reserve
+    odd = _close(ledger, 4, Decimal("0.03"))
+    assert odd["reserve_added_usd"] == "0.01"  # rounds down; never over-spends
     ledger = EquityPerformanceStore(ledger.path, "account")
     ledger.start_daily_reviews(_now())
     assert len(ledger.data["review_archives"]) == 1
-    ledger.data["profit_reserve_usd"] = "10.00"  # existing deployment's reserve
-    ledger.save()
+    assert ledger.data["profit_reserve_usd"] == "10.01"
     broker = PaperBroker(1000)
     broker.get_buying_power = lambda: Decimal("1000")
     loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), performance_store=ledger)
-    assert loop._account_value() == 1000
-    assert EquityPerformanceStore(ledger.path, "account").data["profit_reserve_usd"] == "0.00"
+    assert loop._account_value() == pytest.approx(989.99)
+    assert EquityPerformanceStore(ledger.path, "account").data["profit_reserve_usd"] == "10.01"  # restarts keep it
     broker.get_buying_power = lambda: Decimal("5")
-    assert loop._account_value() == 5
+    assert loop._account_value() == 0
+    legacy = MonitorLoop(broker, BotConfig(), performance_store=ledger)
+    assert legacy._account_value() == 5
 
 
 def test_main_and_fallback_peak_batches_grade_after_day_once_and_persist(tmp_path):
@@ -392,14 +417,15 @@ def test_review_requests_same_trading_date_after_it_ends(tmp_path, monkeypatch):
     broker.session = SimpleNamespace()
     requests = []
     monkeypatch.setattr(flow, "full_day_extremes",
-                        lambda broker, symbol, day: requests.append(day) or (Decimal("110"), Decimal("90")))
+                        lambda broker, symbol, day, overnight=False: requests.append((day, overnight))
+                        or (Decimal("110"), Decimal("90")))
     for days in (0, 1):
         loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), performance_store=ledger,
                            now_provider=lambda: sunday + timedelta(days=days))
         summary = LoopSummary()
         loop._review_daily_peaks(summary)
         assert len(requests) == days
-    assert requests == [sunday.date()]
+    assert requests == [(sunday.date(), False)]
     assert any(event.kind == "main_peak_result" for event in summary.events)
     assert trade["trade_id"] in ledger.data["daily_reviews"]["peak_results"]
 
@@ -504,7 +530,7 @@ def test_extended_discovery_and_limit_use_webull_snapshot_and_depth_fields(monke
              "asks": [{"price": "100", "size": "25"}]}
 
     def snapshot_rows(*args, **kwargs):
-        # Like Webull: overnight_required returns only ovn_* quote fields (no bid/ask/extend_hour_*).
+        # The ALL session must not request the overnight book.
         if kwargs.get("overnight_required"):
             return SimpleNamespace(status_code=200, json=lambda: [{"symbol": "TEST", "price": "95", "ovn_price": "99"}])
         return SimpleNamespace(status_code=200, json=lambda: [row])
@@ -523,6 +549,33 @@ def test_extended_discovery_and_limit_use_webull_snapshot_and_depth_fields(monke
         loop._execution_terms("TEST", OrderSide.BUY, "ALL")
     del row["ask"]
     assert not enrich_with_quotes(broker, [snapshot])
+
+
+def test_night_snapshots_price_from_the_overnight_book(monkeypatch):
+    from god_help_tradebot.broker import WebullSandboxBroker, WebullSessionConfig
+    import god_help_tradebot.schedule as schedule
+
+    monkeypatch.setattr(schedule, "equity_order_session", lambda now: "NIGHT")
+    # Shape returned live with extend_hour_required + overnight_required: the regular bid/ask is
+    # the stale after-hours book; ovn_bid/ovn_ask carry the overnight book.
+    rows = [{"symbol": "OVN", "price": "13.69", "bid": "13.63", "ask": "13.74", "bid_size": "351", "ask_size": "350",
+             "ovn_bid": "13.15", "ovn_ask": "14.04", "ovn_bid_size": "180", "ovn_ask_size": "1",
+             "ovn_price": "13.69", "ovn_change_ratio": "-0.011552", "ovn_volume": "177024"},
+            {"symbol": "OLD", "price": "5", "bid": "4.9", "ask": "5.1", "ovn_price": "5"}]
+    calls = []
+    market = SimpleNamespace(get_snapshot=lambda *args, **kwargs: (
+        calls.append(kwargs) or SimpleNamespace(status_code=200, json=lambda: rows)))
+    broker = WebullSandboxBroker(session=SimpleNamespace(data_client=SimpleNamespace(market_data=market)),
+                                 config=WebullSessionConfig())
+    broker.daily_peak_mode = True
+    quotes = broker.get_latest_quotes(["OVN", "OLD"])
+    assert calls == [{"extend_hour_required": True, "overnight_required": True}]
+    assert (quotes["OVN"].bid, quotes["OVN"].ask, quotes["OVN"].bid_volume) == (Decimal("13.15"), Decimal("14.04"), Decimal("180"))
+    assert (quotes["OVN"].overnight_price, quotes["OVN"].overnight_volume) == (Decimal("13.69"), Decimal("177024"))
+    assert (quotes["OLD"].bid, quotes["OLD"].ask) == (Decimal("4.9"), Decimal("5.1"))  # no overnight book: unchanged
+    monkeypatch.setattr(schedule, "equity_order_session", lambda now: "ALL")
+    assert broker.get_latest_quotes(["OVN"])["OVN"].ask == Decimal("13.74")
+    assert calls[-1] == {"extend_hour_required": True}
 
 
 def test_night_discovery_uses_overnight_quote_fields(monkeypatch):
@@ -691,6 +744,10 @@ def test_review_loggers_route_only_their_own_events():
 @pytest.mark.parametrize("opened_at, blocked_times, resumes_at", [
     ("2026-11-24T04:30:00-05:00", ["2026-11-24T10:00", "2026-11-24T19:58"], "2026-11-25T04:00"),
     ("2026-11-30T01:30:00+00:00", ["2026-11-30T04:00", "2026-11-30T19:58"], "2026-12-01T04:00"),
+    # A day trade also blocks the overnight half of the same 04:00-04:00 period.
+    ("2026-11-24T10:00:00-05:00", ["2026-11-24T19:58", "2026-11-24T23:00", "2026-11-25T03:58"], "2026-11-25T04:00"),
+    # A trade opened at 02:00 belongs to the previous day's period.
+    ("2026-11-25T02:00:00-05:00", ["2026-11-25T03:00", "2026-11-25T03:58"], "2026-11-25T04:00"),
 ])
 @pytest.mark.parametrize("fallback", [False, True])
 def test_one_trade_per_period_still_reviews_close_and_survives_restart(tmp_path, opened_at, blocked_times, resumes_at, fallback):
@@ -723,6 +780,27 @@ def test_one_trade_per_period_still_reviews_close_and_survives_restart(tmp_path,
     clock["now"] = datetime.fromisoformat(resumes_at).replace(tzinfo=EASTERN)
     loop.run_once(summary)
     assert scans == [clock["now"]]
+
+
+@pytest.mark.parametrize("overnight_hold, blocked", [(True, False), (False, True)])
+def test_overnight_hold_exit_finishing_after_0400_leaves_the_new_period_its_trade(tmp_path, overnight_hold, blocked):
+    ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
+    ledger.data["active"]["OVN"] = {
+        "trade_id": "t1", "symbol": "OVN", "direction": "long", "opened_at": "2026-11-24T21:00:00-05:00",
+        "entry_quantity": 10, "entry_notional": "100", "exit_quantity": 10, "exit_notional": "110",
+        "daily_peak": True, "fallback": False, "overnight_hold": overnight_hold,
+    }
+    now = datetime(2026, 11, 25, 4, 0, 30, tzinfo=EASTERN)
+    scans = []
+    loop = MonitorLoop(PaperBroker(100000), BotConfig(daily_peak_mode=True), now_provider=lambda: now,
+                       performance_store=ledger, allow_entries=True, snapshot_provider=lambda: scans.append(now) or [])
+    summary = LoopSummary()
+    loop.run_once(summary)
+    loop.run_once(summary)
+    kinds = [event.kind for event in summary.events]
+    assert kinds.count("trade_completed") == 1
+    assert ("daily_trade_limit" in kinds) is blocked
+    assert bool(scans) is not blocked
 
 
 def test_november_30_starts_scanning_at_4am_not_before(tmp_path):
@@ -1094,3 +1172,166 @@ def test_extended_short_rejections_pause_only_that_session_and_never_jam(tmp_pat
     assert loop._short_entry_open()  # after-hours starts with a clean slate
     now[0] = datetime(2026, 11, 30, 19, 59, tzinfo=EASTERN)
     assert not loop._short_entry_open()  # the shared 19:59 deadline ends short entries
+
+
+# --- Overnight (20:00-04:00) buy-only session --------------------------------------------
+
+
+@pytest.mark.parametrize("clock, session, windows", [
+    ("2026-11-30T03:59", "CLOSED", (False, False, False, False, False)),  # Sunday night: no period
+    ("2026-11-30T04:00", "ALL", (True, True, True, True, True)),
+    ("2026-11-30T19:58", "ALL", (True, True, True, True, True)),
+    ("2026-11-30T19:59", "ALL", (True, False, False, True, False)),  # shorts and plain longs end
+    ("2026-11-30T20:00", "NIGHT", (True, False, False, True, False)),
+    ("2026-12-01T03:58", "NIGHT", (True, False, False, True, False)),
+    ("2026-12-01T03:59", "NIGHT", (False, False, False, False, False)),  # overnight holds are due
+    ("2026-12-01T04:00", "ALL", (True, True, True, True, True)),  # the next period starts at once
+    ("2026-12-04T20:00", "CLOSED", (False, False, False, False, False)),  # Friday: no overnight
+    ("2026-11-25T20:00", "CLOSED", (False, False, False, False, False)),  # Thanksgiving eve
+])
+def test_entry_windows_follow_the_0400_to_0400_period(clock, session, windows):
+    broker = PaperBroker(1000)
+    broker.overnight_symbols = {"OVN"}
+    now = datetime.fromisoformat(clock).replace(tzinfo=EASTERN)
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), now_provider=lambda: now)
+    assert equity_order_session(now) == session
+    assert (loop._market_open(), loop._regular_window_open(), loop._short_entry_open(),
+            loop._long_entry_open("OVN"), loop._long_entry_open("PLAIN")) == windows
+
+
+def test_overnight_eligible_long_holds_to_0359_while_shorts_and_plain_longs_go_at_1959(tmp_path):
+    broker = PaperBroker(1000)
+    broker.overnight_symbols = {"OVN"}
+    broker.positions.update(OVN=Position(10, Decimal("10")), PLAIN=Position(10, Decimal("10")),
+                            SHRT=Position(-10, Decimal("10")))
+    for symbol in broker.positions:
+        broker.last_quotes[symbol] = Quote(symbol, Decimal("9.99"), Decimal("10"), Decimal("10"))
+    sessions = _record_sessions(broker)
+    now = [datetime(2026, 11, 30, 19, 58, tzinfo=EASTERN)]
+    store = StateStore(tmp_path / "state.json")
+    plans = {"OVN": ExitPlan("OVN", 10, Decimal("13"), Decimal("9"), opened_day="2026-11-30", overnight_hold=True),
+             "PLAIN": ExitPlan("PLAIN", 10, Decimal("13"), Decimal("9"), opened_day="2026-11-30"),
+             "SHRT": ExitPlan("SHRT", 10, Decimal("7"), Decimal("11"), "short", opened_day="2026-11-30")}
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), exit_plans=plans, now_provider=lambda: now[0], state_store=store)
+    summary = LoopSummary()
+    loop._maybe_flatten(broker.positions, summary)
+    assert not summary.exits
+    now[0] = datetime(2026, 11, 30, 19, 59, tzinfo=EASTERN)
+    loop._maybe_flatten(broker.positions, summary)
+    assert sorted((order.symbol, order.side, order.order_type) for order in summary.exits) == [
+        ("PLAIN", OrderSide.SELL, OrderType.LIMIT), ("SHRT", OrderSide.BUY, OrderType.LIMIT)]
+    assert sessions == ["ALL", "ALL"]
+    for clock in ("2026-11-30T20:00", "2026-11-30T23:00", "2026-12-01T03:58"):
+        now[0] = datetime.fromisoformat(clock).replace(tzinfo=EASTERN)
+        restored = MonitorLoop(broker, BotConfig(daily_peak_mode=True), state_store=store, now_provider=lambda: now[0])
+        assert restored.exit_plans["OVN"].overnight_hold and not restored._at_flatten_time("OVN")
+        loop._maybe_flatten(broker.positions, summary)
+        assert len(summary.exits) == 2
+    now[0] = datetime(2026, 12, 1, 3, 59, tzinfo=EASTERN)
+    loop._maybe_flatten(broker.positions, summary)
+    sell = summary.exits[-1]
+    assert (sell.symbol, sell.side, sell.order_type, sessions[-1]) == ("OVN", OrderSide.SELL, OrderType.LIMIT, "NIGHT")
+    assert any(event.kind == "eod_flatten" and "session=NIGHT" in event.detail for event in summary.events)
+
+
+def test_ineligible_long_left_open_after_1959_waits_for_0400_instead_of_a_night_order():
+    broker = PaperBroker(1000)
+    broker.positions["PLAIN"] = Position(10, Decimal("10"))
+    broker.last_quotes["PLAIN"] = Quote("PLAIN", Decimal("9.99"), Decimal("10"), Decimal("10"))
+    sessions = _record_sessions(broker)
+    now = [datetime(2026, 11, 30, 21, tzinfo=EASTERN)]
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), now_provider=lambda: now[0],
+                       exit_plans={"PLAIN": ExitPlan("PLAIN", 10, Decimal("13"), Decimal("9"), opened_day="2026-11-30")})
+    summary = LoopSummary()
+    loop._maybe_flatten(broker.positions, summary)
+    assert not summary.exits and loop.exit_plans["PLAIN"].liquidation_requested
+    now[0] = datetime(2026, 12, 1, 4, tzinfo=EASTERN)
+    loop._maybe_flatten(broker.positions, summary)
+    assert [(order.side, sessions[-1]) for order in summary.exits] == [(OrderSide.SELL, "ALL")]
+
+
+def test_main_long_bought_overnight_flattens_at_0359_and_reserves_half_the_profit(tmp_path):
+    from god_help_tradebot.screen import MarketSnapshot, ProfiledCandidate, RankedCandidate
+
+    now = [datetime(2026, 11, 30, 21, tzinfo=EASTERN)]
+    broker = PaperBroker(10_000)
+    broker.overnight_symbols = {"OVN"}
+    broker.get_buying_power = lambda: broker.cash
+    sessions = _record_sessions(broker)
+    quote = Quote("OVN", Decimal("5"), Decimal("5"), Decimal("5"))
+    broker.last_quotes["OVN"] = quote
+    ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True, full_account_allocation=True), now_provider=lambda: now[0],
+                       performance_store=ledger, allow_entries=True, snapshot_provider=lambda: [],
+                       confirmation=lambda *args, **kwargs: SimpleNamespace(passed=True, signals_present=3, score=0.9))
+    summary = LoopSummary()
+    snapshot = MarketSnapshot("OVN", 5, 2, 100000, 100000, 5, 5, 5, 5)
+    loop._enter((ProfiledCandidate(RankedCandidate(snapshot, 0.9), "momentum"), False), summary)
+    for _ in range(3):
+        broker.process_quote(quote)
+        loop.run_once(summary)
+    assert {order.order_type for order in summary.entries} == {OrderType.LIMIT} and set(sessions) == {"NIGHT"}
+    assert ledger.data["active"]["OVN"]["overnight_hold"] is True and broker.cash < 5
+    assert "backup deadline 2026-12-01 03:59 Eastern (overnight-eligible hold)" in summary.events[0].detail
+    for clock in ("2026-11-30T23:00", "2026-12-01T03:58"):
+        now[0] = datetime.fromisoformat(clock).replace(tzinfo=EASTERN)
+        assert not loop.run_once().exits
+    quote = Quote("OVN", Decimal("5.50"), Decimal("5.52"), Decimal("5.51"))
+    broker.last_quotes["OVN"] = quote
+    now[0] = datetime(2026, 12, 1, 3, 59, tzinfo=EASTERN)
+    sell, = loop.run_once().exits
+    assert (sell.side, sell.order_type, sell.quantity, sessions[-1]) == (OrderSide.SELL, OrderType.LIMIT, 2000, "NIGHT")
+    broker.process_quote(quote)
+    events = loop.run_once().events
+    trade, = ledger.data["trades"]
+    assert (trade["realized_pnl_usd"], trade["overnight_hold"], trade["reserve_added_usd"]) == ("1000.00", True, "500.00")
+    assert any(event.kind == "profit_reserve" for event in events)
+    assert loop._account_value() == float(broker.cash - Decimal("500"))  # half the profit stays untouched
+
+
+@pytest.mark.parametrize("rows, passed, expected", [
+    # Paradox fallback at night: a bearish read is bought (never shorted), eligible symbols only.
+    ([("BEAR", 5.0, -10.0, 4.95, 5.6), ("PLAIN", 5.0, -20.0, 4.95, 6.5)], False, ("BEAR", "paradox_fallback")),
+    # A bullish fallback read would be shorted, and shorts are closed overnight: stand down.
+    ([("BULL", 5.0, 10.0, 4.5, 5.1)], False, None),
+])
+def test_night_scan_is_buy_only_on_overnight_eligible_symbols(tmp_path, rows, passed, expected):
+    broker = PaperBroker(10_000)
+    broker.overnight_symbols = {"BEAR", "BULL"}
+    now = [datetime(2026, 11, 30, 21, tzinfo=EASTERN)]
+    broker, loop = _extended_short_loop(tmp_path, now, rows, broker, passed=passed)
+    sessions = _record_sessions(broker)
+    summary = loop.run_once()
+    loop.run_once(summary)
+    scan, = [event for event in summary.events if event.kind == "overnight_scan"]
+    assert f"{len(broker.overnight_symbols & {row[0] for row in rows})}/{len(rows)}" in scan.detail
+    assert all(order.side is OrderSide.BUY for order in summary.entries)
+    if expected is None:
+        assert not summary.entries and not sessions
+        return
+    entry, = summary.entries
+    assert (entry.symbol, entry.order_type, sessions) == (expected[0], OrderType.LIMIT, ["NIGHT"])
+    assert any(event.kind == expected[1] and "buying it instead" in event.detail for event in summary.events)
+    assert loop.exit_plans[expected[0]].overnight_hold
+
+
+def test_overnight_peak_grade_includes_overnight_bars():
+    day = datetime(2026, 11, 30, tzinfo=EASTERN)
+    rows = [dict(time=day.replace(hour=23).isoformat(), high=15, low=9, volume=10),
+            dict(time=day.replace(hour=11).isoformat(), high=12, low=10, volume=10),
+            dict(time=day.replace(hour=3).isoformat(), high=99, low=1, volume=10)]  # before 04:00: prior period
+    calls = []
+
+    def bars(*args, **kwargs):
+        calls.append(kwargs)
+        visible = [row for row in rows if datetime.fromisoformat(row["time"]).timestamp() * 1000 <= kwargs["end_time"]]
+        return SimpleNamespace(status_code=200, json=lambda: {"result": [{"symbol": "TEST", "result": visible}]})
+
+    broker = SimpleNamespace(session=SimpleNamespace(data_client=SimpleNamespace(
+        market_data=SimpleNamespace(get_batch_history_bar=bars))))
+    assert full_day_extremes(broker, "TEST", day.date(), overnight=True) == (Decimal("15"), Decimal("9"))
+    assert calls[0]["trading_sessions"] == ["PRE", "RTH", "ATH", "OVN"]
+    assert calls[0]["end_time"] == int(datetime(2026, 12, 1, 4, tzinfo=EASTERN).timestamp() * 1000) - 1
+    calls.clear()
+    assert full_day_extremes(broker, "TEST", day.date()) == (Decimal("12"), Decimal("10"))
+    assert calls[0]["trading_sessions"] == ["PRE", "RTH", "ATH"]

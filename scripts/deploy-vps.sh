@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from god_help_tradebot.schedule import EASTERN, equity_order_session
 
-# TRADEBOT_DEPLOY_WHEN_FLAT=1 permits a 04:00-20:00 deploy, but only while the ledger below is flat;
+# TRADEBOT_DEPLOY_WHEN_FLAT=1 permits an in-session (04:00-20:00 or overnight) deploy, but only while the ledger below is flat;
 # the check repeats after the service stops, so an entry placed meanwhile aborts and restarts it.
 if equity_order_session(datetime.now(EASTERN)) != "CLOSED" and os.environ.get("TRADEBOT_DEPLOY_WHEN_FLAT") != "1":
     raise SystemExit("Deploy outside the trading window so position management is not interrupted "

@@ -332,6 +332,8 @@ class WebullSandboxBroker:
         session = trading_session.upper()
         if session not in VALID_TRADING_SESSIONS:
             raise ValueError(f"trading_session must be one of {sorted(VALID_TRADING_SESSIONS)}")
+        if session == "NIGHT" and order_type is not OrderType.LIMIT:
+            raise ValueError("overnight (NIGHT) orders must be LIMIT orders")
         payload: dict[str, Any] = {
             "client_order_id": client_order_id or uuid.uuid4().hex,
             "combo_type": NORMAL_COMBO,
@@ -419,6 +421,8 @@ class WebullSandboxBroker:
             raise RuntimeError("live order submission is intentionally disabled")
         if target_price <= stop_price:
             raise ValueError("target_price must be above stop_price for a long bracket")
+        if trading_session.upper() == "NIGHT":
+            raise ValueError("overnight (NIGHT) orders must be LIMIT orders; brackets use a market entry")
 
         ticker = self._validate_order_params(symbol, quantity, OrderType.MARKET, None, None)
         combo_id = uuid.uuid4().hex
@@ -615,19 +619,69 @@ class WebullSandboxBroker:
         if not tickers or self.session is None:
             return {}
         peak_mode = getattr(self, "daily_peak_mode", False)
-        # overnight_required makes Webull return only ovn_* fields (no bid/ask/extend_hour_*),
-        # which would drop every extended-hours candidate; the bot trades 04:00-20:00 only.
         options = {"extend_hour_required": True} if peak_mode else {}
+        night = False
+        if peak_mode:
+            from datetime import datetime
+            from .schedule import EASTERN, equity_order_session
+
+            if equity_order_session(datetime.now(EASTERN)) == "NIGHT":
+                # Adds the ovn_* overnight book (ovn_bid/ovn_ask/sizes, ovn_price, ovn_change_ratio,
+                # ovn_volume) alongside the regular bid/ask, which overnight is the stale after-hours book.
+                options["overnight_required"] = True
+                night = True
         response = self.session.data_client.market_data.get_snapshot(tickers, US_STOCK_CATEGORY, **options)
         quotes: dict[str, Quote] = {}
         for record in _payload_records(response):
             try:
-                quote = _quote_from_snapshot(record, require_spread=peak_mode)
+                quote = _quote_from_snapshot(record, require_spread=peak_mode, overnight_book=night)
             except ValueError:
                 continue
             quotes[quote.symbol] = quote
             self._quote_cache[quote.symbol] = quote
         return quotes
+
+    def overnight_supported(self, symbols: list[str]) -> dict[str, bool]:
+        """Webull's per-instrument overnight (20:00-04:00) eligibility, cached per trading period.
+
+        Conservative: a symbol is eligible only when an instrument row says
+        overnight_trading_supported is True; missing rows and failed lookups are
+        False. Rate limits propagate so the loop backs off.
+        """
+        from datetime import datetime
+        from .schedule import EASTERN, trading_period_day
+
+        tickers = list(dict.fromkeys(s.upper() for s in symbols if s and s.strip()))
+        period = trading_period_day(datetime.now(EASTERN))
+        cache = getattr(self, "_overnight_cache", None)
+        if cache is None or cache[0] != period:
+            cache = (period, {})
+            self._overnight_cache = cache
+        known = cache[1]
+        missing = [ticker for ticker in tickers if ticker not in known]
+        import time as _time
+        if missing and self.session is not None and _time.monotonic() >= getattr(self, "_overnight_retry_at", 0.0):
+            for start in range(0, len(missing), 100):
+                batch = missing[start:start + 100]
+                try:
+                    response = self.session.data_client.instrument.get_instrument(",".join(batch), US_STOCK_CATEGORY)
+                    if getattr(response, "status_code", 200) == 429:
+                        raise RuntimeError("HTTP Status: 429; instrument lookup rate limited")
+                    records = _payload_records(response)
+                except Exception as exc:
+                    if is_rate_limit_error(exc):
+                        raise
+                    import logging
+                    self._overnight_retry_at = _time.monotonic() + 60
+                    logging.getLogger("god_help_tradebot").warning(
+                        "[overnight_lookup_error] symbols=%s code=%s; treated as not overnight-eligible; retry in 60s",
+                        len(batch), webull_error_code(exc),
+                    )
+                    break
+                eligible = {str(record.get("symbol") or "").upper() for record in records
+                            if record.get("overnight_trading_supported") is True}
+                known.update({ticker: ticker in eligible for ticker in batch})
+        return {ticker: known.get(ticker, False) for ticker in tickers}
 
     def set_quote(self, quote: Quote) -> Quote:
         self._quote_cache[quote.symbol.upper()] = quote
@@ -911,11 +965,21 @@ def _decimal_field(
     raise ValueError(f"record is missing a numeric value for {names[0]}")
 
 
-def _quote_from_snapshot(record: dict[str, Any], *, require_spread: bool = False) -> Quote:
+def _quote_from_snapshot(record: dict[str, Any], *, require_spread: bool = False,
+                         overnight_book: bool = False) -> Quote:
     last = _decimal_field(record, "price", "close", "last")
     symbol = str(record.get("symbol") or record.get("ticker") or "").upper()
     if not symbol:
         raise ValueError("snapshot record is missing a symbol")
+    if overnight_book:
+        try:
+            ovn_bid = _optional_decimal_field(record, "ovn_bid")
+            ovn_ask = _optional_decimal_field(record, "ovn_ask")
+        except ArithmeticError:
+            ovn_bid = ovn_ask = None
+        if ovn_bid is not None and ovn_ask is not None and ovn_bid.is_finite() and ovn_ask.is_finite() and 0 < ovn_bid <= ovn_ask:
+            record = {**record, "bid": record["ovn_bid"], "ask": record["ovn_ask"],
+                      "bid_size": record.get("ovn_bid_size"), "ask_size": record.get("ovn_ask_size")}
     overnight_price = Decimal(str(record["ovn_price"])) if record.get("ovn_price") not in (None, "") else None
     overnight_change = Decimal(str(record["ovn_change_ratio"])) * Decimal("100") if record.get("ovn_change_ratio") not in (None, "") else None
     overnight_volume = Decimal(str(record["ovn_volume"])) if record.get("ovn_volume") not in (None, "") else None
