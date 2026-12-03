@@ -49,7 +49,7 @@ def _log_events(logger: logging.Logger, summary: LoopSummary, seen: int,
         log("[%s] %s: %s", event.kind, event.symbol, event.detail)
         if review_loggers:
             kind = event.kind
-            channel = "all" if kind in ("trade_completed", "trade_performance_review", "loss_refinement", "profit_reserve") else (
+            channel = "all" if kind in ("trade_completed", "trade_performance_review", "loss_refinement") else (
                 "main" if kind.startswith("main_peak_") else
                 "fallback" if kind.startswith("fallback_peak_") else
                 "top_mover" if kind.startswith("top_mover_") else
@@ -158,12 +158,9 @@ def run_bot(
             handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
             review_logger.addHandler(handler)
             review_loggers[channel] = review_logger
-        logger.warning("[daily_peak_mode] sandbox only; no fixed TP/SL; 04:00-04:00 Eastern trading period on market days; "
-                       "04:00-19:59 longs and shorts (limit orders outside CORE); 20:00-03:59 overnight session is buy-only "
-                       "for Webull overnight-eligible symbols; backup deadline = 19:59 Eastern (16:59 on early-close days) "
-                       "for shorts and non-overnight longs, 03:59 next morning for overnight-eligible longs, overrides losses; "
-                       "half of each realized profit is reserved; unsupported sessions defer exits; "
-                       "exact peaks and fills are not guaranteed")
+        logger.warning("[daily_peak_mode] sandbox only; entries 04:00 to before 07:00 Eastern; bullish buys, bearish shorts; "
+                       "full available buying power; monitored 10% stop; reversal signals before the final regular-session "
+                       "minute; no clock liquidation; peaks and fills are not guaranteed")
 
     loop = MonitorLoop(
         broker,
@@ -184,11 +181,11 @@ def run_bot(
         logger.info("[fallback_policy] enabled=%s inverse=%s tape_guard=%s shorts_enabled=%s main_checks_per_poll=%s",
                     loop.config.allow_fallback, loop.config.paradox_fallback, loop.config.paradox_trend_guard,
                     loop.allow_shorts, loop.config.max_confirmations_per_cycle)
-        logger.info("[daily_reviews_ready] epoch=%s new_completed=%s main_graded=%s fallback_graded=%s reserve=$%s",
+        logger.info("[daily_reviews_ready] strategy=%s epoch=%s new_completed=%s main_graded=%s fallback_graded=%s",
+                    daily["strategy"],
                     daily["started_at"], len(performance_store.data["trades"]) - daily["trade_offset"],
                     sum(result["strategy"] == "main" for result in daily["peak_results"].values()),
-                    sum(result["strategy"] == "fallback" for result in daily["peak_results"].values()),
-                    performance_store.data["profit_reserve_usd"])
+                    sum(result["strategy"] == "fallback" for result in daily["peak_results"].values()))
         movers = performance_store.ensure_top_movers(loop._now())
         logger.info("[top_mover_ready] list_level=%s/4 top3_level=%s/4 graded=%s pending=%s research_floor=%s target=4/5 (persistent)",
                     performance_store.top_mover_level("list"), performance_store.top_mover_level("top3"),
@@ -215,9 +212,7 @@ def run_bot(
     if config.account_price_priority or config.full_account_allocation:
         buying_power = loop._account_value()
         if buying_power is not None and Decimal(str(buying_power)).is_finite() and buying_power >= 0:
-            reserve = performance_store.data["profit_reserve_usd"] if config.daily_peak_mode and performance_store else "0.00"
-            logger.info("[account_buying_power] sandbox: startup buying power $%.2f (after $%s protected profit reserve "
-                        "= half of realized profits; full allocation in whole-share chunks)", buying_power, reserve)
+            logger.info("[account_buying_power] sandbox: startup buying power $%.2f (whole-share sizing; no profit reserve)", buying_power)
         else:
             logger.warning("[account_buying_power] sandbox: startup buying power unavailable; entry scans blocked until it recovers")
 

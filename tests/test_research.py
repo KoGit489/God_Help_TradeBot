@@ -1,10 +1,11 @@
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
 
 from god_help_tradebot import BotConfig
+from god_help_tradebot.config import premarket_strategy
 from god_help_tradebot.backtest import ExecutionStress, ResearchBroker, run_research_backtest
 from god_help_tradebot.paper import OrderSide, OrderType, Quote, OrderStatus
 from god_help_tradebot.schedule import EASTERN
@@ -15,13 +16,13 @@ from god_help_tradebot.state import EquityPerformanceStore
 
 
 def sample_day():
-    now = datetime(2026, 11, 24, 11, tzinfo=EASTERN)
+    now = datetime(2026, 11, 24, 4, tzinfo=EASTERN)
     snapshot = dict(symbol="TEST", price=10, change_percent=3, volume=300000, average_volume=100000,
                     bid=10, ask=10, day_low=9, day_high=11)
     report = dict(score=0.9, passed=True, signals_present=3)
     steps = []
-    for index, price in enumerate((10, 10, 10, 13, 12.9, 12.8, 12.7, 12.6)):
-        steps.append(dict(time=(now + timedelta(seconds=index * 5)).isoformat(), snapshots=[snapshot],
+    for index, price in enumerate((10, 10, 10, 13, 12.9, 12.8, 12.7, 12.6, 12.6, 12.6)):
+        steps.append(dict(time=(now + timedelta(seconds=index * 5)).isoformat(), snapshots=[snapshot] if index < 3 else [],
                           quotes=[dict(symbol="TEST", bid=price, ask=price, last=price, bid_volume=100000, ask_volume=100000)],
                           confirmations={"TEST": {"bullish": report, "bearish": report}}))
     steps.append(dict(time=now.replace(hour=19, minute=59).isoformat(), snapshots=[],
@@ -40,6 +41,7 @@ def test_research_replays_real_monitor_without_account_calls(tmp_path):
     assert result["net_pnl"] < result["gross_pnl"]
     assert result["errors"] == 0
     assert result["win_rate"] == 1 and result["loss_severity"] == 0
+    assert result["profit_reserve"] == 0
     assert not result["open_exposure"]
     assert not (tmp_path / "equity_performance.json").exists()
 
@@ -48,9 +50,31 @@ def test_missing_historical_signals_are_not_invented(tmp_path):
     timeline = sample_day()
     for step in timeline:
         step.pop("confirmations", None)
-    result = run_research_backtest(timeline, BotConfig(daily_peak_mode=True, allow_fallback=False), tmp_path / "isolated")
+    result = run_research_backtest(timeline, BotConfig(daily_peak_mode=True, allow_fallback=True), tmp_path / "isolated")
     assert result["trades"] == 0
     assert result["missing_signals"] > 0
+
+
+def test_premarket_bearish_fallback_requires_borrow_and_covers_at_the_synthetic_stop(tmp_path):
+    from god_help_tradebot.research import read_json
+
+    steps = sample_day()[:8]
+    for index, step in enumerate(steps):
+        price = 10 if index < 4 else 11.1
+        step["quotes"][0].update(bid=price, ask=price, last=price)
+        # Low relative volume: not a main setup, but an observed bearish fallback.
+        step["snapshots"] = [{**step["snapshots"][0], "change_percent": -1.5, "volume": 150_000,
+                              "day_low": 10}] if index < 3 else []
+        step["shortable"] = {"TEST": True}
+        step.pop("confirmations")
+    stress = ExecutionStress(slippage_bps=0, fee_per_share=0)
+    held = run_research_backtest(steps, BotConfig(), tmp_path / "short", stress, starting_cash=1000)
+    trade, = read_json(tmp_path / "short" / "execution.json")["trades"]
+    assert (trade["direction"], trade["entry_quantity"], trade["fallback"], held["net_pnl"]) == ("short", 100, True, -110)
+    for step in steps:
+        step.pop("shortable")
+    unborrowable = run_research_backtest(steps, BotConfig(), tmp_path / "no-borrow", stress)
+    assert not unborrowable["fill_events"]
 
 
 def test_research_requires_strict_chronology(tmp_path):
@@ -67,6 +91,21 @@ def test_research_partial_fills_respect_depth_and_limit():
     assert order.status is OrderStatus.OPEN
     broker.process_quote(Quote("TEST", Decimal("11"), Decimal("11"), Decimal("11"), ask_volume=Decimal("100")))
     assert order.filled_quantity == 3
+
+
+def test_stressed_premarket_books_reduce_fills_only_in_the_entry_window():
+    broker = ResearchBroker(1000, STRESS_SCENARIOS[-1])
+    broker.now = datetime(2026, 11, 24, 6, 59, tzinfo=EASTERN)
+    order = broker.submit_order("TEST", OrderSide.BUY, 20, OrderType.LIMIT, limit_price=10.1, trading_session="ALL")
+    quote = Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"), bid_volume=Decimal("100"), ask_volume=Decimal("100"))
+    broker.process_quote(quote)
+    assert order.filled_quantity == 5
+    broker.now += timedelta(minutes=1)
+    broker.process_quote(quote)
+    assert order.status is OrderStatus.CANCELED and order.filled_quantity == 5
+    sell = broker.submit_order("TEST", OrderSide.SELL, 5, OrderType.LIMIT, limit_price=9.9, trading_session="ALL")
+    broker.process_quote(quote)
+    assert sell.filled_quantity == 5
 
 
 def test_day_order_cannot_fill_on_next_eastern_trading_date():
@@ -135,32 +174,40 @@ def night_timeline(eligible=True):
     return steps
 
 
-@pytest.mark.parametrize("stress", [None, STRESS_SCENARIOS[-1]])
-def test_research_replays_overnight_hold_and_reserves_half_the_profit(tmp_path, stress):
+@pytest.mark.parametrize("hour", (3, 7, 11, 21))
+def test_research_never_enters_outside_premarket_even_on_an_eligible_book(tmp_path, hour):
     config = BotConfig(daily_peak_mode=True, full_account_allocation=True, highest_score_priority=True,
-                       allow_fallback=False, allow_shorts=True)
-    result = run_research_backtest(night_timeline(), config, tmp_path / "isolated", stress, starting_cash=1000)
-    assert (result["trades"], result["overnight_trades"], result["errors"], result["open_exposure"]) == (1, 1, 0, False)
-    assert result["gross_pnl"] > 0 and result["overnight_gross_pnl"] == result["gross_pnl"]
-    assert result["profit_reserve"] == float((Decimal(str(result["gross_pnl"])) / 2).quantize(Decimal("0.01"), "ROUND_FLOOR"))
-    blocked = run_research_backtest(night_timeline(eligible=False), config, tmp_path / "ineligible", stress, starting_cash=1000)
-    assert (blocked["trades"], blocked["fill_events"], blocked["errors"]) == (0, 0, 0)
+                       allow_fallback=True, allow_shorts=True)
+    steps = night_timeline()[:15]
+    for step in steps:
+        step["time"] = datetime.fromisoformat(step["time"]).replace(hour=hour).isoformat()
+    result = run_research_backtest(steps, config, tmp_path / "isolated", starting_cash=1000)
+    assert (result["trades"], result["fill_events"], result["errors"], result["open_exposure"]) == (0, 0, 0, False)
+
+
+def test_replay_does_not_invent_liquidation_or_fill_an_expired_entry(tmp_path):
+    steps = sample_day()
+    for step in steps:
+        for quote in step["quotes"]:
+            quote.update(bid=10, ask=10, last=10)
+    config = BotConfig(allow_fallback=False)
+    result = run_research_backtest(steps, config, tmp_path / "held", starting_cash=1000)
+    assert result["trades"] == 0 and result["open_exposure"] and result["fill_events"] > 0
+    steps = steps[:2]
+    steps[0]["time"] = "2026-11-24T06:59:55-05:00"
+    steps[1]["time"] = "2026-11-24T07:00:00-05:00"
+    expired = run_research_backtest(steps, config, tmp_path / "expired", starting_cash=1000)
+    assert not expired["open_exposure"] and expired["fill_events"] == 0
 
 
 def test_recorded_overnight_eligibility_survives_merge_for_replay(tmp_path):
-    from god_help_tradebot.backtest import _snapshot_from, load_timeline
     from god_help_tradebot.recorder import SessionRecorder
     from god_help_tradebot.research import merge_steps
 
     now = datetime(2026, 11, 30, 21, tzinfo=EASTERN)
-    broker = PaperBroker(1000)
-    broker.overnight_symbols = {"TEST"}
-    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), now_provider=lambda: now, recorder=SessionRecorder(tmp_path))
-    snapshot = _snapshot_from(sample_day()[0]["snapshots"][0])
-    loop._record([snapshot, replace(snapshot, symbol="PLAIN")])
-    step, = load_timeline(next(tmp_path.glob("*.jsonl")))
-    assert step["overnight"] == {"TEST": True, "PLAIN": False}
-    write_json(tmp_path / "late.json", [{"time": step["time"], "overnight": {"LATE": True}}])
+    SessionRecorder(tmp_path).record_step(now, [], [Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"))],
+                                          {"TEST": True, "PLAIN": False})
+    write_json(tmp_path / "late.json", [{"time": now.isoformat(), "overnight": {"LATE": True}}])
     merged, = merge_steps([next(tmp_path.glob("*.jsonl")), tmp_path / "late.json"], now=now)
     assert merged["overnight"] == {"TEST": True, "PLAIN": False, "LATE": True}
 
@@ -191,24 +238,40 @@ def test_recorded_screener_estimate_is_not_an_executable_quote(tmp_path):
     assert step["quotes"] == []
 
 
+def test_only_premarket_observations_count_toward_historical_entry_coverage(tmp_path):
+    from god_help_tradebot.research import audit_dataset
+
+    step = sample_day()[0]
+    step["time"] = "2026-11-24T12:00:00+00:00"  # exactly 07:00 ET
+    step["shortable"] = {"TEST": True}
+    for report in step["confirmations"]["TEST"].values():
+        report.update(asof=step["time"], orderflow_score=.8)
+    write_json(tmp_path / "day.json", [step])
+    write_json(tmp_path / "manifest.json", {"files": ["day.json"]})
+    audit, timeline = audit_dataset(tmp_path, datetime.fromisoformat(step["time"]), premarket_strategy(BotConfig()))
+    assert audit["trading_days"] == audit["executable_quotes"] == audit["signal_observations"]["orderflow"] == 0
+    assert "point-in-time borrow availability unavailable" in audit["reasons"]
+    assert timeline[0]["quotes"] == step["quotes"]  # still usable for managing positions opened earlier
+
+
 def metrics(profit=100, trades=100):
     return dict(trades=trades, net_pnl=profit, drawdown=0.05, closed_drawdown=0.05, loss_severity=0.01,
                 open_exposure=False, errors=0, trade_keys=[str(index) for index in range(trades)])
 
 
 def artifact(config):
-    import hashlib
-    import json
+    from god_help_tradebot.research import _candidate_version
 
     parameters = {key: getattr(config, key) for key in BOUNDS}
     parameters["entry_chase_polls"] = 1
     fingerprint = "verified-dataset"
-    version = hashlib.sha256(json.dumps(parameters, sort_keys=True).encode() + fingerprint.encode() + EXECUTION_RULES.encode()).hexdigest()[:16]
+    version = _candidate_version(parameters, fingerprint, fixed_fingerprint(config))
     pair = {"baseline": metrics(100), "candidate": metrics(110)}
     return {"version": version, "parameters": parameters, "previous": {key: getattr(config, key) for key in BOUNDS},
             "policy": POLICY, "fixed_fingerprint": fixed_fingerprint(config), "training": pair,
             "evidence": {"audit": {"ready": True, "trading_days": 1200, "fingerprint": fingerprint},
-                         "walk_forward": [pair] * 3, "holdout": pair, "stress": [pair] * len(STRESS_SCENARIOS),
+                         "walk_forward": [pair] * 3, "holdout": pair,
+                         "stress": [{**pair, "scenario": asdict(stress)} for stress in STRESS_SCENARIOS],
                          "shadow": {**pair, "paired_trades": 100}}}
 
 
@@ -220,6 +283,10 @@ def test_promotion_requires_evidence_and_exact_approved_bounds():
     assert not acceptable(metrics(), metrics(110, trades=4), 30)
     assert not acceptable(metrics(), {**metrics(110), "open_exposure": True}, 30)
     assert not acceptable(metrics(), {**metrics(110), "drawdown": 0.06}, 30)
+    assert not acceptable(metrics(), {**metrics(110), "missing_signals": 1}, 30)
+    promotion = artifact(BotConfig())
+    promotion["fixed_fingerprint"] = "different-config"
+    assert not valid_promotion(promotion)
 
 
 def test_previous_trading_rules_cannot_authorize_new_promotion():
@@ -230,6 +297,7 @@ def test_previous_trading_rules_cannot_authorize_new_promotion():
     promotion["version"] = hashlib.sha256(
         json.dumps(promotion["parameters"], sort_keys=True).encode()
         + promotion["evidence"]["audit"]["fingerprint"].encode()
+        + b"eastern-0400-0400-overnight-buy-only-half-profit-reserve-v3"
     ).hexdigest()[:16]
     assert not valid_promotion(promotion)
 
@@ -254,7 +322,7 @@ def test_rule_change_archives_candidate_without_reusing_old_holdout(tmp_path, mo
 def test_controller_promotes_only_when_flat_and_rolls_back_persistently(tmp_path):
     from god_help_tradebot.paper import Position
 
-    config = BotConfig(daily_peak_mode=True)
+    config = premarket_strategy(BotConfig())
     ledger = EquityPerformanceStore(tmp_path / "account.json", "account")
     broker = PaperBroker(1000)
     loop = MonitorLoop(broker, config, performance_store=ledger)
@@ -296,9 +364,9 @@ def test_audit_blocks_missing_history_and_never_calls_evaluator(tmp_path):
 def test_sequential_pipeline_reaches_shadow_only_after_all_historical_gates(tmp_path, monkeypatch):
     import god_help_tradebot.research as research
 
-    now = datetime(2026, 11, 24, tzinfo=EASTERN)
+    now = datetime(2026, 11, 24, 5, tzinfo=EASTERN)
     start = now - timedelta(days=1900)
-    steps = [dict(time=(start + timedelta(days=index)).isoformat()) for index in range(1900)]
+    steps = [dict(time=(start + timedelta(days=index)).isoformat(), snapshots=[{"symbol": "TEST"}]) for index in range(1900)]
     audit = dict(ready=True, fingerprint="dataset", dataset_id="generation-1", trading_days=1200,
                  last_day="2026-11-23")
     monkeypatch.setattr(research, "audit_dataset", lambda *args: (audit, steps))
@@ -312,7 +380,7 @@ def test_sequential_pipeline_reaches_shadow_only_after_all_historical_gates(tmp_
     assert result["status"] == "awaiting_forward_shadow"
     assert len(result["walk_forward"]) == 3
     assert len(result["stress"]) == len(STRESS_SCENARIOS) == 4
-    assert result["stress"][-1]["scenario"]["night_spread_multiplier"] == 3
+    assert result["stress"][-1]["scenario"]["premarket_spread_multiplier"] == 3
     assert not (pipeline.root / "promotion.json").exists()
     first_calls = len(calls)
     pipeline.run(now)

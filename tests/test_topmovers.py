@@ -107,6 +107,21 @@ def test_trades_are_graded_on_their_direction_list_across_the_sessions_they_held
     assert grade_trade(_trade("STALE"), lists)["on_list"] is False  # listed against its direction
 
 
+def test_premarket_pick_keeps_its_opening_board_rank_even_if_its_exit_is_late():
+    day = date(2026, 11, 27)  # 13:00 close
+    trade = {**_trade(opened=(4, 0), closed=(12, 58), day=day), "strategy": "premarket-v1"}
+    lists = {"gainers:PRE_MARKET": [_row("AAA", 0.5)]}
+    for closed in (_at(day, 12, 58), _at(day, 12, 59), _at(MONDAY, 9), _at(MONDAY, 17)):
+        trade["closed_at"] = closed.isoformat()
+        grade = topmovers.grade_trade(trade, lists)
+        assert topmovers.trade_day(trade) == day
+        assert tuple(grade["lists"]) == ("DAY_1", "PRE_MARKET")
+        assert (grade["on_list"], grade["top3"], grade["best_rank"], grade["best_list"]) == (True, True, 1, "PRE_MARKET")
+    trade.pop("strategy")
+    assert topmovers.trade_day(trade) == MONDAY
+    assert applicable_lists(trade) == ("DAY_1", "PRE_MARKET", "AFTER_MARKET")
+
+
 def test_capture_window_spans_the_overnight_gap_weekends_and_early_closes():
     assert capturable_day(_at(MONDAY, 20, 4)) is None
     assert capturable_day(_at(MONDAY, 20, 5)) == MONDAY
@@ -308,6 +323,8 @@ def test_overnight_entries_skip_list_grading_but_day_entries_held_overnight_are_
     ledger.start_daily_reviews(_at(MONDAY, 10))
     held = _close(ledger, 1, "HELD", _at(tuesday, 2), opened=_at(MONDAY, 10))
     night = _close(ledger, 2, "NITE", _at(tuesday, 2, 30), opened=_at(MONDAY, 21))
+    for historical in (held, night):
+        historical.pop("strategy", None)  # legacy trades predate the new epoch
     assert topmovers.trade_day(held) == topmovers.trade_day(night) == MONDAY  # 04:00-04:00 period
     assert topmovers.opened_after_lists_final({**night, "closed_at": _at(tuesday, 4, 5).isoformat()})
     events = _review(loop)
@@ -315,7 +332,7 @@ def test_overnight_entries_skip_list_grading_but_day_entries_held_overnight_are_
         ("top_mover_capture", "market"), ("top_mover_result", "HELD"), ("top3_mover_result", "HELD"),
         ("top_mover_not_applicable", "NITE")]
     results = ledger.data["top_movers"]["results"]
-    assert results[held["trade_id"]]["best_rank"] == 1
+    assert results[held["trade_id"]]["best_rank"] == 1 and results[held["trade_id"]]["on_list"]
     assert results[night["trade_id"]]["status"] == "not_applicable" and ledger.top_mover_pending() == []
 
 
@@ -363,10 +380,12 @@ def _snapshot(symbol, change, gainer_rank=None):
 
 def _record_day(data_dir, day):
     archive = MoverListArchive(data_dir / "top_movers")
-    archive.save(day, {"gainers:DAY_1": [_row("AAA", 0.5), _row("CCC", 0.4)], "losers:DAY_1": [_row("ZZZ", -0.3)]},
+    archive.save(day, {"gainers:DAY_1": [_row("AAA", 0.5), _row("CCC", 0.4)], "losers:DAY_1": [_row("ZZZ", -0.3)],
+                       "gainers:PRE_MARKET": [], "losers:PRE_MARKET": []},
                  _at(day, 20, 30))
-    steps = [{"time": _at(day, 10, minute).isoformat(), "quotes": [],
-              "snapshots": [_snapshot("BBB", 40.0), _snapshot("AAA", 30.0, gainer_rank=4)]} for minute in (0, 2, 5)]
+    steps = [{"time": _at(day, hour, minute).isoformat(), "quotes": [],
+              "snapshots": [_snapshot("BBB", 40.0), _snapshot("AAA", 30.0, gainer_rank=4)]}
+             for hour, minute in ((3, 59), (4, 0), (4, 2), (6, 59), (7, 0), (10, 0), (21, 0))]
     (data_dir / f"{day.isoformat()}.jsonl").write_text("".join(json.dumps(step) + "\n" for step in steps), encoding="utf-8")
 
 
@@ -409,11 +428,17 @@ def test_research_floor_sync_raises_but_never_lowers_levels(tmp_path):
     root.mkdir()
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
     loop = SimpleNamespace(performance_store=ledger, config=BotConfig(daily_peak_mode=True), _now=lambda: _at(MONDAY, 21))
-    study = {"version": 1, "generated_at": "2026-11-30T21:00:00-05:00", "recommended": {"list": 2, "top3": 1},
+    study = {"version": 2, "fingerprint": topmovers.study_fingerprint(loop.config),
+             "generated_at": "2026-11-30T21:00:00-05:00", "recommended": {"list": 2, "top3": 1},
              "baseline": {"top3_rate": 0.1}, "combos": [{"list_level": 2, "top3_level": 1, "top3_rate": 0.4, "days_with_picks": 12}]}
     (root / "top-mover-study.json").write_text(json.dumps(study), encoding="utf-8")
     controller = ExecutionController(root)
     summary = LoopSummary()
+    controller.sync_top_mover_floor(loop, summary)
+    assert not summary.events  # the previous full-session study cannot steer premarket picks
+    study["version"] = topmovers.STUDY_VERSION
+    (root / "top-mover-study.json").write_text(json.dumps(study), encoding="utf-8")
+    controller._mover_sync_at = None
     controller.sync_top_mover_floor(loop, summary)
     assert [event.kind for event in summary.events] == ["top_mover_research_floor", "top3_mover_research_floor"]
     assert (ledger.top_mover_level("list"), ledger.top_mover_level("top3")) == (2, 1)

@@ -112,9 +112,39 @@ def test_account_price_priority_discovers_stocks_above_twenty_dollars():
     assert result[0].symbol == "HIGH"
 
 
+def test_discovery_only_enriches_symbols_within_current_buying_power(monkeypatch):
+    from god_help_tradebot import autoscreen
+
+    rows = [_row("LOW", 8, 0.06, 500_000, 2.5, 7, 9), _row("HIGH", 81, 0.12, 700_000, 4, 70, 90)]
+    broker = _broker(rows, {})
+    batches = []
+    monkeypatch.setattr(autoscreen, "enrich_with_quotes",
+                        lambda broker, selected: batches.append([s.symbol for s in selected]) or selected)
+    for power in (8, 81, 7.99):
+        autoscreen.discover_market_snapshots(broker, BotConfig(account_price_priority=True),
+                                             allow_shorts=True, buying_power=power)
+    assert batches == [["LOW"], ["HIGH", "LOW"]]  # insufficient for even LOW: no quote request
+
+
 def test_screener_row_to_snapshot_rejects_bad_rows() -> None:
     assert screener_row_to_snapshot({"symbol": "", "price": "1.0"}) is None
     assert screener_row_to_snapshot(_row("GOW", 0, 1.0, 1, 1.0, 0.9, 1.1)) is None
+
+
+def test_premarket_roster_uses_current_range_and_volume_for_duplicate_symbols(monkeypatch):
+    from datetime import datetime
+    from god_help_tradebot import autoscreen
+    from god_help_tradebot.schedule import EASTERN
+
+    old = _row("TURN", 5, -0.07, 300_000, 1, 4, 6)
+    fresh = _row("TURN", 7, 0.12, 200_000, 4, 6, 8)
+    broker = _broker([old], {"TURN": Quote("TURN", Decimal("6.99"), Decimal("7"), Decimal("7"))})
+    monkeypatch.setattr(autoscreen, "fetch_top_gainers",
+                        lambda broker, limit, rank_type: [fresh if rank_type == "PRE_MARKET" else old])
+    result = autoscreen.discover_market_snapshots(broker, BotConfig(daily_peak_mode=True), allow_shorts=True,
+                                                  now=datetime(2026, 12, 3, 5, tzinfo=EASTERN))
+    pick, = result.snapshots
+    assert (pick.day_low, pick.day_high, pick.relative_volume, pick.change_percent) == (6, 8, 4, 12)
 
 
 def test_fetch_top_gainers_returns_rows_from_broker() -> None:

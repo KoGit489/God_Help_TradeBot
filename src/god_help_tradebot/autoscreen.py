@@ -276,6 +276,7 @@ def discover_market_snapshots(
     quote_offset: int = 0,
     allow_price_fallback: bool = False,
     now: Any | None = None,
+    buying_power: float | None = None,
 ) -> DiscoveryResult:
     """Union supported rankings and rotate bounded quote batches after deduplication.
 
@@ -297,8 +298,11 @@ def discover_market_snapshots(
     sources.extend((fetch_most_active, rank) for rank in ACTIVITY_RANKS)
     sources.extend((fetch_top_gainers, rank) for rank in session_lists if rank not in MOVER_RANKS)
     if allow_shorts:
-        # Shorts trade every session too, so loser candidates and ranks exist pre/post market.
         sources.extend((fetch_top_losers, rank) for rank in session_lists if rank not in MOVER_RANKS)
+    if config.daily_peak_mode and "PRE_MARKET" in session_lists:
+        # Deduplication keeps the first row. Use today's premarket range and
+        # volume baseline before yesterday's DAY_1 row for the same symbol.
+        sources.sort(key=lambda source: source[1] != "PRE_MARKET")
     seen: dict[str, MarketSnapshot] = {}
     ranked_lists: dict[str, list[dict[str, Any]]] = {}
     for fetch, rank in sources:
@@ -323,7 +327,7 @@ def discover_market_snapshots(
                 for symbol, snapshot in seen.items()}
     eligible = sorted(
         (snapshot for snapshot in seen.values()
-         if config.accepts_price(snapshot.price)),
+         if config.accepts_price(snapshot.price) and (buying_power is None or snapshot.price <= buying_power)),
         key=lambda snapshot: snapshot.symbol,
     )
     if not eligible:

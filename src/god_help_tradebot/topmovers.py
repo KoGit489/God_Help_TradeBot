@@ -21,9 +21,10 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
+from .config import BotConfig, premarket_strategy
 from .schedule import (
     EASTERN, equity_order_session, extended_close, get_trading_session, last_trading_minute,
-    trading_period_day, trading_period_start,
+    premarket_entry_open, trading_period_day, trading_period_start,
 )
 
 LIST_TYPES = ("DAY_1", "PRE_MARKET", "AFTER_MARKET")
@@ -126,8 +127,9 @@ def _trade_time(trade: dict[str, Any], field: str) -> datetime:
 
 
 def trade_day(trade: dict[str, Any]) -> date:
-    """Trading period (04:00-04:00) the trade closed in; an overnight hold closed by 03:59 maps to the prior day."""
-    return trading_period_day(_trade_time(trade, "closed_at"))
+    """New strategy: opening day's boards. Historical trades keep their closing-period attribution."""
+    field = "opened_at" if trade.get("strategy") == "premarket-v1" else "closed_at"
+    return trading_period_day(_trade_time(trade, field))
 
 
 def opened_after_lists_final(trade: dict[str, Any]) -> bool:
@@ -146,11 +148,15 @@ def opened_after_lists_final(trade: dict[str, Any]) -> bool:
 
 
 def applicable_lists(trade: dict[str, Any]) -> tuple[str, ...]:
-    """DAY_1 always; PRE_MARKET / AFTER_MARKET when the trade was held during that session."""
+    """Grade current picks on their entry session's boards; legacy trades retain held-session rules."""
     opened = _trade_time(trade, "opened_at")
-    closed = _trade_time(trade, "closed_at")
     day = trade_day(trade)
     session = get_trading_session(day)
+    if trade.get("strategy") == "premarket-v1":
+        if session is not None and trading_period_start(day) <= opened < session.market_open:
+            return ("DAY_1", "PRE_MARKET")
+        return ("DAY_1",)
+    closed = _trade_time(trade, "closed_at")
     names = ["DAY_1"]
     if session is not None:
         if opened < session.market_open and closed >= trading_period_start(day):
@@ -288,7 +294,7 @@ def apply_mover_levels(items: list[Any], rank_of: Callable[[Any], int | None],
 
 # --- Research backtest: which persistent levels best capture final top-3 movers ---
 
-STUDY_VERSION = 2
+STUDY_VERSION = 3
 STUDY_MIN_DAYS = 10
 STUDY_MIN_COVERAGE = 0.5
 STUDY_MAX_DAYS = 60
@@ -299,26 +305,14 @@ _STEP_TIME = re.compile(r'^\{"time":\s*"([^"]+)"')
 _SHORT_PROFILES = ("fade", "loser")
 
 
-def _study_phase(when: datetime, day: date) -> str | None:
-    session = get_trading_session(day)
-    if session is None or equity_order_session(when) not in ("CORE", "ALL"):
-        return None
-    return "pre" if when < session.market_open else "after" if when >= session.market_close else "core"
-
-
-def _final_ranks(lists: dict[str, list[dict[str, Any]]], phase: str) -> dict[str, dict[str, int]]:
-    """Best final rank per side over the lists grade_trade would use for a trade held in `phase`."""
-    names = ("DAY_1",) + (("PRE_MARKET",) if phase == "pre" else ("AFTER_MARKET",) if phase == "after" else ())
-    return live_ranks({f"{side}:{name}": lists.get(f"{side}:{name}") or [] for side in SIDES for name in names})
-
-
 def _study_roster(snapshots: list[Any], config: Any, shorts: bool) -> list[Any]:
     """The live main roster order (highest_score_priority), before any top-mover level."""
     from .screen import (
         ProfiledCandidate, screen_candidates, screen_fade_candidates, screen_loser_candidates, screen_prepop_candidates,
     )
 
-    snapshots = [snapshot for snapshot in snapshots if config.accepts_price(snapshot.price)]
+    snapshots = [snapshot for snapshot in snapshots if snapshot.live_quote_available
+                 and all(config.accepts_price(price) for price in (snapshot.price, snapshot.bid, snapshot.ask))]
     combined = [ProfiledCandidate(candidate, "momentum") for candidate in screen_candidates(snapshots, config)]
     combined += [ProfiledCandidate(candidate, "prepop") for candidate in screen_prepop_candidates(snapshots, config)]
     if shorts:
@@ -340,7 +334,7 @@ def _study_day(path: Path, day: date, lists: dict[str, list[dict[str, Any]]], co
     from .backtest import _snapshot_from
 
     shorts = bool(getattr(config, "allow_shorts", False))
-    finals = {phase: _final_ranks(lists, phase) for phase in ("pre", "core", "after")}
+    final = live_ranks({key: rows for key, rows in lists.items() if key.endswith((":PRE_MARKET", ":DAY_1"))})
     counts = {f"{list_level},{top3_level}": [0, 0, 0, 0] for list_level, top3_level in STUDY_COMBOS}  # steps, picks, list hits, top3 hits
     buckets = {side: {label: [0, 0] for *_, label in _RANK_BUCKETS} | {"unranked": [0, 0]} for side in SIDES}
     last: datetime | None = None
@@ -351,13 +345,14 @@ def _study_day(path: Path, day: date, lists: dict[str, list[dict[str, Any]]], co
             if match is None or '_rank"' not in line:
                 continue
             try:
-                when = datetime.fromisoformat(match.group(1)).astimezone(EASTERN)
+                stamp = datetime.fromisoformat(match.group(1))
+                if stamp.tzinfo is None:
+                    continue
+                when = stamp.astimezone(EASTERN)
             except ValueError:
                 continue
-            if when > now or trading_period_day(when) != day or (last is not None and when - last < sample):
-                continue
-            phase = _study_phase(when, day)
-            if phase is None:
+            if (when > now or when.date() != day or not premarket_entry_open(when)
+                    or (last is not None and when - last < sample)):
                 continue
             try:
                 snapshots = [_snapshot_from(item) for item in json.loads(line).get("snapshots") or ()]
@@ -367,7 +362,6 @@ def _study_day(path: Path, day: date, lists: dict[str, list[dict[str, Any]]], co
                 continue
             last = when
             steps += 1
-            final = finals[phase]
             for snapshot in snapshots:
                 for side, rank in (("gainers", snapshot.gainer_rank), ("losers", snapshot.loser_rank)):
                     if side == "losers" and not shorts:
@@ -392,31 +386,33 @@ def _study_day(path: Path, day: date, lists: dict[str, list[dict[str, Any]]], co
     return {"steps": steps, "counts": counts, "buckets": buckets}
 
 
-def _config_fingerprint(config: Any, sample: timedelta) -> str:
+def study_fingerprint(config: BotConfig, sample: timedelta = STUDY_SAMPLE) -> str:
     import dataclasses
     import hashlib
 
-    fields = dataclasses.asdict(config) if dataclasses.is_dataclass(config) else {}
+    fields = dataclasses.asdict(premarket_strategy(config))
     payload = {"config": fields, "study": STUDY_VERSION, "sample": sample.total_seconds(), "limit": LIST_LIMIT}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def run_top_mover_study(data_dir: str | Path, config: Any, *, now: datetime, cache_path: str | Path | None = None,
+def run_top_mover_study(data_dir: str | Path, config: BotConfig, *, now: datetime, cache_path: str | Path | None = None,
                         max_days: int = STUDY_MAX_DAYS, sample: timedelta = STUDY_SAMPLE) -> dict[str, Any]:
     """Replay recorded main rosters against archived final lists for all 25 level combinations.
 
     Credential-free and streaming (one JSONL line at a time, sampled every 5
-    minutes). For every sampled step, the head of the main roster under each
+    minutes, 04:00 inclusive to 07:00 exclusive ET). This measures roster
+    ordering, not executable trades or confirmed peaks. The head under each
     (list, top3) level pair is graded against that day's final Top Gainer/Loser
     lists. Finished days are cached, so each is scanned once. A pair is
     recommended only with >= 10 days of picks, >= 50% of level 0/0's coverage,
     a strictly better top-3 rate, and no worse list rate than level 0/0.
     """
     data_dir = Path(data_dir)
+    config = premarket_strategy(config)
     archive = MoverListArchive(data_dir / "top_movers")
     days = sorted(date.fromisoformat(path.stem) for path in archive.root.glob("*.json")
                   if len(path.stem) == 10 and path.stem[4] == "-")[-max_days:] if archive.root.exists() else []
-    fingerprint = _config_fingerprint(config, sample)
+    fingerprint = study_fingerprint(config, sample)
     cache: dict[str, Any] = {}
     if cache_path is not None and Path(cache_path).exists():
         try:
@@ -429,9 +425,11 @@ def run_top_mover_study(data_dir: str | Path, config: Any, *, now: datetime, cac
     for day in days:
         path = data_dir / f"{day.isoformat()}.jsonl"
         lists = archive.load(day)
-        if lists is None or not path.exists():
+        window = capture_window(day)
+        if (lists is None or any(f"{side}:{name}" not in lists for side in SIDES for name in ("DAY_1", "PRE_MARKET"))
+                or not path.exists() or window is None or now < window[0]):
             continue
-        key = f"{path.stat().st_size}:{archive.path(day).stat().st_size}"
+        key = ":".join(f"{stat.st_size}:{stat.st_mtime_ns}" for stat in (path.stat(), archive.path(day).stat()))
         cached = cache.get(day.isoformat())
         if isinstance(cached, dict) and cached.get("key") == key:
             results[day.isoformat()] = cached
@@ -476,7 +474,8 @@ def run_top_mover_study(data_dir: str | Path, config: Any, *, now: datetime, cac
             reason = "improves_top3_capture"
         else:
             reason = "no_combination_beats_level_0"
-    return {"version": STUDY_VERSION, "generated_at": now.isoformat(), "archived_days_examined": len(results),
+    return {"version": STUDY_VERSION, "fingerprint": fingerprint, "generated_at": now.isoformat(),
+            "archived_days_examined": len(results),
             "days_with_ranked_steps": len(ranked), "ranked_steps": sum(result["steps"] for result in ranked),
             "sample_minutes": int(sample.total_seconds() // 60), "baseline": baseline, "combos": combos,
             "recommended": recommended, "reason": reason,
@@ -490,5 +489,5 @@ __all__ = [
     "KINDS", "LIST_TYPES", "MAX_LEVEL", "MoverListArchive", "TOP_RANK", "applicable_lists",
     "apply_mover_levels", "capturable_day", "capture_closed", "capture_window", "fetch_mover_lists",
     "grade_trade", "list_rank", "live_ranks", "next_trading_day", "rank_cutoff", "review_level",
-    "run_top_mover_study", "session_rank_lists", "trade_day",
+    "run_top_mover_study", "session_rank_lists", "study_fingerprint", "trade_day",
 ]

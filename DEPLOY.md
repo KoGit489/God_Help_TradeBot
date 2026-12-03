@@ -24,96 +24,34 @@ During an outage the bot may be unable to manage an existing position or
 working order. Check the sandbox account directly, and never assume it is flat
 or clear its ledger merely because the service is waiting or restarting.
 
-During CORE hours, discovery uses screener prices without requesting batched
-quotes. Unknown liquidity receives no spread-based ranking bonus and a small
-pre-pop score penalty. The final per-symbol quote refresh is skipped for these
-fallback-priced candidates; `quote_fallback` records the estimated price used
-for sandbox market-order sizing. Full-account entries may use this estimate
-only for the same symbol during CORE, within the 60-second discovery refresh
-interval. They still re-read buying power at submission. The estimate never
-sets a limit price. Paths that have an actual live quote still face the configured spread
-check. Exits still use quotes, and outside-hours entries still require
-executable quotes for limit pricing. Extended discovery reads Webull's
-`extend_hour_last_price` from snapshots with both sides of the spread. Limit
-pricing checks the depth response's `quote_time` and rejects quotes more than
-30 seconds old. Market fills can differ from the scan
-price; this fallback does not guarantee execution price or profitability.
+Premarket discovery reads the extended-hours price, change and volume. Entries
+require an executable spread; a screener estimate alone cannot price a limit.
 
-## Trading-Period Peak Workflow
+## Premarket entry and intraday peak exits
 
-The installed `god-help-tradebot` command now enables `daily_peak_mode`.
-Direct library callers retain the legacy brackets unless they explicitly
-enable this mode. Backtests retain their selected configuration.
+The installed sandbox command, CLI replay and research worker use the premarket
+strategy. Direct library callers can still select legacy bracket mode.
 
-- Periods use America/New_York, including DST: each market day's period runs
-  from 04:00 to 04:00 the next morning. Pre-market, regular hours and
-  after-hours (04:00-20:00) are followed by Webull's overnight session
-  (20:00-04:00). A night belongs to the period that started at 04:00 the
-  previous morning. Starting the bot at any time checks the clock and
-  scans immediately if the period is open; otherwise it waits for the
-  next 04:00.
-- **The overnight session is buy-only.** Webull rejects short sales overnight
-  (verified on the sandbox: an overnight SHORT returned HTTP 417, while an
-  overnight BUY LIMIT was accepted). Only symbols Webull flags
-  `overnight_trading_supported` can trade. From 19:59 to 03:59 the scan is
-  restricted to those symbols (`overnight_scan`). Main bearish picks and
-  bullish fallback reads, which would be shorts, stand down. Bearish
-  fallback reads are still bought (paradox). Overnight orders, both entries
-  and exits, are LIMIT orders only, flagged `NIGHT`. The broker refuses to
-  build an overnight market order. Overnight discovery prices from Webull's
-  overnight book (`ovn_bid`/`ovn_ask`). The regular snapshot bid/ask is the
-  stale after-hours book at night, so it is used only when no overnight book
-  is reported.
-- Backup liquidation deadlines, for when the peak exit has not fired yet
-  (the bot liquidates at these times regardless of profit):
-  - **Shorts:** 19:59.
-  - **Longs on symbols without overnight trading:** 19:59.
-  - **Longs on overnight-eligible symbols:** 03:59 the next morning. The
-    entry log says `backup deadline … 03:59 Eastern (overnight-eligible hold)`.
-
-  The same rules apply to main and fallback. Calendar early-close days end
-  extended trading at 17:00, so their deadline is 16:59 with no overnight
-  hold. Friday, holiday-eve, early-close and Sunday nights have no overnight
-  session, so every position on those days still goes by 19:59 (16:59).
-  Weekends, holidays and `exchange_calendar.json` closure overrides remain
-  respected. An ineligible long left open after 19:59 (for example, because of
-  missing liquidity) is not sent as an overnight order. It liquidates when the
-  next 04:00 session opens. No new entry is allowed at or after the deadline
-  that applies to it.
-- `max_trades_per_day` defaults to 1 per 04:00-04:00 trading period,
-  main and fallback combined.
-  Closing early does not grant another entry that period. The ledger count
-  survives restarts; one position at a time and pending-order reconciliation
-  still apply. Allocation chunks remain one trade. A value of 0 disables
-  the period cap. Exit management, completion logging, and reviews continue
-  after the cap is reached.
-  A carried trade closed in the current period also consumes that period's
-  allowance, preventing a second ticker after recovery. The exception is an
-  overnight-eligible hold whose 03:59 backup exit finishes after 04:00. It
-  counts only toward the period it opened in, so the new period still gets
-  its trade. Old Sunday positions are overdue under
-  the new policy and begin liquidation at the next supported session.
+- New orders, replacement entries and allocation chunks are permitted **04:00
+  inclusive to 07:00 exclusive, America/New_York**, on exchange trading dates.
+  At startup inside the window the first poll can scan. At 07:00 the bot
+  requests cancellation of any working entry and manages any fills; a cancel
+  racing a broker fill cannot undo the fill. No regular, after-hours or night entries.
+- Main ranks confirmed reads first. If none qualifies, fallback ranks the
+  eligible relaxed reads by strength. Both buy a bullish read and short a
+  bearish read. Borrow, margin, executable spreads, and tape checks still apply.
+- One ticker per trading period by default, shared by main and fallback.
+  Closing early doesn't grant a second trade. The ledger and pending-order
+  checks survive restarts. Allocation chunks remain one trade.
 - Every losing completed trade tightens entry gates one bounded step
   (relative volume, required signals, spread, confirmation score). These
   `loss_adaptive` gates persist across restarts and review resets, never
   loosen exits, and pause new entries once every gate is at its limit.
-- Eligible long and short stocks can use pre-market, regular hours, and
-  after-hours sessions (04:00-20:00). Overnight-eligible longs can also use
-  the overnight session (above). Weekends, holidays, unavailable sessions,
-  short borrow, and symbol eligibility remain broker restrictions. Outside
-  regular hours, short entries and covers are marketable limit orders flagged
-  for extended hours, exactly like longs. Shorts share the long liquidation
-  deadline (19:59; 16:59 on early-close days). If three different symbols'
-  extended-hours short entries are definitively rejected (HTTP 417 /
-  `OPENAPI_SIM_REJECTION`) in the same pre-market or after-hours segment, new
-  short entries pause for the rest of that segment only (`extended_short_paused`),
-  so the bot keeps scanning longs. Regular hours are never paused, and
-  after-hours starts fresh.
+- If three distinct premarket short entries are definitively rejected, shorts
+  pause for that session; longs remain eligible.
 - Regular-hours orders prefer market orders. A definite rejection stating
   that the order type is unsupported, or market buying power insufficient,
   falls back to a freshly priced limit. Other rejections are not blindly retried.
-  CORE discovery can use screened
-  prices without quote data, with unknown liquidity penalized in ranking.
   Outside-hours orders are
   marketable limits with a 0.5% quote buffer and confirmed-cancel chasing.
   Replacements follow fresh quotes rather than abandoning the ticker when
@@ -126,9 +64,7 @@ enable this mode. Backtests retain their selected configuration.
   account ledger and blocks further automated orders across restarts;
   inspect broker orders/fills and reconcile before manually clearing it.
 - `--no-entries` and reconciliation pauses cancel a still-working entry,
-  including after restart; confirmed partial positions remain managed. Short
-  entries stop at the liquidation minute (19:59, or 16:59 on early-close days)
-  even if no exit plan was saved.
+  including after restart; confirmed partial positions remain managed.
   A replacement uses a quote obtained after cancellation. For managed trades,
   exit size is bounded by the unfilled order quantity when chasing, the broker
   position and the ledger's remaining shares. An old order update cannot
@@ -137,36 +73,35 @@ enable this mode. Backtests retain their selected configuration.
 - Polling is the default. Optional `--events` subscribes to the selected sandbox
   account and wakes the polling loop on order updates. Only that loop reconciles
   orders; an event cannot override outage or rate-limit backoff.
-- Fixed 30% take-profit and 10% stop-loss execution is disabled in this
-  mode. Their legacy configuration values remain only sizing inputs.
-  Favorable quote extremes persist across restarts. Two adverse samples
-  at least five seconds apart, a 1% retracement, and opposing confirmation
-  signals can request a profitable exit. Signals include classified
-  recent trade-print orderflow when available, not invented orderflow.
-- Ordinary reversal exits are suppressed at an estimated loss. Market
-  slippage, fees, and borrow costs can still produce a realized loss.
-  At the daily deadline the bot OVERRIDES that rule and requests liquidation,
-  including at a loss. Halts or unsupported sessions persist liquidation
-  intent for the next eligible session; flatness is not guaranteed by
-  the deadline. No new position opens until orders and fills reconcile.
+- **10% protective stop:** each priced fill updates the stop from the aggregate
+  entry average (long: bid at or below 90%; short: ask at or above 110%).
+  This is a monitored stop, not an exchange-resting stop. Outages, gaps,
+  halts and unfilled limits can cause losses greater than 10%.
+- **Peak exits** look for the long's high or short's low from executable
+  quotes. A retracement of 1% by default and two adverse samples at least
+  five seconds apart need opposing signal confirmation. Three adverse samples
+  and a retracement at least 1.5 times the threshold from a favorable extreme
+  can confirm the turn from price alone. Flat quotes are not adverse samples.
+  `[peak_watch]` shows the observed extreme, threshold, stop and retracement.
+  No fixed take-profit or future bars are used. Exact daily extrema are
+  knowable only afterward; a reversal can also produce a losing exit.
+- New peak signals stop **before 15:59 ET** (12:59 on a 13:00 close).
+  No clock-only sale at that time or overnight. Without a signal the position
+  can carry, blocking new entries. The protective stop remains active when
+  execution is possible; daytime peak monitoring resumes next market day.
+  A triggered exit persists through restarts until fills reconcile.
 - Quote polling while a position or entry is pending is at most five
   seconds apart, or the user's faster interval. Opposing confirmation
   is cached for 30 seconds; discovery remains bounded at 60 seconds.
   API errors and rate-limit backoff override these intervals.
-- **Half-profit reserve.** Each winning trade adds half of its realized
-  profit (rounded down to the cent) to `profit_reserve_usd` in the account
-  ledger and logs `profit_reserve`. Every later entry and allocation chunk
-  sizes from broker buying power minus the whole reserve, floored at $0.
-  As a result, half of every profit already made is never spent. The reserve
-  only grows: losses never draw it down, and it survives restarts. It
-  accrues from this release onward and starts at the ledger's current value
-  ($0.00 on the existing VPS). Apart from this, buying-power usage is
-  unchanged.
+- **Full allocation:** no share of old or future profits is withheld. Whole
+  shares, liquidity and broker constraints still limit actual deployment.
 
 ### Three Fresh Reviews
 
-On the first peak-mode startup, old review decisions, adaptive gates, and
-30%-session results are archived INSIDE the account ledger. Execution
+On the first premarket-strategy startup, old review decisions, reserve balance
+and superseded execution refinement are archived INSIDE the account ledger.
+New 4/5 batches start from the migration offset; loss-based safety gates persist. Execution
 history, fills, active positions, tracked orders, and reconciliation
 pauses are never deleted. Subsequent starts do not reset the new reviews.
 Back up `equity_performance.json` and `bot_state.json` before deployment.
@@ -180,14 +115,12 @@ P&L are logged separately; a 4/5 win rate can still lose money.
 
 `main_peak.log` and `fallback_peak.log` record their own after-period grades
 and independent batches of five. A hit means the average exit fill is
-within 1% of the full Eastern period's high (long) or low (short). Grading
-waits until midnight after the CLOSED trade's period ends and pages timestamped
-M5 bars backward through the period's boundary (at most four 1,200-bar pages).
-The range is 04:00 through that date's extended close. For an
-overnight-eligible long, the range also includes that night's overnight bars
-through 03:59. The fill must be consistent with the period's range.
+within 1% of the entry day's high (long) or low (short), with the last exit
+fill observed before the cutoff. Late fills miss even at the exact extreme.
+After regular close, grading pages M1 PRE/RTH bars back to 04:00 on the entry
+date, excluding the final regular-session minute and later prices.
 It grades traded bars rather than requiring activity in every
-five-minute slot. Zero-volume slots do not create extrema. Empty/non-progressing,
+one-minute slot. Zero-volume slots do not create extrema. Empty/non-progressing,
 malformed or demonstrably truncated responses cannot invent a peak; unavailable
 day ranges stay pending. Full-session permissions still need verification.
 Review requests remain bounded hourly.
@@ -230,12 +163,8 @@ Levels only reorder or filter the **main** roster by live list rank:
 | 3 | rank 1-100 only | rank 1-25 only |
 | 4 | rank 1-50 only | rank 1-10 only |
 
-The tightest active cutoff applies. Fallback selection, sizing, exits, the
-trading period and the backup deadlines are unchanged. Trades entered during
-the overnight session are logged `top_mover_not_applicable`, because no final
-Top Gainer/Loser list covers them. Overnight scans do not apply list levels.
-A day entry held overnight is still graded against its own day's lists. If no main candidate
-survives, the existing fallback rules apply as before. Startup logs
+The tightest active cutoff applies. If no main candidate qualifies, the
+directional fallback still gets its turn. Startup logs
 `[top_mover_ready] list_level=…/4 top3_level=…/4 graded=… pending=… research_floor=…`.
 
 Research backtest: the research worker replays recorded main rosters (sampled
@@ -253,12 +182,8 @@ expect `insufficient_data` for about the first 10 trading days.
 Live inputs:
 - **Discovery:** before 09:30, Webull's DAY_1 lists still show the previous
   day's standings, so pre-market discovery also scans the live PRE_MARKET Top
-  Gainers list, and after-hours discovery scans AFTER_MARKET. With shorts
-  enabled, the matching PRE_MARKET / AFTER_MARKET Top Losers list is scanned
-  too. These rows are appended after the existing sources, so snapshots already
-  found keep their data; this applies at every level, including 0. Shorts trade
-  in every session, so the research study (`STUDY_VERSION` 2) also replays
-  pre-market and after-hours short picks.
+  Gainers and Losers lists. The mover study assesses picks in the same
+  04:00-07:00 entry window.
 - **Order flow** now accepts Webull's roughly 15-minute-delayed tick window.
 - **News and market news** fall back to Yahoo Finance RSS headlines when Alpha
   Vantage's `NEWS_SENTIMENT` is unavailable. That endpoint is premium-only on
@@ -282,8 +207,8 @@ fallback win-review, and 30%-session behaviors in the server command.
 The installed command enables `highest_score_priority`, `full_account_allocation`,
 and `research_enabled` alongside peak mode. Main candidates are sorted by their
 screening scores rather than price or profile priority. Affordability, quote,
-confirmation, and tape checks still apply. The inverse fallback keeps targeting
-the weakest eligible read; its strategy is unchanged.
+confirmation, and tape checks still apply. Fallback also follows the strongest
+eligible read rather than inverting the weakest.
 
 Main takes the first look at each scan. If the confirmation budget runs out,
 `confirmation_budget` means that remaining symbol/profile checks resume on
@@ -296,14 +221,18 @@ that did not fit the budget cannot be used as fallback before examination.
 In the installed peak strategy, fallback is eligible within the trading
 window, not only after the legacy first-hour delay. It checks relaxed volume
 and spread filters, review tightening, allowed direction, buying power and
-the configured tape guard. If the weakest inverse pick is ineligible it checks
+the configured tape guard. If the strongest pick is ineligible it checks
 the next one; if none qualifies it logs `fallback_no_pick` and stands down.
 `fallback_policy` at startup shows the effective switches.
 `fallback_entry_candidate` is a selection, **not** a broker fill. Main and
 fallback still share the same daily trade allowance.
 
-Full allocation uses current broker buying power minus the half-profit
-reserve, without a fixed initial campaign budget. The ledger persists one
+Full allocation uses current broker buying power without a profit deduction.
+Before enriching the discovery roster, the bot skips prices above the
+current account budget. It rechecks affordability against the quotes when
+ranking, and buying power again before submission. A discounted short sell
+limit is not treated as a discount on the stock's value.
+The ledger persists one
 allocation campaign per selected ticker. It sends at most 199,999 shares per
 order, waits for priced fills and matching broker positions, refreshes buying
 power, and submits the next capped chunk or the exact affordable whole-share
@@ -337,24 +266,14 @@ stream the feature archive, retaining only the latest nonfuture feature within
 five minutes of each requested observation. An empty replay does not load that
 archive. These memory improvements do not relax data-quality or promotion requirements.
 
-Execution-rule fingerprints distinguish the new hours, sizing and retries.
-The current fingerprint is
-`eastern-0400-0400-overnight-buy-only-half-profit-reserve-v3`. Old pending
+Execution-rule fingerprints distinguish the new hours, sides, stop and exits. Old pending
 research candidates are archived and cannot reuse previously tested holdout
 periods. New promotions require evidence under the new rules; existing account
 reviews, loss refinements and execution histories remain.
 
-The research replay enforces the same overnight rules as the live bot:
-- Overnight shorts and ineligible symbols are rejected.
-- Overnight orders expire at 04:00.
-- Recorded overnight eligibility carries across quote-only steps.
-- Eligible longs hold to 03:59.
-- The half-profit reserve is deducted from buying power.
-
-Reports include `overnight_trades`, `overnight_gross_pnl` and `profit_reserve`.
-Promotion requires all four stress scenarios. The fourth is an overnight stress
-with 3x overnight spreads, 25% overnight partial fills and 10 bps extra
-slippage. Its results feed promotion only through those existing gates.
+The research replay uses the same premarket entry gates, full buying power,
+stop and reversal strategy. Open exposure is not turned into a fictitious
+closing fill at the end of a replay. Stress tests remain required for promotion.
 
 The approved, fixed policy permits ONLY:
 
@@ -633,8 +552,8 @@ places no orders, and prints only the last four characters of each account:
 ```
 
 At startup the log also records `[account_ready]` (masked account, type, required
-suffix) and `[account_buying_power]` (live buying power after the protected
-half-profit reserve). Buying power is re-read from Webull before every scan and every
+suffix) and `[account_buying_power]` (current sandbox buying power).
+Buying power is re-read from Webull before every scan and every
 follow-up order chunk; it is never cached.
 
 ## 5. Run it
@@ -682,7 +601,7 @@ journalctl -u tradebot -f     # watch logs live
 
 ### Safe updates and fresh operational logs
 
-For an existing VPS already running the 04:00-20:00 release, use the pinned
+For an existing VPS, use the pinned
 updater for a routine deployment. **Check the Webull sandbox directly for
 positions and working orders first**, and run outside the trading window.
 Replace `FULL_COMMIT` with the full tested hash from local `main`:
@@ -701,13 +620,17 @@ Replace `FULL_COMMIT` with the full tested hash from local `main`:
 The [updater](./scripts/deploy-vps.sh) builds the pinned wheel before stopping
 the service, checks for active or unresolved ledger state, backs up the ledger
 and configuration, fast-forwards local `main`, and installs that exact wheel.
-It preserves logs, recordings, reviews and research. Startup is checked against
+It preserves recordings, accounting and research. Set `TRADEBOT_ARCHIVE_LOGS=1`
+on the first deployment of the new strategy to move only the six named application
+logs and their numbered rotations to the release backup's `logs/` directory
+while the service is stopped. New active log files start empty; the system
+journal and order/fill records are never cleared. Startup is checked against
 the new systemd invocation, not old logs. If a step after stopping fails, inspect
 the service and the printed backup path before restarting; readiness is not
 assumed. This is not a first-time installer or a broker flatness check.
 
-To deploy during a trading session (04:00-20:00, or the 20:00-04:00 overnight
-session once this release is installed), for example for an urgent fix,
+To deploy while the exchange supports orders (including overnight), even if
+the new strategy's entry window is closed,
 prefix the updater with `TRADEBOT_DEPLOY_WHEN_FLAT=1`:
 `git show "${rev}:scripts/deploy-vps.sh" | TRADEBOT_DEPLOY_WHEN_FLAT=1 bash -s -- "$rev"`.
 It still refuses unless the ledger has no active position, order, allocation,
@@ -715,47 +638,13 @@ pause or uncertain submission, and it re-checks after stopping the service (an
 entry placed meanwhile restarts the old service and aborts). The bot resumes
 from its saved state with today's entry allowance intact.
 
-**Optional log reset only** (not part of a routine deployment):
-
-Stop the service before replacing installed code or rotating files. Back up
-the account ledger, exit plans, configuration and learning state first.
-Never delete `equity_performance.json`, `bot_state.json`, `study_state.json`,
-recorded `data/`, or `research/` to clear logs. Unknown orders, a reconciliation
-pause or an overdue position must be resolved rather than hidden by a reset.
-
-On the VPS, after pushing the tested commit to GitHub:
+To inspect just the new service invocation after the updater reports success:
 
 ```bash
-set -e
-cd /root/God_Help_TradeBot
-git fetch origin main
-git merge --ff-only origin/main
-systemctl stop tradebot
-umask 077
-backup="/root/tradebot-backups/$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p "$backup"
-for f in equity_performance.json bot_state.json study_state.json bot_config.json; do
-  if [ -f "$f" ]; then cp -p -- "$f" "$backup/"; fi
-done
-.venv/bin/python -m pip install .
-# Clear only known operational log files and their rotations, after backing up.
-find . -maxdepth 1 -type f \( -name 'bot.log' -o -name 'bot.log.[0-9]*' \
-  -o -name 'trade_accuracy.log' -o -name 'trade_accuracy.log.[0-9]*' \
-  -o -name 'main_peak.log' -o -name 'main_peak.log.[0-9]*' \
-  -o -name 'fallback_peak.log' -o -name 'fallback_peak.log.[0-9]*' \
-  -o -name 'top_mover.log' -o -name 'top_mover.log.[0-9]*' \
-  -o -name 'top3_mover.log' -o -name 'top3_mover.log.[0-9]*' \
-  -o -name 'webull_data_sdk.log*' -o -name 'webull_trade_sdk.log*' \) \
-  -exec cp -p -- {} "$backup/" \; -exec truncate -s 0 -- {} \;
-if [ -f research/worker.log ]; then
-  cp -p research/worker.log "$backup/research-worker.log"
-  truncate -s 0 research/worker.log
-fi
-systemctl start tradebot
-sleep 5
 systemctl show tradebot --no-pager -p ActiveState -p MainPID -p NRestarts
 invocation="$(systemctl show tradebot --no-pager -p InvocationID --value)"
-journalctl --no-pager "_SYSTEMD_INVOCATION_ID=$invocation"
+journalctl --no-pager "_SYSTEMD_INVOCATION_ID=$invocation" |
+  grep -E '\[(account_ready|daily_peak_mode|account_buying_power|daily_reviews_ready|fallback_policy)\]'
 ```
 
 Review the fresh startup lines for `account_ready`, `daily_peak_mode`,
@@ -763,7 +652,7 @@ Review the fresh startup lines for `account_ready`, `daily_peak_mode`,
 it contains credentials. Systemd's journal is shared with other services;
 do **not** use a global journal vacuum to clear only bot logs. The invocation
 filter above shows just the fresh run without deleting unrelated history.
-Starting the service before 04:00 on November 30, 2026 arms it for that morning;
+Starting the service outside the entry window arms it for the next trading morning;
 it scans when the window opens, but entries and fills still require valid data,
 eligibility and strategy gates.
 
@@ -875,7 +764,7 @@ requests for that cycle and backs off for 300 seconds; it does not count toward
 the fatal consecutive-error halt. Other errors still use the normal halt/restart
 guard. `entry_blocked` events include a concise rejection reason.
 
-### Account-price-priority mode
+### Legacy library account-price-priority mode (not the installed premarket policy)
 
 Set `account_price_priority` to `true` in `bot_config.json` to ignore the legacy
 `min_symbol_price` / `max_symbol_price` interval and fixed dollar-risk/value caps.

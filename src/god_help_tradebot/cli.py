@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import argparse
 import sys
-from dataclasses import replace
 
 from .botconfig import load_bot_config
+from .config import premarket_strategy
 from .runner import run_bot
 
 
@@ -71,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.check_account:
         return check_account()
-    config = load_bot_config(args.config_file)
+    config = premarket_strategy(load_bot_config(args.config_file))
     if args.backtest:
         from .backtest import load_timeline, run_backtest
 
@@ -88,7 +88,6 @@ def main(argv: list[str] | None = None) -> int:
         for trade in result.trades:
             print(f"  {trade.symbol} {trade.side} x{trade.quantity}: {trade.entry_price} -> {trade.exit_price} = ${trade.pnl:,.2f}")
         return 0
-    config = replace(config, daily_peak_mode=True, highest_score_priority=True, full_account_allocation=True, research_enabled=True)
     run_bot(
         config=config,
         poll_seconds=args.poll_seconds,

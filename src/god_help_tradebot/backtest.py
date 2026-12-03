@@ -8,9 +8,11 @@ Timeline input is JSON:
 {
   "steps": [
     {
-      "time": "2026-10-07T13:45:00-04:00",
+      "time": "2026-10-07T04:45:00-04:00",
       "snapshots": [ {MarketSnapshot fields...} ],
-      "quotes": [ {"symbol": "...", "bid": 1.0, "ask": 1.01, "last": 1.0} ]
+      "quotes": [ {"symbol": "ABC", "bid": 1.0, "ask": 1.01, "last": 1.0,
+                   "bid_volume": 50, "ask_volume": 100} ],
+      "confirmations": {"ABC": {"bullish": {"passed": true, "score": 0.8, "signals_present": 3}}}
     }
   ]
 }
@@ -19,18 +21,20 @@ Timeline input is JSON:
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field, replace
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Callable
+from types import SimpleNamespace
+from typing import Any, Callable, Iterable
 
-from .config import BotConfig
+from .config import BotConfig, premarket_strategy
 from .monitor import LoopSummary, MonitorLoop
 from .paper import OrderSide, OrderStatus, OrderType, PaperOrder, PaperBroker, Position, Quote
-from .screen import MarketSnapshot
-from .schedule import EASTERN, equity_order_session, extended_close, get_trading_session, trading_period_day
+from .screen import MarketSnapshot, ProfiledCandidate
+from .schedule import EASTERN, equity_order_session, extended_close, get_trading_session, premarket_entry_open, trading_period_day
 from .state import EquityPerformanceStore
 
 
@@ -51,6 +55,8 @@ class BacktestResult:
     losses: int = 0
     realized_pnl: Decimal = Decimal("0")
     trades: list[BacktestTrade] = field(default_factory=list)
+    open_exposure: bool = False
+    missing_signals: int = 0
 
     @property
     def win_rate(self) -> float:
@@ -83,7 +89,7 @@ def _snapshot_from(data: dict[str, Any]) -> MarketSnapshot:
 
 
 def _quote_from(data: dict[str, Any]) -> Quote:
-    return Quote(
+    quote = Quote(
         str(data["symbol"]).upper(),
         Decimal(str(data["bid"])),
         Decimal(str(data["ask"])),
@@ -91,6 +97,9 @@ def _quote_from(data: dict[str, Any]) -> Quote:
         Decimal(str(data["bid_volume"])) if data.get("bid_volume") is not None else None,
         Decimal(str(data["ask_volume"])) if data.get("ask_volume") is not None else None,
     )
+    if not all(value.is_finite() and value > 0 for value in (quote.bid, quote.ask, quote.last)) or quote.ask < quote.bid:
+        raise ValueError(f"invalid observed quote for {quote.symbol}")
+    return quote
 
 
 def load_timeline(path: str | Path) -> list[dict[str, Any]]:
@@ -112,6 +121,43 @@ def load_timeline(path: str | Path) -> list[dict[str, Any]]:
     return steps
 
 
+def merge_observations(steps: Iterable[dict[str, Any]], *, now: datetime | None = None) -> list[dict[str, Any]]:
+    """Unite simultaneous book, discovery and confirmation records; never forward-fill."""
+    grouped: dict[datetime, dict[str, Any]] = {}
+    for step in steps:
+        stamp = datetime.fromisoformat(str(step["time"]))
+        if stamp.tzinfo is None or (now is not None and stamp > now):
+            raise ValueError("naive or future historical timestamp")
+        merged = grouped.setdefault(stamp, {"time": stamp.isoformat(), "snapshots": [], "quotes": [],
+                                            "confirmations": {}, "shortable": {}, "overnight": {},
+                                            "corporate_actions": [], "halted": []})
+        for name in ("snapshots", "quotes"):
+            by_symbol = {item["symbol"]: item for item in merged[name]}
+            by_symbol.update({item["symbol"]: item for item in step.get(name, [])})
+            merged[name] = list(by_symbol.values())
+        for symbol, reports in step.get("confirmations", {}).items():
+            merged["confirmations"].setdefault(symbol, {}).update(reports)
+        merged["shortable"].update(step.get("shortable", {}))
+        merged["overnight"].update(step.get("overnight", {}))
+        merged["halted"] = sorted(set(merged["halted"]) | set(step.get("halted", [])))
+        for action in step.get("corporate_actions", []):
+            if action not in merged["corporate_actions"]:
+                merged["corporate_actions"].append(action)
+    return [grouped[stamp] for stamp in sorted(grouped)]
+
+
+def _tally(trades: Iterable[dict[str, Any]], result: BacktestResult) -> BacktestResult:
+    for trade in trades:
+        pnl = Decimal(trade["realized_pnl_usd"])
+        result.trades.append(BacktestTrade(trade["symbol"], trade["direction"], trade["entry_quantity"],
+                                           Decimal(trade["entry_average_price"]), Decimal(trade["exit_average_price"]), pnl))
+        result.total_trades += 1
+        result.realized_pnl += pnl
+        result.wins += int(pnl > 0)
+        result.losses += int(pnl < 0)
+    return result
+
+
 def run_backtest(
     timeline: list[dict[str, Any]],
     config: BotConfig | None = None,
@@ -122,18 +168,29 @@ def run_backtest(
 ) -> BacktestResult:
     """Replay a timeline through the real MonitorLoop with a PaperBroker.
 
-    Each step advances the clock, feeds the step's quotes into the paper broker
-    (filling resting orders), then runs one poll cycle.
+    The default premarket replay requires recorded depth, borrow for shorts,
+    and reports for confirmation checks. A caller can explicitly select a
+    legacy non-peak config for the original simplified PaperBroker study.
     """
-    config = config or BotConfig()
+    config = config or premarket_strategy(BotConfig())
     result = BacktestResult()
     if not timeline:
         return result
-    broker = _ReplayBroker(starting_cash)
-    broker.now = datetime.fromisoformat(str(timeline[0]["time"]))
-    with TemporaryDirectory(prefix="tradebot-backtest-") as directory:
+    with TemporaryDirectory(prefix="tradebot-backtest-", dir=Path.cwd()) as directory:
+        if config.daily_peak_mode:
+            config = premarket_strategy(config)
+            metrics = _run_observed_replay(merge_observations(timeline), config, Path(directory),
+                                           ExecutionStress(slippage_bps=0, fee_per_share=0),
+                                           starting_cash=starting_cash, confirmation_override=confirmation,
+                                           allow_shorts=allow_shorts)
+            if metrics["errors"]:
+                raise RuntimeError(f"backtest encountered {metrics['errors']} poll errors")
+            result.open_exposure, result.missing_signals = metrics["open_exposure"], metrics["missing_signals"]
+            return _tally(json.loads((Path(directory) / "execution.json").read_text(encoding="utf-8"))["trades"], result)
+        broker = _ReplayBroker(starting_cash)
+        broker.now = datetime.fromisoformat(str(timeline[0]["time"]))
         ledger = EquityPerformanceStore(Path(directory) / "execution.json", "offline")
-        managed = config.full_account_allocation or config.daily_peak_mode or config.trade_review_enabled
+        managed = config.full_account_allocation or config.trade_review_enabled
         loop = MonitorLoop(broker, config, confirmation=confirmation, now_provider=lambda: broker.now,
                            allow_entries=True, allow_shorts=allow_shorts, performance_store=ledger if managed else None)
         for step in timeline:
@@ -152,16 +209,7 @@ def run_backtest(
             for event in summary.events:
                 if event.kind == "error":
                     raise RuntimeError(f"backtest poll failed at {step['time']}: {event.detail}")
-        for trade in ledger.data["trades"]:
-            pnl = Decimal(trade["realized_pnl_usd"])
-            result.trades.append(BacktestTrade(trade["symbol"], trade["direction"], trade["entry_quantity"],
-                                               Decimal(trade["entry_average_price"]), Decimal(trade["exit_average_price"]), pnl))
-            result.total_trades += 1
-            result.realized_pnl += pnl
-            result.wins += int(pnl > 0)
-            result.losses += int(pnl < 0)
-
-    return result
+        return _tally(ledger.data["trades"], result)
 
 
 __all__ = ["BacktestResult", "BacktestTrade", "load_timeline", "run_backtest"]
@@ -180,6 +228,8 @@ class ExecutionStress:
     # Overnight (20:00-04:00) books are thinner: extra spread and partial fills.
     night_spread_multiplier: float = 1.0
     night_partial_fraction: float = 1.0
+    premarket_spread_multiplier: float = 1.0
+    premarket_partial_fraction: float = 1.0
 
 
 class _ReplayBroker(PaperBroker):
@@ -269,6 +319,11 @@ class ResearchBroker(_ReplayBroker):
         if self.stress.reject_every and self.order_attempts % self.stress.reject_every == 0:
             raise RuntimeError("OPENAPI_SIM_REJECTION: modeled rejection")
         order = super().submit_order(symbol, side, quantity, order_type, trading_session=trading_session, **kwargs)
+        position = self.get_position(symbol)
+        entry = side is OrderSide.SHORT or (side is OrderSide.BUY and (not position or position.quantity >= 0))
+        if entry and premarket_entry_open(self.now):
+            # A sparse tape must not fill a resting entry with a post-window quote.
+            self._expirations[order.order_id] = self.now.replace(hour=7, minute=0, second=0, microsecond=0)
         order.client_order_id = f"simulation-{order.order_id}"
         return order
 
@@ -283,6 +338,8 @@ class ResearchBroker(_ReplayBroker):
         if session == "NIGHT" and quote.symbol not in self.overnight_symbols:
             return []
         partial = self.stress.partial_fraction * (self.stress.night_partial_fraction if session == "NIGHT" else 1.0)
+        if premarket_entry_open(self.now):
+            partial *= self.stress.premarket_partial_fraction
         filled = []
         for order in list(self.orders.values()):
             if order.status is not OrderStatus.OPEN or order.symbol != quote.symbol:
@@ -299,6 +356,13 @@ class ResearchBroker(_ReplayBroker):
             if depth is None or not depth.is_finite() or depth < 1:
                 continue
             quantity = min(remaining, max(1, int(remaining * partial)), int(depth))
+            fee_per_share = Decimal(str(self.stress.fee_per_share))
+            position = self.get_position(quote.symbol)
+            if order.side is OrderSide.SHORT or (order.side is OrderSide.BUY and (not position or position.quantity >= 0)):
+                affordable = int(self.get_buying_power() / (price + fee_per_share))
+                quantity = min(quantity, affordable)
+                if quantity < 1:
+                    self.cancel_order(order.order_id)
             if quantity < 1:
                 continue
             clone = replace(order, quantity=quantity, filled_quantity=0, status=OrderStatus.OPEN)
@@ -307,7 +371,7 @@ class ResearchBroker(_ReplayBroker):
             order.filled_quantity += quantity
             order.fill_price = notional / order.filled_quantity
             order.status = OrderStatus.FILLED if order.filled_quantity == order.quantity else OrderStatus.OPEN
-            fee = Decimal(str(self.stress.fee_per_share)) * quantity
+            fee = fee_per_share * quantity
             self.cash -= fee
             self.costs += fee
             self.fill_events += 1
@@ -315,15 +379,39 @@ class ResearchBroker(_ReplayBroker):
         return filled
 
 
+class _MissingEntryReport(Exception):
+    pass
+
+
+class _RecordedMonitor(MonitorLoop):
+    observed_confirmation: Callable[[str, str], Any]
+
+    def _confirm(self, symbol: str, direction: str = "bullish") -> Any:
+        return self.observed_confirmation(symbol, direction)
+
+    def _select_candidate(self, snapshots: list[MarketSnapshot], summary: LoopSummary) -> tuple[ProfiledCandidate, bool] | None:
+        try:
+            return super()._select_candidate(snapshots, summary)
+        except _MissingEntryReport:
+            # Unknown is not a failed main read authorizing a weaker pick/fallback.
+            self._confirmed_this_poll.clear()
+            self._main_review.clear()
+            return None
+
+
 def run_research_backtest(timeline: list[dict[str, Any]], config: BotConfig, directory: Path,
                           stress: ExecutionStress | None = None, *, starting_cash: float = 100000) -> dict[str, Any]:
-    from types import SimpleNamespace
+    return _run_observed_replay(timeline, premarket_strategy(config), directory, stress or ExecutionStress(),
+                                starting_cash=starting_cash)
 
+
+def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, directory: Path, stress: ExecutionStress,
+                         *, starting_cash: float, confirmation_override: Callable[[str], Any] | None = None,
+                         allow_shorts: bool | None = None) -> dict[str, Any]:
     directory.mkdir(parents=True, exist_ok=True)
     ledger = EquityPerformanceStore(directory / "execution.json", "isolated-research")
     if ledger.data["trades"] or ledger.data["active"] or ledger.data["orders"]:
         raise ValueError("research replay requires a fresh isolated directory")
-    stress = stress or ExecutionStress()
     broker = ResearchBroker(starting_cash, stress)
     ordered = []
     previous = None
@@ -331,7 +419,7 @@ def run_research_backtest(timeline: list[dict[str, Any]], config: BotConfig, dir
         when = datetime.fromisoformat(str(step["time"]))
         if when.tzinfo is None or (previous is not None and when <= previous):
             raise ValueError("research timeline must be timezone-aware and strictly chronological")
-        ordered.append((when, step))
+        ordered.append((when.astimezone(EASTERN), step))
         previous = when
     if not ordered:
         return {"trades": 0, "net_pnl": 0.0, "drawdown": 0.0, "loss_severity": 0.0,
@@ -344,15 +432,25 @@ def run_research_backtest(timeline: list[dict[str, Any]], config: BotConfig, dir
 
     def confirmation(symbol: str, direction: str = "bullish") -> Any:
         nonlocal missing
+        if confirmation_override is not None:
+            return confirmation_override(symbol)
         record = current_signals.get(symbol, {}).get(direction)
-        if not isinstance(record, dict):
+        valid = (isinstance(record, dict) and type(record.get("passed")) is bool
+                 and type(record.get("signals_present")) is int and record["signals_present"] >= 0
+                 and type(record.get("score")) in (float, int) and math.isfinite(record["score"]))
+        if valid and "asof" in record:
+            stamp = datetime.fromisoformat(record["asof"])
+            valid = stamp.tzinfo is not None and stamp <= broker.now
+        if not valid:
             missing += 1
+            if loop._tape_check:
+                raise _MissingEntryReport()
             return SimpleNamespace(passed=False, score=0.0, signals_present=0)
         return SimpleNamespace(**record)
 
-    loop = MonitorLoop(broker, config, now_provider=lambda: broker.now, allow_entries=True,
-                       performance_store=ledger, confirmation=lambda symbol: confirmation(symbol))
-    loop._confirm = confirmation
+    loop = _RecordedMonitor(broker, config, now_provider=lambda: broker.now, allow_entries=True, allow_shorts=allow_shorts,
+                            performance_store=ledger, confirmation=lambda symbol: confirmation(symbol))
+    loop.observed_confirmation = confirmation
     summary = LoopSummary()
     peak_equity = Decimal(str(starting_cash))
     drawdown = Decimal("0")
@@ -410,6 +508,8 @@ def run_research_backtest(timeline: list[dict[str, Any]], config: BotConfig, dir
         night = equity_order_session(when) == "NIGHT"
         spread_multiplier = Decimal(str(stress.spread_multiplier)) * (
             Decimal(str(stress.night_spread_multiplier)) if night else Decimal("1"))
+        if premarket_entry_open(when):
+            spread_multiplier *= Decimal(str(stress.premarket_spread_multiplier))
         for raw in step.get("quotes", []):
             quote = _quote_from(raw)
             midpoint = (quote.bid + quote.ask) / 2
@@ -419,9 +519,9 @@ def run_research_backtest(timeline: list[dict[str, Any]], config: BotConfig, dir
             broker.process_quote(quote)
         quote_map = {quote.symbol: quote for quote in quotes}
         snapshots = [replace(snapshot, bid=float(quote_map[snapshot.symbol].bid), ask=float(quote_map[snapshot.symbol].ask))
-                     for snapshot in (_snapshot_from(raw) for raw in step.get("snapshots", [])) if snapshot.symbol in quote_map]
+                     for snapshot in (_snapshot_from(raw) for raw in step.get("snapshots", []))
+                     if snapshot.symbol in quote_map and not broker.outage]
         loop.snapshot_provider = lambda: snapshots
-        loop._peak_confirmation_cache.clear()
         loop.run_once(summary)
         for event in summary.events[seen_events:]:
             if event.kind == "entry":

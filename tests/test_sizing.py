@@ -37,7 +37,7 @@ def test_entry_scan_is_blocked_without_spendable_buying_power(monkeypatch, buyin
     loop = MonitorLoop(broker, BotConfig(account_price_priority=True))
     monkeypatch.setattr(loop, "_market_open", lambda: True)
     monkeypatch.setattr(loop, "_in_entry_cooldown", lambda: False)
-    monkeypatch.setattr(loop, "_gather_snapshots", lambda: pytest.fail("must not scan without buying power"))
+    monkeypatch.setattr(loop, "_gather_snapshots", lambda *args: pytest.fail("must not scan without buying power"))
     summary = LoopSummary()
     loop._maybe_enter(summary)
     assert summary.events[-1].kind == "sizing_blocked"
@@ -53,12 +53,14 @@ def test_buying_power_is_refreshed_before_each_candidate_scan(monkeypatch):
     loop = MonitorLoop(broker, BotConfig(account_price_priority=True))
     monkeypatch.setattr(loop, "_market_open", lambda: True)
     monkeypatch.setattr(loop, "_in_entry_cooldown", lambda: False)
-    monkeypatch.setattr(loop, "_gather_snapshots", lambda: [])
+    budgets = []
+    monkeypatch.setattr(loop, "_gather_snapshots", lambda power: budgets.append(power) or [])
     summary = LoopSummary()
     loop._maybe_enter(summary)
     loop._maybe_enter(summary)
     assert "$1,000,000.00" in summary.events[0].detail
     assert "$500.00" in summary.events[1].detail
+    assert budgets == [1000000, 500]
 
 
 def test_pct_mode_deploys_fraction_of_account() -> None:
@@ -68,6 +70,32 @@ def test_pct_mode_deploys_fraction_of_account() -> None:
     # Full account at $2.00 with the 2% market-order headroom = 49,000 shares.
     assert plan.quantity == 49_000
     assert plan.risk_usd == Decimal("9800.00")
+
+
+def test_short_limit_discount_cannot_make_an_unaffordable_share_eligible(tmp_path):
+    from datetime import datetime
+    from god_help_tradebot import MonitorLoop, PaperBroker
+    from god_help_tradebot.monitor import LoopSummary
+    from god_help_tradebot.paper import OrderSide, OrderType, Quote
+    from god_help_tradebot.schedule import EASTERN
+    from god_help_tradebot.state import EquityPerformanceStore
+
+    broker = PaperBroker(100)
+    power = [Decimal("99.60")]
+    broker.get_buying_power = lambda: power[0]
+    broker.last_quotes["TEST"] = Quote("TEST", Decimal("99.98"), Decimal("100"), Decimal("100"))
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True, full_account_allocation=True, allow_shorts=True),
+                       now_provider=lambda: datetime(2026, 12, 3, 5, tzinfo=EASTERN),
+                       performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"))
+    def submit():
+        return loop._submit_execution_order("TEST", OrderSide.SHORT, 1, OrderType.LIMIT, LoopSummary(),
+                                            trading_session="ALL", limit_price=99.48, entry=True)
+
+    with pytest.raises(ValueError, match="cannot fund another whole share"):
+        submit()
+    assert not broker.orders
+    power[0] = Decimal("100")
+    assert submit().quantity == 1
 
 
 def test_pct_mode_half_account() -> None:

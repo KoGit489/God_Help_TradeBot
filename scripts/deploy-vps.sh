@@ -52,6 +52,14 @@ cp -p equity_performance.json "$release/"
 for file in bot_state.json bot_config.json study_state.json exchange_calendar.json; do
   if [[ -f $file ]]; then cp -p "$file" "$release/"; fi
 done
+if [[ ${TRADEBOT_ARCHIVE_LOGS:-0} == 1 ]]; then
+  mkdir "$release/logs"
+  for log in bot.log trade_accuracy.log main_peak.log fallback_peak.log top_mover.log top3_mover.log; do
+    for file in "$log" "$log.1" "$log.2" "$log.3"; do
+      if [[ -f $file && ! -L $file ]]; then mv -- "$file" "$release/logs/"; fi
+    done
+  done
+fi
 git merge --ff-only "$rev"
 "$py" -m pip install --no-deps --force-reinstall "${wheels[0]}"
 .venv/bin/god-help-tradebot --help >/dev/null

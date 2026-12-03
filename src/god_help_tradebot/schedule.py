@@ -65,24 +65,17 @@ def trading_period_start(day: date) -> datetime:
     return datetime.combine(day, time(4), EASTERN)
 
 
+def premarket_entry_open(now: datetime) -> bool:
+    now = now.astimezone(EASTERN)
+    return time(4) <= now.time() < time(7) and get_trading_session(now.date()) is not None
+
+
 def last_trading_minute(day: date) -> datetime | None:
     """Final 04:00-20:00 tradable minute of a market day (shorts and non-overnight longs)."""
     session = get_trading_session(day)
     if session is None:
         return None
     return datetime.combine(day, extended_close(session), EASTERN) - timedelta(minutes=1)
-
-
-def period_deadline(day: date, overnight_hold: bool = False) -> datetime | None:
-    """Backup liquidation minute for a position opened in `day`'s trading period.
-
-    Overnight-eligible longs may hold through the overnight session until 03:59
-    the next morning; shorts and other longs keep the 19:59 (16:59 early-close)
-    deadline.
-    """
-    if overnight_hold and overnight_follows(day):
-        return datetime.combine(day + timedelta(days=1), time(3, 59), EASTERN)
-    return last_trading_minute(day)
 
 
 @dataclass(frozen=True)

@@ -7,24 +7,24 @@ import math
 import os
 import tempfile
 from dataclasses import asdict, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .backtest import ExecutionStress, load_timeline, run_research_backtest
-from .config import BotConfig
+from .backtest import ExecutionStress, load_timeline, merge_observations, run_research_backtest
+from .config import BotConfig, premarket_strategy
+from .schedule import EASTERN, premarket_entry_open
 
 
 BOUNDS = {"max_limit_slippage_percent": (0.1, 0.5), "entry_chase_polls": (1, 4), "exit_chase_polls": (1, 4)}
 MINIMUMS = {"training": 100, "validation": 50, "holdout": 30, "shadow": 30}
-EXECUTION_RULES = "eastern-0400-0400-overnight-buy-only-half-profit-reserve-v3"
-# Every promotion must survive each scenario. The last models the 20:00-04:00
-# overnight session: wider spreads, thin partial fills, and no borrow (no shorts).
+EXECUTION_RULES = "premarket-0400-0700-directional-full-bp-stop10-peak-before-exit-no-flatten-v4"
+# Every promotion must survive each scenario, including thin premarket books.
 STRESS_SCENARIOS = (
     ExecutionStress(spread_multiplier=2, slippage_bps=10),
     ExecutionStress(partial_fraction=0.5, reject_every=7),
     ExecutionStress(outage_every=5, disable_borrow=True),
-    ExecutionStress(night_spread_multiplier=3, night_partial_fraction=0.25, slippage_bps=10),
+    ExecutionStress(premarket_spread_multiplier=3, premarket_partial_fraction=0.25, slippage_bps=10),
 )
 POLICY = {"version": 1, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
           "minimum_trades": MINIMUMS, "requires_positive_net_pnl": True, "no_worse_drawdown": True,
@@ -55,29 +55,24 @@ def fixed_fingerprint(config: BotConfig) -> str:
     return hashlib.sha256(json.dumps(fixed, sort_keys=True).encode()).hexdigest()
 
 
+def _candidate_version(parameters: dict[str, Any], dataset: str, fixed: str) -> str:
+    identity = [EXECUTION_RULES, fixed, dataset, parameters]
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _entry_days(steps: list[dict[str, Any]]) -> list[date]:
+    stamps = (datetime.fromisoformat(step["time"]).astimezone(EASTERN) for step in steps if step.get("snapshots"))
+    return sorted({stamp.date() for stamp in stamps if premarket_entry_open(stamp)})
+
+
+def _day(step: dict[str, Any]) -> str:
+    return datetime.fromisoformat(step["time"]).astimezone(EASTERN).date().isoformat()
+
+
 def merge_steps(paths: list[Path], *, now: datetime, max_bytes: int = 128_000_000) -> list[dict[str, Any]]:
     if sum(path.stat().st_size for path in paths) > max_bytes:
         raise ValueError("dataset exceeds bounded replay memory budget; partition it before research")
-    grouped: dict[datetime, dict[str, Any]] = {}
-    for path in paths:
-        for step in load_timeline(path):
-            stamp = datetime.fromisoformat(str(step["time"]))
-            if stamp.tzinfo is None or stamp > now:
-                raise ValueError("naive or future historical timestamp")
-            merged = grouped.setdefault(stamp, {"time": stamp.isoformat(), "snapshots": [], "quotes": [], "confirmations": {}, "shortable": {}, "overnight": {}, "corporate_actions": [], "halted": []})
-            for name in ("snapshots", "quotes"):
-                by_symbol = {item["symbol"]: item for item in merged[name]}
-                by_symbol.update({item["symbol"]: item for item in step.get(name, [])})
-                merged[name] = list(by_symbol.values())
-            for symbol, reports in step.get("confirmations", {}).items():
-                merged["confirmations"].setdefault(symbol, {}).update(reports)
-            merged["shortable"].update(step.get("shortable", {}))
-            merged["overnight"].update(step.get("overnight", {}))
-            merged["halted"] = sorted(set(merged["halted"]) | set(step.get("halted", [])))
-            for action in step.get("corporate_actions", []):
-                if action not in merged["corporate_actions"]:
-                    merged["corporate_actions"].append(action)
-    return [grouped[stamp] for stamp in sorted(grouped)]
+    return merge_observations((step for path in paths for step in load_timeline(path)), now=now)
 
 
 def audit_dataset(directory: Path, now: datetime, config: BotConfig) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -99,7 +94,9 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig) -> tuple[di
     augmented = archive.overlay_steps(steps, directory.parent / "webull" / "reconstructed-features.jsonl")
     if not steps:
         reasons.append("no historical timeline")
-    days = sorted({datetime.fromisoformat(step["time"]).date() for step in steps})
+    days = _entry_days(steps)
+    if not days:
+        reasons.append("no premarket entry observations")
     maximum_available = manifest.get("coverage_mode") == "maximum_available"
     coverage_sufficient = False
     if maximum_available:
@@ -123,8 +120,11 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig) -> tuple[di
     signal_counts = {name: 0 for name in ("capital_flow", "analysts", "news", "patterns", "orderflow")}
     fields = {"capital_flow": "large_flow_ratio", "analysts": "analyst_buy_ratio", "news": "news_article_count", "patterns": "pattern_score", "orderflow": "orderflow_score"}
     executable_quotes = 0
+    borrow_observed = False
     for step in steps:
-        when = datetime.fromisoformat(step["time"])
+        when = datetime.fromisoformat(step["time"]).astimezone(EASTERN)
+        entry_window = premarket_entry_open(when)
+        borrow_observed |= entry_window and bool(step["shortable"])
         for snapshot in step["snapshots"]:
             if snapshot["symbol"] not in symbols:
                 reasons.append("historical candidate absent from point-in-time universe")
@@ -140,7 +140,7 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig) -> tuple[di
                 reasons.append("invalid quote prices")
             elif all(math.isfinite(size) and size >= 1 for size in
                      (float(quote.get(key) or 0) for key in ("bid_volume", "ask_volume"))):
-                executable_quotes += 1
+                executable_quotes += int(entry_window)
         for reports in step["confirmations"].values():
             for report in reports.values():
                 if not report.get("asof"):
@@ -152,12 +152,12 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig) -> tuple[di
                 if not isinstance(report.get("signals_present"), int) or not isinstance(report.get("passed"), bool) or not math.isfinite(float(report.get("score", float("nan")))):
                     reasons.append("invalid historical confirmation")
                 for group, field in fields.items():
-                    signal_counts[group] += int(report.get(field) is not None and (field != "news_article_count" or report[field] > 0))
+                    signal_counts[group] += int(entry_window and report.get(field) is not None and (field != "news_article_count" or report[field] > 0))
     if not executable_quotes:
         reasons.append("executable quote-depth data unavailable")
     if not all(signal_counts.values()):
         reasons.append("one or more historical signal groups unavailable; never fabricated")
-    if config.allow_shorts and not any(step["shortable"] for step in steps):
+    if config.allow_shorts and not borrow_observed:
         reasons.append("point-in-time borrow availability unavailable")
     fingerprint = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode())
     for path in paths:
@@ -178,7 +178,8 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig) -> tuple[di
 def acceptable(baseline: dict[str, Any], candidate: dict[str, Any], minimum: int, *, improvement: bool = True) -> bool:
     keys = ("net_pnl", "drawdown", "loss_severity")
     if any(not isinstance(result, dict) or any(not math.isfinite(float(result.get(key, float("nan")))) for key in keys)
-           or result.get("errors") or result.get("open_exposure") or result.get("trades", 0) < minimum for result in (baseline, candidate)):
+           or result.get("errors") or result.get("missing_signals") or result.get("open_exposure")
+           or result.get("trades", 0) < minimum for result in (baseline, candidate)):
         return False
     return candidate["net_pnl"] > 0 and (candidate["net_pnl"] > baseline["net_pnl"] if improvement else candidate["net_pnl"] >= baseline["net_pnl"]) and candidate["drawdown"] <= baseline["drawdown"] and candidate["loss_severity"] <= baseline["loss_severity"]
 
@@ -196,7 +197,10 @@ class ResearchPipeline:
     def initialize(self, config: BotConfig) -> None:
         if not (self.root / "policy.json").exists():
             write_json(self.root / "policy.json", POLICY)
-        if not (self.root / "baseline.json").exists():
+        config = premarket_strategy(config)
+        previous = read_json(self.root / "baseline.json")
+        # Preserve frozen execution knobs, not stale strategy parameters.
+        if previous is None or fixed_fingerprint(BotConfig(**previous)) != fixed_fingerprint(config):
             write_json(self.root / "baseline.json", asdict(config))
 
     def evaluate(self, steps: list[dict[str, Any]], config: BotConfig, stress: ExecutionStress | None = None) -> dict[str, Any]:
@@ -226,13 +230,17 @@ class ResearchPipeline:
             lock.unlink(missing_ok=True)
 
     def _run(self, now: datetime) -> dict[str, Any]:
-        config = BotConfig(**read_json(self.root / "baseline.json"))
-        state = read_json(self.root / "state.json", {"version": 1, "experiments": []})
-        if state.get("candidate") and state.get("execution_rules") != EXECUTION_RULES:
-            write_json(self.root / "reports" / f"{state['candidate']['version']}-previous-rules.json", state)
+        config = premarket_strategy(BotConfig(**read_json(self.root / "baseline.json")))
+        state = read_json(self.root / "state.json")
+        if state is None:
+            state = {"version": 1, "experiments": []}
+        elif state.get("execution_rules") != EXECUTION_RULES or state.get("fixed_fingerprint") != fixed_fingerprint(config):
+            previous = (state.get("candidate") or {}).get("version", "unselected")
+            write_json(self.root / "reports" / f"{previous}-previous-rules.json", state)
             state = {"version": 1, "experiments": state["experiments"],
-                     "prior_holdout_end": state.get("tested_through")}
+                     "prior_holdout_end": state.get("tested_through") or state.get("prior_holdout_end")}
         state["execution_rules"] = EXECUTION_RULES
+        state["fixed_fingerprint"] = fixed_fingerprint(config)
         if read_json(self.root / "policy.json") != POLICY:
             return self.save(state, "blocked_policy", reason="approved execution bounds/gates do not match")
         from .historical_inputs import HistoricalInputArchive
@@ -250,28 +258,29 @@ class ResearchPipeline:
                 return self.save(state, "blocked_dataset_changed", reason="freeze dataset through holdout/shadow validation; new experiments need new holdout data")
             write_json(self.root / "reports" / f"{selected['version']}.json", state)
             previous_holdout = state["tested_through"]
-            config = BotConfig(**read_json(self.root / "active-baseline.json", asdict(config)))
+            config = premarket_strategy(BotConfig(**read_json(self.root / "active-baseline.json", asdict(config))))
             write_json(self.root / "baseline.json", asdict(config))
             state = {"version": 1, "experiments": state["experiments"], "audit": audit, "prior_holdout_end": previous_holdout,
-                     "execution_rules": EXECUTION_RULES}
+                     "execution_rules": EXECUTION_RULES, "fixed_fingerprint": fixed_fingerprint(config)}
             selected = None
         elif selected and state["status"].startswith("blocked_") and state.get("stage"):
             state["status"] = state["stage"]
         if selected is None:
             if audit["dataset_id"] in state["experiments"]:
                 return self.save(state, "blocked_repeated_holdout")
-            days = sorted({datetime.fromisoformat(step["time"]).date() for step in steps})
+            days = _entry_days(steps)
             holdout_day = days[int(len(days) * 0.8)]
             if state.get("prior_holdout_end"):
                 fresh = [day for day in days if day.isoformat() > state["prior_holdout_end"]]
                 if not fresh:
                     return self.save(state, "blocked_new_holdout")
                 holdout_day = fresh[0]
-            development = [step for step in steps if datetime.fromisoformat(step["time"]).date() < holdout_day]
-            holdout = [step for step in steps if datetime.fromisoformat(step["time"]).date() >= holdout_day]
-            development_days = sorted({datetime.fromisoformat(step["time"]).date() for step in development})
+            development = [step for step in steps if _day(step) < holdout_day.isoformat()]
+            development_days = _entry_days(development)
+            if len(development_days) < 2:
+                return self.save(state, "blocked_data", reason="insufficient premarket development dates")
             validation_start = development_days[int(len(development_days) * 0.6)]
-            training = [step for step in development if datetime.fromisoformat(step["time"]).date() < validation_start]
+            training = [step for step in development if _day(step) < validation_start.isoformat()]
             state["benchmark"] = self.evaluate(steps, config)
             baseline_training = self.evaluate(training, config)
             candidates = []
@@ -289,8 +298,7 @@ class ResearchPipeline:
                 return self.save(state, "no_supported_refinement")
             _, parameters, training_result = max(candidates, key=lambda item: item[0])
             selected = {"parameters": parameters, "selected_at": now.isoformat(), "dataset_fingerprint": audit["fingerprint"],
-                        "version": hashlib.sha256(json.dumps(parameters, sort_keys=True).encode() + audit["fingerprint"].encode()
-                                                  + EXECUTION_RULES.encode()).hexdigest()[:16],
+                        "version": _candidate_version(parameters, audit["fingerprint"], fixed_fingerprint(config)),
                         "training": training_result, "holdout_start": str(holdout_day), "validation_start": str(validation_start)}
             state["candidate"] = selected
             state["tested_through"] = audit["last_day"]
@@ -325,12 +333,13 @@ class ResearchPipeline:
     def validate_candidate(self, state: dict[str, Any], steps: list[dict[str, Any]], config: BotConfig) -> bool:
         selected = state["candidate"]
         candidate_config = replace(config, **selected["parameters"])
-        validation_steps = [step for step in steps if selected["validation_start"] <= datetime.fromisoformat(step["time"]).date().isoformat() < selected["holdout_start"]]
-        validation_days = sorted({datetime.fromisoformat(step["time"]).date() for step in validation_steps})
+        validation_steps = [step for step in steps if selected["validation_start"] <= _day(step) < selected["holdout_start"]]
+        validation_days = _entry_days(validation_steps)
         state.setdefault("walk_forward", [])
         for index in range(len(state["walk_forward"]), 3):
-            selected_days = set(validation_days[index * len(validation_days) // 3:(index + 1) * len(validation_days) // 3])
-            fold = [step for step in validation_steps if datetime.fromisoformat(step["time"]).date() in selected_days]
+            start = validation_days[index * len(validation_days) // 3].isoformat()
+            end = selected["holdout_start"] if index == 2 else validation_days[(index + 1) * len(validation_days) // 3].isoformat()
+            fold = [step for step in validation_steps if start <= _day(step) < end]
             base = self.evaluate(fold, config)
             candidate = self.evaluate(fold, candidate_config)
             state["walk_forward"].append({"baseline": base, "candidate": candidate})
@@ -339,10 +348,10 @@ class ResearchPipeline:
                 self.save(state, "rejected_validation")
                 return False
             self.save(state, "validating_walk_forward")
-        holdout = [step for step in steps if datetime.fromisoformat(step["time"]).date().isoformat() >= selected["holdout_start"]]
+        holdout = [step for step in steps if _day(step) >= selected["holdout_start"]]
         self.save(state, "validating_holdout")
         if "holdout" not in state:
-            state["tested_through"] = max(datetime.fromisoformat(step["time"]).date().isoformat() for step in holdout)
+            state["tested_through"] = max(_day(step) for step in holdout)
             state["experiments"].append(state["audit"]["dataset_id"])
             state["holdout"] = {"baseline": self.evaluate(holdout, config), "candidate": self.evaluate(holdout, candidate_config)}
             self.save(state, "validating_holdout")
@@ -371,15 +380,16 @@ def valid_promotion(promotion: Any) -> bool:
         minimum_days = 90 if audit.get("coverage_mode") == "maximum_available" else 1000
         if audit["ready"] is not True or audit["trading_days"] < minimum_days or audit.get("coverage_sufficient", minimum_days == 1000) is not True:
             return False
-        expected = hashlib.sha256(json.dumps(promotion["parameters"], sort_keys=True).encode()
-                                  + evidence["audit"]["fingerprint"].encode() + EXECUTION_RULES.encode()).hexdigest()[:16]
+        expected = _candidate_version(promotion["parameters"], audit["fingerprint"], promotion["fixed_fingerprint"])
         if promotion["version"] != expected or not acceptable(**promotion["training"], minimum=MINIMUMS["training"]):
             return False
         if len(evidence["walk_forward"]) != 3 or not all(acceptable(**fold, minimum=MINIMUMS["validation"]) for fold in evidence["walk_forward"]):
             return False
         if not acceptable(**evidence["holdout"], minimum=MINIMUMS["holdout"]):
             return False
-        if len(evidence["stress"]) != len(STRESS_SCENARIOS) or not all(acceptable(item["baseline"], item["candidate"], 1, improvement=False) for item in evidence["stress"]):
+        if (len(evidence["stress"]) != len(STRESS_SCENARIOS)
+                or not all(item.get("scenario") == asdict(scenario) and acceptable(item["baseline"], item["candidate"], 1, improvement=False)
+                           for item, scenario in zip(evidence["stress"], STRESS_SCENARIOS))):
             return False
         shadow = evidence["shadow"]
         actual_pairs = len(set(shadow["baseline"].get("trade_keys", [])) & set(shadow["candidate"].get("trade_keys", [])))
@@ -408,6 +418,7 @@ class ResearchWorker:
         if self.last_launch and clock - self.last_launch < 3600:
             return
         self.last_launch = clock
+        config = premarket_strategy(config)
         pipeline = ResearchPipeline(self.root, self.data)
         pipeline.initialize(config)
         write_json(self.root / "active-baseline.json", asdict(config))
@@ -440,6 +451,7 @@ class ExecutionController:
         import time
 
         from .monitor import LoopEvent
+        from .topmovers import STUDY_VERSION, study_fingerprint
 
         clock = time.monotonic()
         if self._mover_sync_at is not None and clock - self._mover_sync_at < 600:
@@ -449,7 +461,9 @@ class ExecutionController:
         if ledger is None or not loop.config.daily_peak_mode:
             return
         study = read_json(self.root / "top-mover-study.json")
-        recommended = study.get("recommended") if isinstance(study, dict) and study.get("version") == 1 else None
+        config = getattr(loop, "_base_config", loop.config)
+        recommended = (study.get("recommended") if isinstance(study, dict) and study.get("version") == STUDY_VERSION
+                       and study.get("fingerprint") == study_fingerprint(config) else None)
         if not isinstance(recommended, dict):
             return
         best = next((item for item in study.get("combos", []) if isinstance(item, dict)
@@ -471,6 +485,11 @@ class ExecutionController:
         refinements = loop.performance_store.data["execution_refinements"]
         active = refinements["active"]
         if active is not None:
+            if active.get("fixed_fingerprint") != fixed_fingerprint(loop._base_config):
+                refinements["history"].append({"action": "obsolete_strategy", "version": active["version"], "at": loop._now().isoformat()})
+                refinements["active"] = None
+                loop.performance_store.save()
+                return
             if not valid_parameters(active["parameters"]):
                 raise ValueError("invalid persisted execution refinement")
             loop._base_config = replace(loop._base_config, **active["parameters"])
@@ -521,6 +540,7 @@ class ExecutionController:
             loop.broker.assert_no_remote_open_orders()
         previous = {key: getattr(loop._base_config, key) for key in BOUNDS}
         refinements["active"] = {"version": promotion["version"], "parameters": promotion["parameters"], "previous": previous,
+                                  "fixed_fingerprint": promotion["fixed_fingerprint"],
                                   "through_trade": len(ledger.data["trades"]), "baseline_drawdown": promotion["evidence"]["shadow"]["baseline"]["closed_drawdown"]}
         refinements["history"].append({"action": "promotion", "version": promotion["version"], "at": loop._now().isoformat(),
                                        "parameters": promotion["parameters"], "previous": previous})
@@ -549,8 +569,7 @@ def main() -> None:
         resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
     pipeline = ResearchPipeline(args.root, args.data)
     from .botconfig import load_bot_config
-    default_config = replace(load_bot_config(), daily_peak_mode=True, highest_score_priority=True, full_account_allocation=True, research_enabled=True)
-    config = BotConfig(**read_json(pipeline.root / "baseline.json", asdict(default_config)))
+    config = premarket_strategy(BotConfig(**read_json(pipeline.root / "active-baseline.json", asdict(load_bot_config()))))
     pipeline.initialize(config)
     if not args.audit:
         try:

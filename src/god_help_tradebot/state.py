@@ -12,14 +12,14 @@ import os
 import uuid
 from dataclasses import replace
 from datetime import datetime
-from decimal import ROUND_FLOOR, Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 from .config import BotConfig
 from .monitor import ExitPlan
 from .paper import PaperOrder, Position
-from .schedule import EASTERN, get_trading_session, trading_period_day
+from .schedule import EASTERN, get_trading_session
 
 DEFAULT_STATE_FILE = Path("bot_state.json")
 
@@ -49,6 +49,7 @@ class StateStore:
                     "short" if Decimal(str(record["target_price"])) < Decimal(str(record["stop_price"])) else "long",
                 ),
                 liquidation_requested=bool(record.get("liquidation_requested", False)),
+                exit_trigger=record.get("exit_trigger"),
                 favorable_extreme=Decimal(record["favorable_extreme"]) if record.get("favorable_extreme") else None,
                 last_sample_price=Decimal(record["last_sample_price"]) if record.get("last_sample_price") else None,
                 last_sample_time=record.get("last_sample_time"),
@@ -69,6 +70,7 @@ class StateStore:
                     "stop_price": str(plan.stop_price),
                     "direction": plan.direction,
                     "liquidation_requested": plan.liquidation_requested,
+                    "exit_trigger": plan.exit_trigger,
                     "favorable_extreme": str(plan.favorable_extreme) if plan.favorable_extreme else None,
                     "last_sample_price": str(plan.last_sample_price) if plan.last_sample_price else None,
                     "last_sample_time": plan.last_sample_time,
@@ -265,21 +267,29 @@ class EquityPerformanceStore:
         return order.client_order_id or str(order.order_id)
 
     def start_daily_reviews(self, now: datetime) -> None:
-        if self.data["daily_reviews"] is not None:
+        previous = self.data["daily_reviews"]
+        if previous is not None and previous.get("strategy") == "premarket-v1":
             return
         self.data["review_archives"].append({
             "archived_at": now.isoformat(), "reviews": self.data["reviews"],
             "fallback_reviews": self.data["fallback_reviews"], "adaptive": self.data["adaptive"],
             "take_profit_sessions": self.data["take_profit_sessions"],
+            "daily_reviews": previous, "top_movers": self.data["top_movers"],
+            "profit_reserve_usd": self.data["profit_reserve_usd"],
+            "execution_refinement": self.data["execution_refinements"]["active"],
             "paused": self.data["paused"], "pause_reason": self.data.get("pause_reason"),
         })
         self.data["daily_reviews"] = {
+            "strategy": "premarket-v1",
             "started_at": now.isoformat(), "trade_offset": len(self.data["trades"]),
             "main": [], "fallback": [], "peak_results": {},
         }
         self.data["reviews"] = []
         self.data["fallback_reviews"] = []
         self.data["adaptive"] = {}
+        self.data["top_movers"] = None
+        self.data["profit_reserve_usd"] = "0.00"
+        self.data["execution_refinements"]["active"] = None
         self.data["take_profit_sessions"] = {}
         self.data["reviewed_count"] = len(self.data["trades"])
         if self.data.get("pause_reason") == "Four-of-five trade target missed at all tightening limits":
@@ -356,6 +366,8 @@ class EquityPerformanceStore:
                     trade["overnight_hold"] = True
                 if self.data["daily_reviews"] is not None:
                     trade["daily_peak"] = True
+                    if "strategy" in self.data["daily_reviews"]:
+                        trade["strategy"] = self.data["daily_reviews"]["strategy"]
                 self.data["active"][order.symbol] = trade
             trade["entry_quantity"] += delta
             trade["entry_notional"] = str(Decimal(trade["entry_notional"]) + incremental)
@@ -370,6 +382,7 @@ class EquityPerformanceStore:
                 return
             trade["exit_quantity"] += delta
             trade["exit_notional"] = str(Decimal(trade["exit_notional"]) + incremental)
+            trade["last_exit_fill_at"] = now.isoformat()
         self.data["fills"][key] = {"quantity": quantity, "notional": str(notional)}
         if order.status.value != "OPEN":
             self.data["orders"].pop(key, None)
@@ -398,14 +411,6 @@ class EquityPerformanceStore:
                       "exit_average_price": str(Decimal(trade["exit_notional"]) / trade["exit_quantity"]),
                       "outcome": "win" if pnl > 0 else "loss" if pnl < 0 else "flat"}
             self.data["trades"].append(record)
-            if pnl > 0 and self.data["daily_reviews"] is not None:
-                # Half of every realized profit stays untouched: it is withheld from
-                # buying power for all later entries and never spent on losses.
-                added = (pnl / 2).quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
-                reserve = Decimal(str(self.data["profit_reserve_usd"])) + added
-                self.data["profit_reserve_usd"] = str(reserve.quantize(Decimal("0.01")))
-                record["reserve_added_usd"] = str(added)
-                record["profit_reserve_usd"] = self.data["profit_reserve_usd"]
             if pnl < 0:
                 record["loss_refinement"] = self._refine_after_loss(record, now, config, min_confirmation)
             completed.append(record)
@@ -471,19 +476,22 @@ class EquityPerformanceStore:
         daily = self.data["daily_reviews"]
         if daily is None or not trade.get("daily_peak") or trade["trade_id"] in daily["peak_results"]:
             return []
-        closed = datetime.fromisoformat(trade["closed_at"]).astimezone(EASTERN)
-        if trading_period_day(now) <= trading_period_day(closed):
+        opened = datetime.fromisoformat(trade["opened_at"]).astimezone(EASTERN)
+        closed = datetime.fromisoformat(trade.get("last_exit_fill_at", trade["closed_at"])).astimezone(EASTERN)
+        session = get_trading_session(opened.date())
+        if session is None or now.astimezone(EASTERN) < session.market_close:
             return []
         if any(not value.is_finite() or value <= 0 for value in (high, low)) or low > high:
             return []
         exit_price = Decimal(trade["exit_average_price"])
-        if not low <= exit_price <= high:
+        on_time = closed < session.exit_time
+        if on_time and not low <= exit_price <= high:
             return []
         extreme = low if trade["direction"] == "short" else high
         distance = abs(exit_price - extreme) / extreme * 100
         strategy = "fallback" if trade.get("fallback") else "main"
         daily["peak_results"][trade["trade_id"]] = {
-            "strategy": strategy, "win": distance <= Decimal(str(tolerance)),
+            "strategy": strategy, "win": on_time and distance <= Decimal(str(tolerance)), "on_time": on_time,
             "high": str(high), "low": str(low), "exit_price": str(exit_price),
             "distance_percent": str(distance), "graded_at": now.isoformat(),
         }
@@ -522,6 +530,8 @@ class EquityPerformanceStore:
         reference = capturable_day(now) or now.astimezone(EASTERN).date()
         trades = self.data["trades"]
         offset = next((index for index, trade in enumerate(trades) if trade_day(trade) >= reference), len(trades))
+        if self.data["daily_reviews"] is not None:
+            offset = max(offset, self.data["daily_reviews"]["trade_offset"])
         section = {"started_at": now.isoformat(), "trade_offset": offset, "results": {},
                    "list": [], "top3": [], "research_floor": {"list": 0, "top3": 0}, "floor_history": []}
         self.data["top_movers"] = section

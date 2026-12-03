@@ -205,7 +205,7 @@ def test_core_screener_price_fallback_skips_live_quote_request():
 
 
 @pytest.mark.parametrize("profile,side", [("momentum", OrderSide.BUY), ("loser", OrderSide.SHORT)])
-def test_core_screener_estimate_reaches_full_allocation_market_order(tmp_path, profile, side):
+def test_core_screener_estimate_cannot_authorize_premarket_strategy_entry(tmp_path, profile, side):
     broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
     broker.session = None
     broker.get_latest_quote = lambda symbol: None
@@ -222,10 +222,7 @@ def test_core_screener_estimate_reaches_full_allocation_market_order(tmp_path, p
     summary = LoopSummary()
     loop._enter((ProfiledCandidate(RankedCandidate(snapshot, 1.0), profile), False), summary)
 
-    order, = summary.entries
-    assert (order.side, order.order_type, order.quantity) == (side, OrderType.MARKET, 98)
-    assert order.limit_price is None
-    assert loop._entry_quote is None
+    assert not summary.entries and not paper.orders
 
 
 def test_expired_screener_cache_cannot_authorize_quote_fallback():
@@ -241,7 +238,7 @@ def test_expired_screener_cache_cannot_authorize_quote_fallback():
     assert summary.events[-1].kind == "quote_rejected"
 
 
-def test_short_market_rejection_cannot_turn_screen_price_into_limit(tmp_path):
+def test_premarket_short_cannot_turn_screen_price_into_limit(tmp_path):
     broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
     broker.session = None
     broker.get_latest_quote = lambda symbol: None
@@ -254,16 +251,16 @@ def test_short_market_rejection_cannot_turn_screen_price_into_limit(tmp_path):
 
     broker.submit_order = reject_market
     loop = MonitorLoop(broker, BotConfig(full_account_allocation=True, daily_peak_mode=True),
-                       allow_shorts=True, now_provider=_open_market_now,
+                       allow_shorts=True, now_provider=lambda: _open_market_now().replace(hour=5),
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"))
     snapshot = replace(_snapshot("TEST", 10, 9, 11), bid=10, ask=10, live_quote_available=False)
     loop._discovery_cache = [snapshot]
     loop._discovery_at = monotonic()
     summary = LoopSummary()
     loop._enter((ProfiledCandidate(RankedCandidate(snapshot, 1.0), "loser"), False), summary)
-    assert attempts == [OrderType.MARKET]
+    assert attempts == []
     assert not summary.entries
-    assert summary.events[-1].kind == "entry_quote_wait"
+    assert summary.events[-1].kind == "quote_rejected"
 
 
 def test_valid_but_wide_live_quote_remains_rejected():

@@ -100,16 +100,21 @@ def test_backtest_no_trades_when_nothing_qualifies(tmp_path) -> None:
 
 def test_full_allocation_backtest_counts_chunks_as_one_trade(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    timeline = _timeline_winning_long()
-    # Give the market headroom and the last whole-share order time to fill.
-    for step in timeline[:4]:
-        step["quotes"] = [_quote("GOW", 3, 3, 3)]
-    config = BotConfig(daily_peak_mode=True, full_account_allocation=True, allow_fallback=False)
-    for second in (0, 5):
-        timeline.append({"time": f"2026-10-07T19:59:{second:02d}-04:00",
-                         "quotes": [_quote("GOW", 4, 4, 4)]})
-    result = run_backtest(timeline, config, starting_cash=300)
+    timeline = []
+    for index, price in enumerate((3,) * 8 + (4, 3.95, 3.90, 3.90, 3.90)):
+        stamp = f"2026-10-07T04:{index:02d}:00-04:00"
+        timeline.append({"time": stamp, "quotes": [{**_quote("GOW", price, price, price),
+                                                    "ask_volume": 1000, "bid_volume": 1000}],
+                         "snapshots": [_snap("GOW", 3, 2.8, 3.2)] if index < 8 else []})
+        timeline.append({"time": stamp, "confirmations": {"GOW": {side: {"passed": True, "score": .9, "signals_present": 3}
+                                                                 for side in ("bullish", "bearish")}}})
+    result = run_backtest(timeline, starting_cash=300)
     assert result.total_trades == result.wins == 1
     assert result.trades[0].quantity == 100
-    assert result.realized_pnl == 100
+    assert result.realized_pnl == 90
+    assert not result.open_exposure
+    for step in timeline:
+        for quote in step.get("quotes", []):
+            del quote["ask_volume"]
+    assert run_backtest(timeline, starting_cash=300).total_trades == 0
     assert not list(tmp_path.iterdir())
