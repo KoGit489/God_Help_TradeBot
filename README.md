@@ -5,11 +5,15 @@ Private workspace for a Webull trading bot; test and validate before live tradin
 ## Current status
 
 The installed sandbox strategy enters one ticker per day by default, only
-from **04:00 to before 07:00 Eastern**. It buys bullish reads and shorts
-bearish reads, including fallback, using available buying power in whole
-shares. After a fill it monitors a 10% protective stop and looks for a
+from **04:00 to before the regular open (09:30 Eastern)**. One quality-ranked
+tier buys confirmed bullish reads and shorts confirmed bearish reads, using
+available buying power in whole shares. After confirmed fills it submits a
+broker-held 10% CORE/GTC stop and looks for a
 confirmed reversal before 15:59 (earlier on short sessions). It does not
-liquidate on the clock; neither the stop price nor a peak fill is guaranteed.
+liquidate on the clock; an unclosed position at the cutoff counts as a peak miss.
+**Webull stops execute only in regular hours.** Premarket protection still needs
+the bot's emergency limit-exit monitor. Neither a 10% loss ceiling nor a daily
+peak fill is guaranteed. The wider entry window is not a proven optimal window.
 See [deployment and strategy details](./DEPLOY.md) for the review loggers,
 safe updater and recovery checks.
 

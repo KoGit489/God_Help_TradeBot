@@ -50,6 +50,10 @@ class PaperOrder:
     fill_price: Decimal | None = None
     client_order_id: str | None = None
     filled_quantity: int = 0
+    trading_session: str = "CORE"
+    time_in_force: str = "DAY"
+    broker_status: str | None = None
+    stop_triggered: bool = False
 
 
 @dataclass
@@ -86,6 +90,8 @@ class PaperBroker:
         limit_price: float | None = None,
         stop_price: float | None = None,
         trading_session: str = "CORE",
+        time_in_force: str = "DAY",
+        client_order_id: str | None = None,
     ) -> PaperOrder:
         if not symbol.strip():
             raise ValueError("symbol is required")
@@ -104,6 +110,10 @@ class PaperBroker:
             order_type=order_type,
             limit_price=self._decimal_or_none(limit_price),
             stop_price=self._decimal_or_none(stop_price),
+            trading_session=trading_session,
+            time_in_force=time_in_force,
+            client_order_id=client_order_id,
+            broker_status="SUBMITTED",
         )
         self.orders[order.order_id] = order
         self._next_order_id += 1
@@ -148,7 +158,7 @@ class PaperBroker:
                 continue
             self._apply_fill(order, fill_price)
             filled.append(order)
-            if order.side is OrderSide.SELL:
+            if order.side is OrderSide.SELL and order.time_in_force != "GTC":
                 self._cancel_other_open_exits(order)
         return filled
 
@@ -165,11 +175,16 @@ class PaperBroker:
             if order.side is OrderSide.SHORT and quote.bid >= order.limit_price:
                 return quote.bid
         if order.order_type is OrderType.STOP:
+            if order.stop_triggered:
+                return quote.ask if order.side is OrderSide.BUY else quote.bid
             if order.side is OrderSide.BUY and quote.last >= order.stop_price:
+                order.stop_triggered = True
                 return quote.ask
             if order.side is OrderSide.SELL and quote.last <= order.stop_price:
+                order.stop_triggered = True
                 return quote.bid
             if order.side is OrderSide.SHORT and quote.last <= order.stop_price:
+                order.stop_triggered = True
                 return quote.bid
         return None
 

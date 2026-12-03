@@ -230,6 +230,7 @@ class ExecutionStress:
     night_partial_fraction: float = 1.0
     premarket_spread_multiplier: float = 1.0
     premarket_partial_fraction: float = 1.0
+    reject_stops: bool = False
 
 
 class _ReplayBroker(PaperBroker):
@@ -260,13 +261,18 @@ class _ReplayBroker(PaperBroker):
     def submit_order(self, symbol: str, side: OrderSide, quantity: int, order_type: OrderType,
                      *, trading_session: str = "CORE", **kwargs: Any) -> PaperOrder:
         session = equity_order_session(self.now)
+        dormant_stop = order_type is OrderType.STOP and trading_session == "CORE"
         if session == "CLOSED" or trading_session not in ("CORE", "ALL", "NIGHT") or (
-            trading_session == "CORE" and session != "CORE"
-        ) or ((trading_session == "NIGHT") != (session == "NIGHT")):
+            trading_session == "CORE" and session != "CORE" and not dormant_stop
+        ) or (not dormant_stop and (trading_session == "NIGHT") != (session == "NIGHT")):
             raise RuntimeError("OPENAPI_SIM_REJECTION: unsupported execution session")
+        if order_type is OrderType.STOP and trading_session != "CORE":
+            raise RuntimeError("OPENAPI_SIM_REJECTION: stops require CORE")
         if trading_session == "NIGHT" and order_type is not OrderType.LIMIT:
             raise RuntimeError("OPENAPI_SIM_REJECTION: overnight orders must be limit orders")
         order = super().submit_order(symbol, side, quantity, order_type, trading_session=trading_session, **kwargs)
+        if order.time_in_force == "GTC":
+            return order
         if trading_session == "NIGHT":
             # Overnight DAY orders expire when the overnight session ends at 04:00.
             expiry = datetime.combine(trading_period_day(self.now) + timedelta(days=1), time(4), EASTERN)
@@ -276,6 +282,11 @@ class _ReplayBroker(PaperBroker):
                       datetime.combine(day.session_date, extended_close(day), EASTERN))
         self._expirations[order.order_id] = expiry
         return order
+
+    def _fill_price(self, order: PaperOrder, quote: Quote) -> Decimal | None:
+        if order.trading_session == "CORE" and equity_order_session(self.now) != "CORE":
+            return None
+        return super()._fill_price(order, quote)
 
     def get_buying_power(self) -> Decimal:
         short_commitment = sum((abs(position.quantity) * position.average_price * 2
@@ -294,6 +305,7 @@ class ResearchBroker(_ReplayBroker):
         self.order_attempts = 0
         self.fill_events = 0
         self.outage = False
+        self._entry_cutoffs: dict[int, datetime] = {}
 
     def get_latest_quote(self, symbol: str) -> Quote | None:
         when = self.quote_times.get(symbol)
@@ -306,6 +318,8 @@ class ResearchBroker(_ReplayBroker):
         self.order_attempts += 1
         if quantity > 199999:
             raise RuntimeError("OPENAPI_SIM_REJECTION: quantity unavailable")
+        if order_type is OrderType.STOP and self.stress.reject_stops:
+            raise RuntimeError("OPENAPI_SIM_REJECTION: modeled stop rejection")
         if side is OrderSide.SHORT and (self.stress.disable_borrow or symbol not in self.shortable):
             raise RuntimeError("OPENAPI_SIM_REJECTION: historical borrow unavailable")
         if trading_session == "NIGHT":
@@ -323,13 +337,18 @@ class ResearchBroker(_ReplayBroker):
         entry = side is OrderSide.SHORT or (side is OrderSide.BUY and (not position or position.quantity >= 0))
         if entry and premarket_entry_open(self.now):
             # A sparse tape must not fill a resting entry with a post-window quote.
-            self._expirations[order.order_id] = self.now.replace(hour=7, minute=0, second=0, microsecond=0)
-        order.client_order_id = f"simulation-{order.order_id}"
+            session = get_trading_session(self.now.date())
+            assert session is not None
+            self._entry_cutoffs[order.order_id] = session.market_open
+        order.client_order_id = kwargs.get("client_order_id") or f"simulation-{order.order_id}"
         return order
 
     def process_quote(self, quote: Quote) -> list[PaperOrder]:
-        if self.outage:
-            return []
+        if not self.outage:
+            for order_id, cutoff in list(self._entry_cutoffs.items()):
+                if self.now >= cutoff:
+                    self.cancel_order(order_id)
+                    del self._entry_cutoffs[order_id]
         self.last_quotes[quote.symbol] = quote
         self.quote_times[quote.symbol] = self.now
         session = equity_order_session(self.now)
@@ -425,6 +444,7 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
         return {"trades": 0, "net_pnl": 0.0, "drawdown": 0.0, "loss_severity": 0.0,
                 "open_exposure": False, "errors": 0, "missing_signals": 0, "fill_events": 0,
                 "closed_drawdown": 0.0, "win_rate": 0.0, "fees": 0.0, "gross_pnl": 0.0, "trade_keys": [],
+                "on_time_exit_rate": 0.0, "missed_exit_windows": 0,
                 "overnight_trades": 0, "overnight_gross_pnl": 0.0, "profit_reserve": 0.0}
     broker.now = ordered[0][0]
     current_signals: dict[str, Any] = {}
@@ -522,7 +542,8 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
                      for snapshot in (_snapshot_from(raw) for raw in step.get("snapshots", []))
                      if snapshot.symbol in quote_map and not broker.outage]
         loop.snapshot_provider = lambda: snapshots
-        loop.run_once(summary)
+        if not broker.outage:
+            loop.run_once(summary)
         for event in summary.events[seen_events:]:
             if event.kind == "entry":
                 intent_times[event.symbol] = when.isoformat()
@@ -546,7 +567,17 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
         closed_equity *= 1 + net / float(trade["entry_notional"])
         closed_peak = max(closed_peak, closed_equity)
         closed_drawdown = max(closed_drawdown, (closed_peak - closed_equity) / closed_peak)
+    attempts = ledger.data["trades"] + list(ledger.data["active"].values())
+    on_time = 0
+    missed = 0
+    for trade in attempts:
+        session = get_trading_session(datetime.fromisoformat(trade["opened_at"]).astimezone(EASTERN).date())
+        completed_at = trade.get("last_exit_fill_at") if trade["exit_quantity"] == trade["entry_quantity"] else None
+        timely = session is not None and completed_at is not None and datetime.fromisoformat(completed_at) < session.exit_time
+        on_time += int(timely)
+        missed += int(not timely and session is not None and broker.now >= session.exit_time)
     return {"trades": len(ledger.data["trades"]), "net_pnl": float(gross - broker.costs + income), "drawdown": float(drawdown),
+            "on_time_exit_rate": on_time / len(attempts) if attempts else 0.0, "missed_exit_windows": missed,
             "closed_drawdown": closed_drawdown,
             "loss_severity": float(max((-value for value in returns if value < 0), default=Decimal("0"))),
             "win_rate": sum(trade["outcome"] == "win" for trade in ledger.data["trades"]) / len(returns) if returns else 0.0,

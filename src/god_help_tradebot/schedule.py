@@ -67,7 +67,8 @@ def trading_period_start(day: date) -> datetime:
 
 def premarket_entry_open(now: datetime) -> bool:
     now = now.astimezone(EASTERN)
-    return time(4) <= now.time() < time(7) and get_trading_session(now.date()) is not None
+    session = get_trading_session(now.date())
+    return session is not None and trading_period_start(now.date()) <= now < session.market_open
 
 
 def last_trading_minute(day: date) -> datetime | None:
@@ -98,13 +99,16 @@ def _observed(day: date) -> date:
 
 
 def _easter_sunday(year: int) -> date:
+    # Gregorian computus (Meeus/Jones/Butcher), used for the Good Friday closure.
     century = year // 100
     remainder = year % 19
-    skipped_leap_years = (century - century // 4 - (8 * century + 13) // 25) % 30
-    moon = (19 * remainder + century - century // 4 - skipped_leap_years + 15) % 30
-    weekday = (year + year // 4 + moon + 2 - century + century // 4) % 7
-    month = 3 + (moon + weekday + 22) // 31
-    day = (moon + weekday + 22) % 31 + 1
+    correction = (century - (century + 8) // 25 + 1) // 3
+    moon = (19 * remainder + century - century // 4 - correction + 15) % 30
+    weekday = (32 + 2 * (century % 4) + 2 * ((year % 100) // 4) - moon - year % 4) % 7
+    adjustment = (remainder + 11 * moon + 22 * weekday) // 451
+    combined = moon + weekday - 7 * adjustment + 114
+    month = combined // 31
+    day = combined % 31 + 1
     return date(year, month, day)
 
 
@@ -139,7 +143,6 @@ def _holidays(year: int) -> set[date]:
         mlk,
         presidents,
         memorial,
-        juneteenth,
         independence,
         labor,
         thanksgiving,
@@ -148,6 +151,8 @@ def _holidays(year: int) -> set[date]:
     }
     if new_year is not None:
         holidays.add(new_year)
+    if year >= 2022:
+        holidays.add(juneteenth)
     holidays.difference_update(_known_early_close_dates(year))
     holidays.update(_load_override_calendar().get("closed_dates", set()))
     return {day for day in holidays if day.year == year}
@@ -188,9 +193,16 @@ def _load_override_calendar() -> dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8"))
         closed = {date.fromisoformat(value) for value in data.get("closed_dates", []) if isinstance(value, str)}
         early = {value: str(close).replace(".", ":") for value, close in data.get("early_close_dates", {}).items() if isinstance(value, str) and isinstance(close, str)}
+        if len(closed) != len(data.get("closed_dates", [])) or len(early) != len(data.get("early_close_dates", {})):
+            raise ValueError("invalid calendar override entries")
+        for day, close in early.items():
+            date.fromisoformat(day)
+            parsed = time.fromisoformat(close)
+            if parsed.tzinfo is not None or not time(9, 30) < parsed <= time(16):
+                raise ValueError("invalid regular-session close")
         return {"closed_dates": closed, "early_close_dates": early}
-    except (OSError, json.JSONDecodeError, ValueError, TypeError):
-        return {"closed_dates": set(), "early_close_dates": {}}
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        raise RuntimeError("Exchange calendar overrides unreadable; refusing to assume normal trading hours") from error
 
 
 def apply_verified_closure_update(closed_dates: set[date] | None = None, early_close_dates: dict[date, time] | None = None) -> int:
@@ -222,10 +234,7 @@ def get_trading_session(session_date: date) -> TradingSession | None:
         return None
     if session_date.isoformat() in _load_override_calendar().get("early_close_dates", {}):
         close_text = _load_override_calendar()["early_close_dates"][session_date.isoformat()]
-        try:
-            close = time.fromisoformat(close_text)
-        except ValueError:
-            close = time(13)
+        close = time.fromisoformat(close_text)
     else:
         close = time(13 if _early_close(session_date) else 16)
     return TradingSession(

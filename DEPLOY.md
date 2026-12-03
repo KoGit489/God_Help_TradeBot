@@ -33,14 +33,15 @@ The installed sandbox command, CLI replay and research worker use the premarket
 strategy. Direct library callers can still select legacy bracket mode.
 
 - New orders, replacement entries and allocation chunks are permitted **04:00
-  inclusive to 07:00 exclusive, America/New_York**, on exchange trading dates.
-  At startup inside the window the first poll can scan. At 07:00 the bot
+  inclusive to regular open (normally 09:30) exclusive, America/New_York**, on exchange trading dates.
+  At startup inside the window the first poll can scan. At the regular open the bot
   requests cancellation of any working entry and manages any fills; a cancel
   racing a broker fill cannot undo the fill. No regular, after-hours or night entries.
-- Main ranks confirmed reads first. If none qualifies, fallback ranks the
-  eligible relaxed reads by strength. Both buy a bullish read and short a
-  bearish read. Borrow, margin, executable spreads, and tape checks still apply.
-- One ticker per trading period by default, shared by main and fallback.
+- One quality-ranked roster buys confirmed bullish reads and shorts confirmed
+  bearish reads. Relaxed fallback and paradox execution are disabled in the
+  installed strategy. An affordable but weak read is not an entry.
+  Borrow, margin, executable spreads, and tape checks still apply.
+- One ticker per trading period by default.
   Closing early doesn't grant a second trade. The ledger and pending-order
   checks survive restarts. Allocation chunks remain one trade.
 - Every losing completed trade tightens entry gates one bounded step
@@ -73,10 +74,28 @@ strategy. Direct library callers can still select legacy bracket mode.
 - Polling is the default. Optional `--events` subscribes to the selected sandbox
   account and wakes the polling loop on order updates. Only that loop reconciles
   orders; an event cannot override outage or rate-limit backoff.
-- **10% protective stop:** each priced fill updates the stop from the aggregate
-  entry average (long: bid at or below 90%; short: ask at or above 110%).
-  This is a monitored stop, not an exchange-resting stop. Outages, gaps,
-  halts and unfilled limits can cause losses greater than 10%.
+- **10% protective stop:** confirmed priced fills are covered by standalone
+  Webull `STOP_LOSS` orders, `CORE`, `GTC`: sell at 90% of the aggregate entry
+  average for a long; buy-to-cover at 110% for a short. Tick rounding is toward
+  protection. Orders are capped at 199,999 shares each. Partial fills and
+  changed average prices update coverage; cancel/rearm introduces a protection gap.
+  HTTP 200 is not acceptance: broker working status must reconcile before
+  additional allocation/chasing. A rejected stop aborts allocation and requests
+  an emergency exit; an unknown submission blocks further writes for reconciliation.
+- **Important Webull limitation:** stops only trigger during regular hours.
+  An accepted premarket CORE stop is dormant until regular open. Premarket and
+  other supported extended-hours protection still requires the bot's emergency
+  bid/ask monitor and marketable LIMIT exits. In CORE, an accepted working stop
+  remains on Webull's servers if the bot disconnects. GTC expiry/cancellation
+  is reconciled on later polls, not assumed permanent. Gaps, halts, outages and
+  execution constraints can cause losses greater than 10%. See the
+  [official API FAQ](https://developer.webull.com/apis/docs/trade-api/faq/).
+- Protective orders have their own persistent ledger role; the peak-exit
+  watchdog never chases them. A peak/emergency exit first confirms cancellation
+  and reconciles racing stop fills before submitting the remaining quantity.
+  The execution quote and trading session are checked again after reconciliation,
+  so a price move or session change during cancellation cannot reuse stale terms.
+  Recovery restores stop prices, CORE/GTC settings and client order IDs.
 - **Peak exits** look for the long's high or short's low from executable
   quotes. A retracement of 1% by default and two adverse samples at least
   five seconds apart need opposing signal confirmation. Three adverse samples
@@ -90,6 +109,10 @@ strategy. Direct library callers can still select legacy bracket mode.
   can carry, blocking new entries. The protective stop remains active when
   execution is possible; daytime peak monitoring resumes next market day.
   A triggered exit persists through restarts until fills reconcile.
+- Calendar handling includes DST, Good Friday, observed holidays, early closes
+  and verified exceptional closures. Invalid local calendar overrides fail closed
+  rather than silently reverting to normal hours. Early-close peak cutoffs are
+  one minute before that date's regular close.
 - Quote polling while a position or entry is pending is at most five
   seconds apart, or the user's faster interval. Opposing confirmation
   is cached for 30 seconds; discovery remains bounded at 60 seconds.
@@ -113,8 +136,9 @@ tighten volume, spread, signal quorum, and confirmation gates; a miss
 at all bounds pauses entries, never exit management. Batch and cumulative
 P&L are logged separately; a 4/5 win rate can still lose money.
 
-`main_peak.log` and `fallback_peak.log` record their own after-period grades
-and independent batches of five. A hit means the average exit fill is
+`main_peak.log` records current-tier peak grades and batches of five.
+`fallback_peak.log` remains for recovery/grading of historical fallback trades,
+not new entries. A hit means the average exit fill is
 within 1% of the entry day's high (long) or low (short), with the last exit
 fill observed before the cutoff. Late fills miss even at the exact extreme.
 After regular close, grading pages M1 PRE/RTH bars back to 04:00 on the entry
@@ -124,6 +148,10 @@ one-minute slot. Zero-volume slots do not create extrema. Empty/non-progressing,
 malformed or demonstrably truncated responses cannot invent a peak; unavailable
 day ranges stay pending. Full-session permissions still need verification.
 Review requests remain bounded hourly.
+An unclosed position at its opening day's cutoff is immediately persisted as
+a failed peak outcome, even without a current quote, and participates in the
+4/5 peak review. It does not fabricate a closing fill or a realized P&L loss.
+Repeating a poll or restarting cannot turn that miss into a later peak hit.
 
 Each missed main/fallback peak batch raises its separate level up to four.
 Both reduce the reversal threshold by 0.15 percentage points per level
@@ -163,8 +191,8 @@ Levels only reorder or filter the **main** roster by live list rank:
 | 3 | rank 1-100 only | rank 1-25 only |
 | 4 | rank 1-50 only | rank 1-10 only |
 
-The tightest active cutoff applies. If no main candidate qualifies, the
-directional fallback still gets its turn. Startup logs
+The tightest active cutoff applies. If no candidate qualifies, the bot keeps
+scanning within the entry window without relaxing to fallback. Startup logs
 `[top_mover_ready] list_level=…/4 top3_level=…/4 graded=… pending=… research_floor=…`.
 
 Research backtest: the research worker replays recorded main rosters (sampled
@@ -183,7 +211,7 @@ Live inputs:
 - **Discovery:** before 09:30, Webull's DAY_1 lists still show the previous
   day's standings, so pre-market discovery also scans the live PRE_MARKET Top
   Gainers and Losers lists. The mover study assesses picks in the same
-  04:00-07:00 entry window.
+  04:00-09:30 entry window.
 - **Order flow** now accepts Webull's roughly 15-minute-delayed tick window.
 - **News and market news** fall back to Yahoo Finance RSS headlines when Alpha
   Vantage's `NEWS_SENTIMENT` is unavailable. That endpoint is premium-only on
@@ -207,25 +235,18 @@ fallback win-review, and 30%-session behaviors in the server command.
 The installed command enables `highest_score_priority`, `full_account_allocation`,
 and `research_enabled` alongside peak mode. Main candidates are sorted by their
 screening scores rather than price or profile priority. Affordability, quote,
-confirmation, and tape checks still apply. Fallback also follows the strongest
-eligible read rather than inverting the weakest.
+confirmation, and tape checks still apply. There is no separate relaxed entry
+tier. The former 07:00 cutoff was a requested setting, not a historically proven
+optimum; the larger window allows more observations, not guaranteed better fills.
 
 Main takes the first look at each scan. If the confirmation budget runs out,
 `confirmation_budget` means that remaining symbol/profile checks resume on
 the next poll using current snapshots, not cached order prices. A main pick
 needing double confirmation must pass on **two consecutive polls**. A pending
-second check is not a rejection. When the main pass finishes without a pick,
-the bot evaluates fallback in the same poll. Newly arrived main candidates
-that did not fit the budget cannot be used as fallback before examination.
-
-In the installed peak strategy, fallback is eligible within the trading
-window, not only after the legacy first-hour delay. It checks relaxed volume
-and spread filters, review tightening, allowed direction, buying power and
-the configured tape guard. If the strongest pick is ineligible it checks
-the next one; if none qualifies it logs `fallback_no_pick` and stands down.
-`fallback_policy` at startup shows the effective switches.
-`fallback_entry_candidate` is a selection, **not** a broker fill. Main and
-fallback still share the same daily trade allowance.
+second check is not a rejection. When the pass finishes without a pick,
+the bot waits for another scan. Startup `fallback_policy` reports
+`enabled=False`; legacy fallback code and historical attribution are retained
+for direct-library compatibility and recovery, not installed-strategy entries.
 
 Full allocation uses current broker buying power without a profit deduction.
 Before enriching the discovery roster, the bot skips prices above the
@@ -272,8 +293,12 @@ periods. New promotions require evidence under the new rules; existing account
 reviews, loss refinements and execution histories remain.
 
 The research replay uses the same premarket entry gates, full buying power,
-stop and reversal strategy. Open exposure is not turned into a fictitious
-closing fill at the end of a replay. Stress tests remain required for promotion.
+stop and reversal strategy. CORE/GTC stops can be staged before open but cannot
+fill then. Broker execution continues during a modeled client outage; it does
+not continue through a symbol halt. Stop rejection, partial fills, trigger
+gaps and cancellation races have dedicated regression tests. Open exposure is
+not turned into a fictitious closing fill at the end of a replay. Stress tests
+remain required for promotion.
 
 The approved, fixed policy permits ONLY:
 
@@ -286,8 +311,10 @@ three chronological validation windows, each with at least 50 completed trades,
 then an untouched holdout with at least 30, then at least 30 paired forward
 shadow trades from observations AFTER candidate selection. Net P&L must be
 positive and improve after modeled costs; drawdown and loss severity must not
-worsen. The holdout also faces wider spreads/slippage, partial/rejected fills,
-outages and unavailable borrow. Missing data/depth and unfinished exposure are
+worsen. Win rate and the fraction of attempts fully exited before the opening
+day's peak cutoff must not worsen either. Missing metrics cannot qualify a
+promotion. The holdout also faces wider spreads/slippage, partial/rejected fills,
+native-stop rejection, outages and unavailable borrow. Missing data/depth and unfinished exposure are
 not treated as successful fills or forced completed trades.
 
 Corporate actions can be supplied as timestamped split/dividend events. Splits

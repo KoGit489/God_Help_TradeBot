@@ -18,12 +18,13 @@ from .schedule import EASTERN, premarket_entry_open
 
 BOUNDS = {"max_limit_slippage_percent": (0.1, 0.5), "entry_chase_polls": (1, 4), "exit_chase_polls": (1, 4)}
 MINIMUMS = {"training": 100, "validation": 50, "holdout": 30, "shadow": 30}
-EXECUTION_RULES = "premarket-0400-0700-directional-full-bp-stop10-peak-before-exit-no-flatten-v4"
+EXECUTION_RULES = "premarket-0400-open-single-tier-full-bp-core-native-stop10-no-flatten-v5"
 # Every promotion must survive each scenario, including thin premarket books.
 STRESS_SCENARIOS = (
     ExecutionStress(spread_multiplier=2, slippage_bps=10),
     ExecutionStress(partial_fraction=0.5, reject_every=7),
     ExecutionStress(outage_every=5, disable_borrow=True),
+    ExecutionStress(reject_stops=True, slippage_bps=10),
     ExecutionStress(premarket_spread_multiplier=3, premarket_partial_fraction=0.25, slippage_bps=10),
 )
 POLICY = {"version": 1, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
@@ -176,12 +177,16 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig) -> tuple[di
 
 
 def acceptable(baseline: dict[str, Any], candidate: dict[str, Any], minimum: int, *, improvement: bool = True) -> bool:
-    keys = ("net_pnl", "drawdown", "loss_severity")
+    keys = ("net_pnl", "drawdown", "loss_severity", "on_time_exit_rate", "win_rate")
     if any(not isinstance(result, dict) or any(not math.isfinite(float(result.get(key, float("nan")))) for key in keys)
            or result.get("errors") or result.get("missing_signals") or result.get("open_exposure")
            or result.get("trades", 0) < minimum for result in (baseline, candidate)):
         return False
-    return candidate["net_pnl"] > 0 and (candidate["net_pnl"] > baseline["net_pnl"] if improvement else candidate["net_pnl"] >= baseline["net_pnl"]) and candidate["drawdown"] <= baseline["drawdown"] and candidate["loss_severity"] <= baseline["loss_severity"]
+    return (candidate["net_pnl"] > 0
+            and (candidate["net_pnl"] > baseline["net_pnl"] if improvement else candidate["net_pnl"] >= baseline["net_pnl"])
+            and candidate["drawdown"] <= baseline["drawdown"] and candidate["loss_severity"] <= baseline["loss_severity"]
+            and 0 <= baseline["on_time_exit_rate"] <= candidate["on_time_exit_rate"] <= 1
+            and 0 <= baseline["win_rate"] <= candidate["win_rate"] <= 1)
 
 
 class ResearchPipeline:

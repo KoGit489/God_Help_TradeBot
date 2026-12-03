@@ -400,7 +400,7 @@ def run_top_mover_study(data_dir: str | Path, config: BotConfig, *, now: datetim
     """Replay recorded main rosters against archived final lists for all 25 level combinations.
 
     Credential-free and streaming (one JSONL line at a time, sampled every 5
-    minutes, 04:00 inclusive to 07:00 exclusive ET). This measures roster
+    minutes, 04:00 inclusive to regular open exclusive ET). This measures roster
     ordering, not executable trades or confirmed peaks. The head under each
     (list, top3) level pair is graded against that day's final Top Gainer/Loser
     lists. Finished days are cached, so each is scanned once. A pair is

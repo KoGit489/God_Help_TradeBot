@@ -433,13 +433,19 @@ def test_webull_submit_order_maps_stop_to_stop_loss() -> None:
     )
     adapter = WebullSandboxBroker(session=session)
 
-    order = adapter.submit_order("NIVF", OrderSide.SELL, 5, OrderType.STOP, stop_price=0.09)
+    order = adapter.submit_order("NIVF", OrderSide.SELL, 5, OrderType.STOP, stop_price=0.09,
+                                 time_in_force="GTC", client_order_id="persistent-stop")
 
     payload = order_v3.placed[0][1][0]
     assert payload["order_type"] == "STOP_LOSS"
     assert payload["stop_price"] == "0.0900"
     assert "limit_price" not in payload
     assert order.stop_price == Decimal("0.09")
+    assert payload["time_in_force"] == "GTC" and payload["support_trading_session"] == "CORE"
+    assert payload["client_order_id"] == "persistent-stop" and order.broker_status is None
+    with pytest.raises(ValueError, match="CORE"):
+        adapter.submit_order("NIVF", OrderSide.SELL, 5, OrderType.STOP, stop_price=0.09, trading_session="ALL")
+    assert len(order_v3.placed) == 1
 
 
 def test_webull_preview_order_remote_calls_sdk() -> None:

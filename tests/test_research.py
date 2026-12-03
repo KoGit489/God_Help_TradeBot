@@ -55,22 +55,20 @@ def test_missing_historical_signals_are_not_invented(tmp_path):
     assert result["missing_signals"] > 0
 
 
-def test_premarket_bearish_fallback_requires_borrow_and_covers_at_the_synthetic_stop(tmp_path):
+def test_premarket_confirmed_short_requires_borrow_and_emergency_stop(tmp_path):
     from god_help_tradebot.research import read_json
 
     steps = sample_day()[:8]
     for index, step in enumerate(steps):
         price = 10 if index < 4 else 11.1
         step["quotes"][0].update(bid=price, ask=price, last=price)
-        # Low relative volume: not a main setup, but an observed bearish fallback.
-        step["snapshots"] = [{**step["snapshots"][0], "change_percent": -1.5, "volume": 150_000,
+        step["snapshots"] = [{**step["snapshots"][0], "change_percent": -5, "volume": 500_000,
                               "day_low": 10}] if index < 3 else []
         step["shortable"] = {"TEST": True}
-        step.pop("confirmations")
     stress = ExecutionStress(slippage_bps=0, fee_per_share=0)
     held = run_research_backtest(steps, BotConfig(), tmp_path / "short", stress, starting_cash=1000)
     trade, = read_json(tmp_path / "short" / "execution.json")["trades"]
-    assert (trade["direction"], trade["entry_quantity"], trade["fallback"], held["net_pnl"]) == ("short", 100, True, -110)
+    assert (trade["direction"], trade["entry_quantity"], trade.get("fallback", False), held["net_pnl"]) == ("short", 100, False, -110)
     for step in steps:
         step.pop("shortable")
     unborrowable = run_research_backtest(steps, BotConfig(), tmp_path / "no-borrow", stress)
@@ -95,7 +93,7 @@ def test_research_partial_fills_respect_depth_and_limit():
 
 def test_stressed_premarket_books_reduce_fills_only_in_the_entry_window():
     broker = ResearchBroker(1000, STRESS_SCENARIOS[-1])
-    broker.now = datetime(2026, 11, 24, 6, 59, tzinfo=EASTERN)
+    broker.now = datetime(2026, 11, 24, 9, 29, tzinfo=EASTERN)
     order = broker.submit_order("TEST", OrderSide.BUY, 20, OrderType.LIMIT, limit_price=10.1, trading_session="ALL")
     quote = Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"), bid_volume=Decimal("100"), ask_volume=Decimal("100"))
     broker.process_quote(quote)
@@ -174,7 +172,7 @@ def night_timeline(eligible=True):
     return steps
 
 
-@pytest.mark.parametrize("hour", (3, 7, 11, 21))
+@pytest.mark.parametrize("hour", (3, 10, 11, 21))
 def test_research_never_enters_outside_premarket_even_on_an_eligible_book(tmp_path, hour):
     config = BotConfig(daily_peak_mode=True, full_account_allocation=True, highest_score_priority=True,
                        allow_fallback=True, allow_shorts=True)
@@ -193,9 +191,10 @@ def test_replay_does_not_invent_liquidation_or_fill_an_expired_entry(tmp_path):
     config = BotConfig(allow_fallback=False)
     result = run_research_backtest(steps, config, tmp_path / "held", starting_cash=1000)
     assert result["trades"] == 0 and result["open_exposure"] and result["fill_events"] > 0
+    assert result["missed_exit_windows"] == 1 and result["on_time_exit_rate"] == 0
     steps = steps[:2]
-    steps[0]["time"] = "2026-11-24T06:59:55-05:00"
-    steps[1]["time"] = "2026-11-24T07:00:00-05:00"
+    steps[0]["time"] = "2026-11-24T09:29:55-05:00"
+    steps[1]["time"] = "2026-11-24T09:30:00-05:00"
     expired = run_research_backtest(steps, config, tmp_path / "expired", starting_cash=1000)
     assert not expired["open_exposure"] and expired["fill_events"] == 0
 
@@ -242,7 +241,7 @@ def test_only_premarket_observations_count_toward_historical_entry_coverage(tmp_
     from god_help_tradebot.research import audit_dataset
 
     step = sample_day()[0]
-    step["time"] = "2026-11-24T12:00:00+00:00"  # exactly 07:00 ET
+    step["time"] = "2026-11-24T14:30:00+00:00"  # exactly 09:30 ET
     step["shortable"] = {"TEST": True}
     for report in step["confirmations"]["TEST"].values():
         report.update(asof=step["time"], orderflow_score=.8)
@@ -256,7 +255,30 @@ def test_only_premarket_observations_count_toward_historical_entry_coverage(tmp_
 
 def metrics(profit=100, trades=100):
     return dict(trades=trades, net_pnl=profit, drawdown=0.05, closed_drawdown=0.05, loss_severity=0.01,
+                win_rate=.8, on_time_exit_rate=1.0,
                 open_exposure=False, errors=0, trade_keys=[str(index) for index in range(trades)])
+
+
+@pytest.mark.parametrize("regression", [{"win_rate": .6}, {"on_time_exit_rate": .9}, {"on_time_exit_rate": 2}])
+def test_improved_profit_cannot_promote_worse_win_or_timely_exit_rates(regression):
+    assert not acceptable(metrics(), {**metrics(110), **regression}, 30)
+
+
+def test_all_stress_scenarios_use_the_native_stop_strategy_without_errors(tmp_path):
+    results = [run_research_backtest(sample_day(), BotConfig(), tmp_path / str(index), stress, starting_cash=1000)
+               for index, stress in enumerate(STRESS_SCENARIOS)]
+    assert all(result["errors"] == 0 for result in results)
+    assert any(result["trades"] for result in results)
+
+
+def test_client_outage_cannot_guarantee_entry_cancellation_at_open():
+    broker = ResearchBroker(1000, ExecutionStress(slippage_bps=0, fee_per_share=0))
+    broker.now = datetime(2026, 11, 24, 9, 29, tzinfo=EASTERN)
+    order = broker.submit_order("TEST", OrderSide.BUY, 10, OrderType.LIMIT, limit_price=10, trading_session="ALL")
+    broker.outage = True
+    broker.now = broker.now.replace(minute=30)
+    broker.process_quote(Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"), ask_volume=Decimal("100")))
+    assert order.status is OrderStatus.FILLED and broker.positions["TEST"].quantity == 10
 
 
 def artifact(config):
@@ -379,7 +401,7 @@ def test_sequential_pipeline_reaches_shadow_only_after_all_historical_gates(tmp_
     result = pipeline.run(now)
     assert result["status"] == "awaiting_forward_shadow"
     assert len(result["walk_forward"]) == 3
-    assert len(result["stress"]) == len(STRESS_SCENARIOS) == 4
+    assert len(result["stress"]) == len(STRESS_SCENARIOS) == 5
     assert result["stress"][-1]["scenario"]["premarket_spread_multiplier"] == 3
     assert not (pipeline.root / "promotion.json").exists()
     first_calls = len(calls)

@@ -158,8 +158,8 @@ def run_bot(
             handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
             review_logger.addHandler(handler)
             review_loggers[channel] = review_logger
-        logger.warning("[daily_peak_mode] sandbox only; entries 04:00 to before 07:00 Eastern; bullish buys, bearish shorts; "
-                       "full available buying power; monitored 10% stop; reversal signals before the final regular-session "
+        logger.warning("[daily_peak_mode] sandbox only; entries 04:00 to before regular open (09:30 Eastern); one quality tier; bullish buys, bearish shorts; "
+                       "full available buying power; broker-held CORE GTC 10% stop (regular hours only); bot emergency stop outside CORE; reversal signals before the final regular-session "
                        "minute; no clock liquidation; peaks and fills are not guaranteed")
 
     loop = MonitorLoop(

@@ -140,6 +140,9 @@ class BrokerAdapter(Protocol):
         *,
         limit_price: float | None = None,
         stop_price: float | None = None,
+        trading_session: str = "CORE",
+        time_in_force: str = "DAY",
+        client_order_id: str | None = None,
     ) -> PaperOrder:
         ...
 
@@ -327,6 +330,7 @@ class WebullSandboxBroker:
         stop_price: float | None = None,
         client_order_id: str | None = None,
         trading_session: str = "CORE",
+        time_in_force: str = "DAY",
     ) -> dict[str, Any]:
         ticker = self._validate_order_params(symbol, quantity, order_type, limit_price, stop_price)
         session = trading_session.upper()
@@ -334,6 +338,14 @@ class WebullSandboxBroker:
             raise ValueError(f"trading_session must be one of {sorted(VALID_TRADING_SESSIONS)}")
         if session == "NIGHT" and order_type is not OrderType.LIMIT:
             raise ValueError("overnight (NIGHT) orders must be LIMIT orders")
+        if order_type is OrderType.STOP and session != "CORE":
+            raise ValueError("Webull stop orders require CORE; extended-hours stops are not supported")
+        if time_in_force not in ("DAY", "GTC"):
+            raise ValueError("time_in_force must be DAY or GTC")
+        if order_type is OrderType.STOP and (
+            stop_price is None or not Decimal(str(stop_price)).is_finite() or stop_price <= 0
+        ):
+            raise ValueError("stop price must be finite and positive")
         payload: dict[str, Any] = {
             "client_order_id": client_order_id or uuid.uuid4().hex,
             "combo_type": NORMAL_COMBO,
@@ -343,7 +355,7 @@ class WebullSandboxBroker:
             "order_type": WEBULL_ORDER_TYPES[order_type],
             "quantity": str(quantity),
             "side": side.value,
-            "time_in_force": "DAY",
+            "time_in_force": time_in_force,
             "support_trading_session": session,
             "entrust_type": QTY_ENTRUST,
         }
@@ -363,6 +375,8 @@ class WebullSandboxBroker:
         limit_price: float | None = None,
         stop_price: float | None = None,
         trading_session: str = "CORE",
+        time_in_force: str = "DAY",
+        client_order_id: str | None = None,
     ) -> PaperOrder:
         self._require_session()
         if self.live_mode:
@@ -376,6 +390,8 @@ class WebullSandboxBroker:
             limit_price=limit_price,
             stop_price=stop_price,
             trading_session=trading_session,
+            time_in_force=time_in_force,
+            client_order_id=client_order_id,
         )
         response = self.session.trade_client.order_v3.place_order(
             self._resolve_account_id(), [payload]
@@ -394,8 +410,10 @@ class WebullSandboxBroker:
             quantity=quantity,
             order_type=order_type,
             limit_price=Decimal(str(limit_price)) if limit_price is not None else None,
-            stop_price=Decimal(str(stop_price)) if stop_price is not None else None,
+            stop_price=Decimal(payload["stop_price"]) if "stop_price" in payload else None,
             client_order_id=payload["client_order_id"],
+            trading_session=trading_session,
+            time_in_force=time_in_force,
         )
         self._orders[order.order_id] = order
         self._next_order_id += 1
@@ -823,6 +841,7 @@ class WebullSandboxBroker:
                     break
 
     def apply_order_status(self, order: PaperOrder, record: dict[str, Any]) -> None:
+        order.broker_status = str(record.get("status", "")).upper()
         mapped = WEBULL_STATUS_MAP.get(str(record.get("status", "")).upper())
         filled = _decimal_field(record, "filled_quantity", "filled_qty",
                                 default=Decimal(order.quantity if mapped is OrderStatus.FILLED else order.filled_quantity))
@@ -842,6 +861,9 @@ class WebullSandboxBroker:
         order = PaperOrder(self._next_order_id, record["symbol"], OrderSide(record["side"]),
                            record["quantity"], OrderType(record.get("order_type", "MARKET")),
                            limit_price=Decimal(record["limit_price"]) if record.get("limit_price") else None,
+                           stop_price=Decimal(record["stop_price"]) if record.get("stop_price") else None,
+                           trading_session=record.get("trading_session", "CORE"),
+                           time_in_force=record.get("time_in_force", "DAY"),
                            client_order_id=client_order_id)
         self._orders[order.order_id] = order
         self._next_order_id += 1

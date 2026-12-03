@@ -1,4 +1,5 @@
 from datetime import date, datetime, time
+import pytest
 
 from god_help_tradebot.schedule import EASTERN, apply_verified_closure_update, get_trading_session
 
@@ -66,3 +67,38 @@ def test_verified_full_closure_supersedes_scheduled_early_close(tmp_path, monkey
     day = date(2026, 12, 24)
     apply_verified_closure_update(closed_dates={day})
     assert get_trading_session(day) is None
+
+
+@pytest.mark.parametrize("good_friday", [
+    "2021-04-02", "2022-04-15", "2023-04-07", "2024-03-29", "2025-04-18",
+    "2026-04-03", "2027-03-26", "2028-04-14", "2029-03-30", "2030-04-19",
+])
+def test_good_friday_closures_match_gregorian_dates(good_friday):
+    from datetime import timedelta
+    day = date.fromisoformat(good_friday)
+    assert get_trading_session(day) is None
+    assert get_trading_session(day - timedelta(days=1)) is not None
+    assert get_trading_session(day + timedelta(days=3)) is not None
+
+
+def test_historical_juneteenth_begins_in_2022():
+    assert get_trading_session(date(2021, 6, 18)) is not None
+    assert get_trading_session(date(2022, 6, 20)) is None
+
+
+@pytest.mark.parametrize("stamp, allowed", [
+    ("2026-03-06T09:00:00+00:00", True), ("2026-03-09T08:00:00+00:00", True),
+    ("2026-03-09T13:29:59+00:00", True), ("2026-03-09T13:30:00+00:00", False),
+    ("2026-11-02T09:00:00+00:00", True), ("2026-11-02T14:30:00+00:00", False),
+    ("2026-04-03T08:00:00+00:00", False),
+])
+def test_entry_window_follows_dst_and_holidays(stamp, allowed):
+    from god_help_tradebot.schedule import premarket_entry_open
+    assert premarket_entry_open(datetime.fromisoformat(stamp)) is allowed
+
+
+def test_bad_calendar_override_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "exchange_calendar.json").write_text('{"early_close_dates":{"2026-11-30":"invalid"}}')
+    with pytest.raises(RuntimeError, match="refusing to assume normal trading hours"):
+        get_trading_session(date(2026, 11, 30))

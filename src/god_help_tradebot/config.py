@@ -70,8 +70,9 @@ class BotConfig:
     study_auto_improve: bool = True
     trade_review_enabled: bool = True
     daily_peak_mode: bool = False
+    native_stop_orders: bool = False
     # Peak-mode entry cap per Eastern period, main and fallback combined.
-    # Entries run 04:00 to 07:00 Eastern; 0 disables the daily cap.
+    # Entries run 04:00 to the regular open (normally 09:30) Eastern; 0 disables the daily cap.
     max_trades_per_day: int = 1
     peak_reversal_percent: float = 1.0
     peak_review_tolerance_percent: float = 1.0
@@ -140,5 +141,5 @@ class BotConfig:
 def premarket_strategy(config: BotConfig) -> BotConfig:
     """Pin the execution contract, even when upgrading an older VPS configuration."""
     return replace(config, daily_peak_mode=True, highest_score_priority=True, full_account_allocation=True,
-                   allow_shorts=True, paradox_fallback=False, stop_pct=0.10,
+                   allow_shorts=True, allow_fallback=False, paradox_fallback=False, stop_pct=0.10, native_stop_orders=True,
                    trade_review_enabled=True, research_enabled=True)

@@ -201,8 +201,14 @@ class EquityPerformanceStore:
                 if not isinstance(self.data["loss_refinement_history"], list):
                     raise ValueError("invalid loss refinement history")
                 for order in loaded["orders"].values():
-                    if not isinstance(order, dict) or order["role"] not in ("ENTRY", "EXIT") or order["side"] not in ("BUY", "SELL", "SHORT") or not isinstance(order["quantity"], int) or order["quantity"] <= 0 or not order["symbol"]:
+                    if not isinstance(order, dict) or order["role"] not in ("ENTRY", "EXIT", "PROTECTION") or order["side"] not in ("BUY", "SELL", "SHORT") or not isinstance(order["quantity"], int) or order["quantity"] <= 0 or not order["symbol"]:
                         raise ValueError("invalid tracked order")
+                    if order["role"] == "PROTECTION" and (
+                        order.get("order_type") != "STOP" or order["side"] == "SHORT"
+                        or order.get("trading_session") != "CORE" or order.get("time_in_force") != "GTC"
+                        or not Decimal(str(order.get("stop_price"))).is_finite() or Decimal(order["stop_price"]) <= 0
+                    ):
+                        raise ValueError("invalid protective stop")
                 for trade in list(loaded["active"].values()) + loaded["trades"]:
                     if not isinstance(trade, dict) or trade["direction"] not in ("long", "short"):
                         raise ValueError("invalid trade")
@@ -228,7 +234,7 @@ class EquityPerformanceStore:
                         raise ValueError("invalid daily review epoch")
                     if not isinstance(daily.get("peak_results"), dict):
                         raise ValueError("invalid peak results")
-                    eligible_ids = {trade["trade_id"] for trade in loaded["trades"][daily["trade_offset"]:] if trade.get("daily_peak")}
+                    eligible_ids = {trade["trade_id"] for trade in loaded["trades"][daily["trade_offset"]:] + list(loaded["active"].values()) if trade.get("daily_peak")}
                     if not set(daily["peak_results"]) <= eligible_ids:
                         raise ValueError("invalid graded trade IDs")
                     for result in daily["peak_results"].values():
@@ -310,6 +316,8 @@ class EquityPerformanceStore:
                 "quantity": order.quantity, "role": role,
                 "order_type": order.order_type.value,
                 "limit_price": str(order.limit_price) if order.limit_price is not None else None,
+                "stop_price": str(order.stop_price) if order.stop_price is not None else None,
+                "trading_session": order.trading_session, "time_in_force": order.time_in_force,
                 "chase_anchor": str(chase_anchor or order.limit_price) if (chase_anchor or order.limit_price) is not None else None,
             }
             if role == "ENTRY" and fallback:
@@ -495,9 +503,31 @@ class EquityPerformanceStore:
             "high": str(high), "low": str(low), "exit_price": str(exit_price),
             "distance_percent": str(distance), "graded_at": now.isoformat(),
         }
+        return self._peak_reviews(strategy, now, tolerance)
+
+    def record_missed_peak(self, trade: dict[str, Any], now: datetime, tolerance: float) -> list[dict[str, Any]]:
+        daily = self.data["daily_reviews"]
+        if daily is None or not trade.get("daily_peak") or trade["trade_id"] in daily["peak_results"]:
+            return []
+        session = get_trading_session(datetime.fromisoformat(trade["opened_at"]).astimezone(EASTERN).date())
+        if session is None or now < session.exit_time or trade["exit_quantity"] >= trade["entry_quantity"]:
+            return []
+        strategy = "fallback" if trade.get("fallback") else "main"
+        trade["peak_window_missed"] = True
+        daily["peak_results"][trade["trade_id"]] = {
+            "strategy": strategy, "win": False, "on_time": False, "reason": "unclosed_at_cutoff",
+            "graded_at": now.isoformat(),
+        }
+        return self._peak_reviews(strategy, now, tolerance)
+
+    def _peak_reviews(self, strategy: str, now: datetime, tolerance: float) -> list[dict[str, Any]]:
+        daily = self.data["daily_reviews"]
         reviews = []
-        eligible = [item for item in self.data["trades"][daily["trade_offset"]:]
-                    if item.get("daily_peak") and ("fallback" if item.get("fallback") else "main") == strategy]
+        eligible = sorted(
+            (item for item in self.data["trades"][daily["trade_offset"]:] + list(self.data["active"].values())
+             if item.get("daily_peak") and ("fallback" if item.get("fallback") else "main") == strategy),
+            key=lambda item: (item["opened_at"], item["trade_id"]),
+        )
         start = len(daily[strategy]) * 5
         while len(eligible) - start >= 5:
             window = eligible[start:start + 5]
