@@ -8,7 +8,8 @@ longs, losers for shorts), and did it finish in the top 3 of that list?
 
 Two review loggers grade every five graded main trades with a 4/5 target. Each
 missed review raises a persistent level (0-4) that only ever tightens how the
-main strategy orders and filters candidates by their live list rank. Level 0 is
+main strategy orders and filters candidates by their live list rank, and records
+an investigation: who actually led the list and why they were there. Level 0 is
 the unchanged strategy. Fallback selection is never affected.
 """
 
@@ -21,16 +22,20 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-from .config import BotConfig, premarket_strategy
+from .config import LAB_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .schedule import (
     EASTERN, equity_order_session, extended_close, get_trading_session, last_trading_minute,
-    premarket_entry_open, trading_period_day, trading_period_start,
+    scan_window_open, trading_period_day, trading_period_start,
 )
 
 LIST_TYPES = ("DAY_1", "PRE_MARKET", "AFTER_MARKET")
+# Strategy epochs that grade a trade on the lists of the day it OPENED.
+OPENING_DAY_STRATEGIES = ("premarket-v1", STRATEGY_EPOCH)
 SIDES = {"gainers": "DESC", "losers": "ASC"}
 LIST_LIMIT = 200
 TOP_RANK = 3
+# Final-list leaders kept with every graded trade, so a missed review can say who actually led and why.
+LEADER_COUNT = 5
 CAPTURE_DELAY = timedelta(minutes=5)
 CAPTURE_MARGIN = timedelta(minutes=5)
 MAX_LEVEL = 4
@@ -127,24 +132,9 @@ def _trade_time(trade: dict[str, Any], field: str) -> datetime:
 
 
 def trade_day(trade: dict[str, Any]) -> date:
-    """New strategy: opening day's boards. Historical trades keep their closing-period attribution."""
-    field = "opened_at" if trade.get("strategy") == "premarket-v1" else "closed_at"
+    """Current strategy: the opening day's boards. Historical trades keep their closing-period attribution."""
+    field = "opened_at" if trade.get("strategy") in OPENING_DAY_STRATEGIES else "closed_at"
     return trading_period_day(_trade_time(trade, field))
-
-
-def opened_after_lists_final(trade: dict[str, Any]) -> bool:
-    """True when the trade opened after its period's lists were final (overnight-session entry).
-
-    The day's Top Gainer/Loser standings freeze at the extended close, so an
-    overnight entry cannot appear on them and is excluded from the 4/5 reviews,
-    even when its exit finishes after the next 04:00.
-    """
-    opened = _trade_time(trade, "opened_at")
-    day = trading_period_day(opened)
-    session = get_trading_session(day)
-    if session is None:
-        return False
-    return opened >= datetime.combine(day, extended_close(session), EASTERN)
 
 
 def applicable_lists(trade: dict[str, Any]) -> tuple[str, ...]:
@@ -152,6 +142,8 @@ def applicable_lists(trade: dict[str, Any]) -> tuple[str, ...]:
     opened = _trade_time(trade, "opened_at")
     day = trade_day(trade)
     session = get_trading_session(day)
+    if trade.get("strategy") == STRATEGY_EPOCH:
+        return ("DAY_1",)
     if trade.get("strategy") == "premarket-v1":
         if session is not None and trading_period_start(day) <= opened < session.market_open:
             return ("DAY_1", "PRE_MARKET")
@@ -166,6 +158,68 @@ def applicable_lists(trade: dict[str, Any]) -> tuple[str, ...]:
     return tuple(names)
 
 
+def list_leaders(rows: Sequence[dict[str, Any]] | None, side: str, count: int = LEADER_COUNT) -> list[dict[str, Any]]:
+    """The tickers that ACTUALLY held the top spots of a final list, with the numbers behind their moves."""
+    leaders = []
+    for index, row in enumerate(list(rows or ())[:count]):
+        symbol = str(row.get("symbol") or "").strip().upper()
+        if not symbol or not _side_matches(side, row.get("change_ratio")):
+            continue
+        item: dict[str, Any] = {"rank": index + 1, "symbol": symbol,
+                                "change_percent": round(float(row["change_ratio"]) * 100, 2)}
+        for name, field in (("price", "price"), ("volume", "volume"), ("relative_volume", "relative_volume_10d")):
+            try:
+                value = float(row[field])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if value == value and abs(value) != float("inf"):
+                item[name] = round(value, 4)
+        leaders.append(item)
+    return leaders
+
+
+def adjustment_text(kind: str, level: int) -> str:
+    """What a persistent level changes in the live main roster (mirrors apply_mover_levels)."""
+    cutoff = (TOP3_CUTOFFS if kind == "top3" else LIST_CUTOFFS).get(level)
+    if kind == "top3":
+        order = "main candidates are ordered by their live board rank"
+        return f"{order} and must hold a live rank within the top {cutoff}" if cutoff else order
+    if cutoff:
+        return f"main candidates must hold a live rank within the top {cutoff}"
+    return "main candidates already on a live board now rank ahead of unlisted ones"
+
+
+def investigation_text(line: dict[str, Any], review: dict[str, Any]) -> str:
+    """One readable line for a missed review: where the pick finished versus who really led the list."""
+    rank = line.get("rank")
+    placed = f"finished #{rank}" if rank is not None else "was not on the list"
+    shown = TOP_RANK if review.get("kind") == "top3" else LEADER_COUNT
+    leaders = list(line.get("leaders") or ())[:shown]
+    if leaders:
+        led = "the list was actually led by " + "; ".join(
+            f"#{item['rank']} {item['symbol']} {item['change_percent']:+.1f}%"
+            + (f" on {item['relative_volume']:.1f}x relative volume" if "relative_volume" in item else "")
+            for item in leaders
+        )
+        why = "; ".join(reason for reason in map(_leader_reason, leaders) if reason)
+        if why:
+            led += f" ({why})"
+    else:
+        led = "the list's leaders were not recorded"
+    level = review["level"]
+    return (f"{line['direction']} {line['day']}: {placed}; {led}. "
+            f"Adjustment now in force (level {level}/4, persistent): {adjustment_text(review['kind'], level)}.")
+
+
+def _leader_reason(item: dict[str, Any]) -> str:
+    traits = []
+    if item.get("relative_volume", 0) >= 3:
+        traits.append("volume surge")
+    if abs(item["change_percent"]) >= 15:
+        traits.append("outsized move")
+    return f"{item['symbol']}: {' + '.join(traits)}" if traits else ""
+
+
 def grade_trade(trade: dict[str, Any], lists: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
     side = "losers" if trade["direction"] == "short" else "gainers"
     placements = {}
@@ -175,7 +229,8 @@ def grade_trade(trade: dict[str, Any], lists: dict[str, list[dict[str, Any]]]) -
     ranked = [(item["rank"], name) for name, item in placements.items() if item["rank"] is not None]
     best_rank, best_list = min(ranked) if ranked else (None, None)
     return {"status": "graded", "side": side, "lists": placements, "best_rank": best_rank, "best_list": best_list,
-            "on_list": best_rank is not None, "top3": best_rank is not None and best_rank <= TOP_RANK}
+            "on_list": best_rank is not None, "top3": best_rank is not None and best_rank <= TOP_RANK,
+            "leaders": list_leaders(lists.get(f"{side}:DAY_1"), side)}
 
 
 def _trim(row: dict[str, Any]) -> dict[str, Any]:
@@ -294,7 +349,7 @@ def apply_mover_levels(items: list[Any], rank_of: Callable[[Any], int | None],
 
 # --- Research backtest: which persistent levels best capture final top-3 movers ---
 
-STUDY_VERSION = 3
+STUDY_VERSION = 4
 STUDY_MIN_DAYS = 10
 STUDY_MIN_COVERAGE = 0.5
 STUDY_MAX_DAYS = 60
@@ -334,7 +389,8 @@ def _study_day(path: Path, day: date, lists: dict[str, list[dict[str, Any]]], co
     from .backtest import _snapshot_from
 
     shorts = bool(getattr(config, "allow_shorts", False))
-    final = live_ranks({key: rows for key, rows in lists.items() if key.endswith((":PRE_MARKET", ":DAY_1"))})
+    lead = int(getattr(config, "scan_lead_minutes", 5))
+    final = live_ranks({key: rows for key, rows in lists.items() if key.endswith(":DAY_1")})
     counts = {f"{list_level},{top3_level}": [0, 0, 0, 0] for list_level, top3_level in STUDY_COMBOS}  # steps, picks, list hits, top3 hits
     buckets = {side: {label: [0, 0] for *_, label in _RANK_BUCKETS} | {"unranked": [0, 0]} for side in SIDES}
     last: datetime | None = None
@@ -351,7 +407,7 @@ def _study_day(path: Path, day: date, lists: dict[str, list[dict[str, Any]]], co
                 when = stamp.astimezone(EASTERN)
             except ValueError:
                 continue
-            if (when > now or when.date() != day or not premarket_entry_open(when)
+            if (when > now or when.date() != day or not scan_window_open(when, lead)
                     or (last is not None and when - last < sample)):
                 continue
             try:
@@ -390,7 +446,8 @@ def study_fingerprint(config: BotConfig, sample: timedelta = STUDY_SAMPLE) -> st
     import dataclasses
     import hashlib
 
-    fields = dataclasses.asdict(premarket_strategy(config))
+    fields = {key: value for key, value in dataclasses.asdict(regular_session_strategy(config)).items()
+              if key not in LAB_PARAMETERS}
     payload = {"config": fields, "study": STUDY_VERSION, "sample": sample.total_seconds(), "limit": LIST_LIMIT}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
@@ -400,15 +457,16 @@ def run_top_mover_study(data_dir: str | Path, config: BotConfig, *, now: datetim
     """Replay recorded main rosters against archived final lists for all 25 level combinations.
 
     Credential-free and streaming (one JSONL line at a time, sampled every 5
-    minutes, 04:00 inclusive to regular open exclusive ET). This measures roster
-    ordering, not executable trades or confirmed peaks. The head under each
+    minutes, from the pre-open scan at 09:25 ET to the closing-minute exit,
+    graded against DAY_1). This measures roster ordering, not executable
+    trades or confirmed peaks. The head under each
     (list, top3) level pair is graded against that day's final Top Gainer/Loser
     lists. Finished days are cached, so each is scanned once. A pair is
     recommended only with >= 10 days of picks, >= 50% of level 0/0's coverage,
     a strictly better top-3 rate, and no worse list rate than level 0/0.
     """
     data_dir = Path(data_dir)
-    config = premarket_strategy(config)
+    config = regular_session_strategy(config)
     archive = MoverListArchive(data_dir / "top_movers")
     days = sorted(date.fromisoformat(path.stem) for path in archive.root.glob("*.json")
                   if len(path.stem) == 10 and path.stem[4] == "-")[-max_days:] if archive.root.exists() else []
@@ -426,7 +484,7 @@ def run_top_mover_study(data_dir: str | Path, config: BotConfig, *, now: datetim
         path = data_dir / f"{day.isoformat()}.jsonl"
         lists = archive.load(day)
         window = capture_window(day)
-        if (lists is None or any(f"{side}:{name}" not in lists for side in SIDES for name in ("DAY_1", "PRE_MARKET"))
+        if (lists is None or any(f"{side}:DAY_1" not in lists for side in SIDES)
                 or not path.exists() or window is None or now < window[0]):
             continue
         key = ":".join(f"{stat.st_size}:{stat.st_mtime_ns}" for stat in (path.stat(), archive.path(day).stat()))
@@ -486,8 +544,8 @@ def run_top_mover_study(data_dir: str | Path, config: BotConfig, *, now: datetim
 
 
 __all__ = [
-    "KINDS", "LIST_TYPES", "MAX_LEVEL", "MoverListArchive", "TOP_RANK", "applicable_lists",
+    "KINDS", "LIST_TYPES", "MAX_LEVEL", "MoverListArchive", "TOP_RANK", "adjustment_text", "applicable_lists",
     "apply_mover_levels", "capturable_day", "capture_closed", "capture_window", "fetch_mover_lists",
-    "grade_trade", "list_rank", "live_ranks", "next_trading_day", "rank_cutoff", "review_level",
-    "run_top_mover_study", "session_rank_lists", "study_fingerprint", "trade_day",
+    "grade_trade", "investigation_text", "list_leaders", "list_rank", "live_ranks", "next_trading_day",
+    "rank_cutoff", "review_level", "run_top_mover_study", "session_rank_lists", "study_fingerprint", "trade_day",
 ]

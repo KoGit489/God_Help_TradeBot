@@ -16,12 +16,26 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from .config import BotConfig
+from .config import STRATEGY_EPOCH, BotConfig
 from .monitor import ExitPlan
 from .paper import PaperOrder, Position
 from .schedule import EASTERN, get_trading_session
 
 DEFAULT_STATE_FILE = Path("bot_state.json")
+# Pauses caused only by exhausted gate tightening; a fresh strategy epoch resets the gates they describe.
+LIMIT_PAUSE_REASONS = (
+    "Four-of-five trade target missed at all tightening limits",
+    "Loss refinement reached all tightening limits; manual review required",
+)
+
+
+def peak_allowed_percent(extreme: Decimal, high: Decimal, low: Decimal, tolerance: float, range_fraction: float) -> Decimal:
+    """How far (percent of the extreme) an exit may sit from the day's high/low and still count as the peak.
+
+    The wider of a fixed band and a share of the post-entry high-low range. The live grader and the
+    strategy lab both call this, so the lab tunes against exactly the rule the bot is judged by.
+    """
+    return max(Decimal(str(tolerance)), Decimal(str(range_fraction)) * (high - low) / extreme * 100)
 
 
 class StateStore:
@@ -273,12 +287,15 @@ class EquityPerformanceStore:
         return order.client_order_id or str(order.order_id)
 
     def start_daily_reviews(self, now: datetime) -> None:
+        """Start the current strategy epoch once: archive every older review and begin the loggers clean."""
         previous = self.data["daily_reviews"]
-        if previous is not None and previous.get("strategy") == "premarket-v1":
+        if previous is not None and previous.get("strategy") == STRATEGY_EPOCH:
             return
         self.data["review_archives"].append({
             "archived_at": now.isoformat(), "reviews": self.data["reviews"],
             "fallback_reviews": self.data["fallback_reviews"], "adaptive": self.data["adaptive"],
+            "loss_adaptive": self.data["loss_adaptive"],
+            "loss_refinement_history": self.data["loss_refinement_history"],
             "take_profit_sessions": self.data["take_profit_sessions"],
             "daily_reviews": previous, "top_movers": self.data["top_movers"],
             "profit_reserve_usd": self.data["profit_reserve_usd"],
@@ -286,19 +303,22 @@ class EquityPerformanceStore:
             "paused": self.data["paused"], "pause_reason": self.data.get("pause_reason"),
         })
         self.data["daily_reviews"] = {
-            "strategy": "premarket-v1",
+            "strategy": STRATEGY_EPOCH,
             "started_at": now.isoformat(), "trade_offset": len(self.data["trades"]),
             "main": [], "fallback": [], "peak_results": {},
         }
         self.data["reviews"] = []
         self.data["fallback_reviews"] = []
         self.data["adaptive"] = {}
+        # Gate tightening learned under another strategy does not describe this one.
+        self.data["loss_adaptive"] = {}
+        self.data["loss_refinement_history"] = []
         self.data["top_movers"] = None
         self.data["profit_reserve_usd"] = "0.00"
         self.data["execution_refinements"]["active"] = None
         self.data["take_profit_sessions"] = {}
         self.data["reviewed_count"] = len(self.data["trades"])
-        if self.data.get("pause_reason") == "Four-of-five trade target missed at all tightening limits":
+        if self.data.get("pause_reason") in LIMIT_PAUSE_REASONS:
             self.data["paused"] = False
             self.data.pop("pause_reason", None)
         self.save()
@@ -419,7 +439,8 @@ class EquityPerformanceStore:
                       "exit_average_price": str(Decimal(trade["exit_notional"]) / trade["exit_quantity"]),
                       "outcome": "win" if pnl > 0 else "loss" if pnl < 0 else "flat"}
             self.data["trades"].append(record)
-            if pnl < 0:
+            # A fallback trade holds to the close with no stop, so its losses never teach the main gates.
+            if pnl < 0 and (self.data["daily_reviews"] is None or trade.get("fallback") is not True):
                 record["loss_refinement"] = self._refine_after_loss(record, now, config, min_confirmation)
             completed.append(record)
             del self.data["active"][symbol]
@@ -433,36 +454,48 @@ class EquityPerformanceStore:
             self.data["paused"] = False
             self.data.pop("pause_reason", None)
         reviews = []
+        daily = self.data["daily_reviews"] is not None
         while len(self.data["trades"]) - self.data["reviewed_count"] >= 5:
             start = self.data["reviewed_count"]
             window = self.data["trades"][start:start + 5]
             wins = sum(trade["outcome"] == "win" for trade in window)
+            main = [trade for trade in window if trade.get("fallback") is not True]
+            fallback = [trade for trade in window if trade.get("fallback") is True]
             changes = {}
-            if wins < 4:
-                rules = {
-                    "min_relative_volume": (0.25, 5.0), "min_signals_present": (1, 4),
-                    "max_spread_percent": (-0.1, 0.3), "min_confirmation_score": (0.03, 0.90),
-                }
-                for name, (step, limit) in rules.items():
+            at_limits = False
+            # Each tier answers for its own losses: main losses tighten the main gates, fallback losses
+            # raise the fallback floors (see fallback_tightening_level).
+            if wins < 4 and (not daily or any(trade["outcome"] != "win" for trade in main)):
+                for name, (step, limit) in self._GATE_RULES.items():
                     current = self.data["adaptive"].get(name, min_confirmation if name == "min_confirmation_score" else getattr(config, name))
                     updated = min(current + step, limit) if step > 0 else max(current + step, limit)
                     if (step > 0 and updated > current) or (step < 0 and updated < current):
                         changes[name] = round(updated, 4)
                 self.data["adaptive"].update(changes)
                 if not changes:
-                    self.data["paused"] = True
-                    self.data["pause_reason"] = "Four-of-five trade target missed at all tightening limits"
+                    at_limits = True
+                    if not daily:
+                        self.data["paused"] = True
+                        self.data["pause_reason"] = "Four-of-five trade target missed at all tightening limits"
             review = {"through_trade": start + 5, "reviewed_at": now.isoformat(),
                       "wins": wins, "trades": 5, "target_wins": 4, "changes": changes,
                       "paused": self.data["paused"]}
-            if self.data["daily_reviews"] is not None:
+            if daily:
                 offset = self.data["daily_reviews"]["trade_offset"]
                 review["realized_pnl_usd"] = str(sum((Decimal(trade["realized_pnl_usd"]) for trade in window), Decimal("0.00")))
                 review["cumulative_pnl_usd"] = str(sum((Decimal(trade["realized_pnl_usd"]) for trade in self.data["trades"][offset:start + 5]), Decimal("0.00")))
+                review.update({
+                    "main_trades": len(main), "main_wins": sum(trade["outcome"] == "win" for trade in main),
+                    "fallback_trades": len(fallback), "fallback_wins": sum(trade["outcome"] == "win" for trade in fallback),
+                    "fallback_miss": wins < 4 and any(trade["outcome"] != "win" for trade in fallback),
+                    "at_limits": at_limits,
+                })
             self.data["reviews"].append(review)
+            if daily:
+                review["fallback_level"] = self.fallback_tightening_level
             self.data["reviewed_count"] += 5
             reviews.append(review)
-        if completed and self.data["daily_reviews"] is None:
+        if completed and not daily:
             reviews.extend(self._review_fallback(now))
         if completed or reviews or self.data["paused"] or recovered_fill_pause:
             self.save()
@@ -470,9 +503,9 @@ class EquityPerformanceStore:
 
     @property
     def fallback_tightening_level(self) -> int:
-        daily = self.data["daily_reviews"]
-        if daily is not None:
-            return min(4, sum(review["wins"] < 4 for review in daily["fallback"]))
+        """Persistent 0-4 raise of the fallback's loose floors: one level per missed win-rate review it lost trades in."""
+        if self.data["daily_reviews"] is not None:
+            return min(4, sum(review.get("fallback_miss") is True for review in self.data["reviews"]))
         return min(4, sum(review["wins"] < 4 for review in self.data["fallback_reviews"]))
 
     def peak_tightening_level(self, strategy: str) -> int:
@@ -480,9 +513,15 @@ class EquityPerformanceStore:
         return min(4, sum(review["wins"] < 4 for review in daily[strategy])) if daily else 0
 
     def grade_peak(self, trade: dict[str, Any], now: datetime, high: Decimal,
-                   low: Decimal, tolerance: float) -> list[dict[str, Any]]:
+                   low: Decimal, tolerance: float, range_fraction: float = 0.0) -> list[dict[str, Any]]:
+        """Grade one main trade's exit against the extreme reached after entry.
+
+        A win is an on-time exit within `tolerance` percent of the high (long) or low (short), or inside
+        `range_fraction` of the post-entry high-low range of it, whichever band is wider. A fallback
+        trade holds to the closing minute by design and is not a peak study.
+        """
         daily = self.data["daily_reviews"]
-        if daily is None or not trade.get("daily_peak") or trade["trade_id"] in daily["peak_results"]:
+        if daily is None or not self._is_main_peak_trade(trade) or trade["trade_id"] in daily["peak_results"]:
             return []
         opened = datetime.fromisoformat(trade["opened_at"]).astimezone(EASTERN)
         closed = datetime.fromisoformat(trade.get("last_exit_fill_at", trade["closed_at"])).astimezone(EASTERN)
@@ -497,28 +536,28 @@ class EquityPerformanceStore:
             return []
         extreme = low if trade["direction"] == "short" else high
         distance = abs(exit_price - extreme) / extreme * 100
-        strategy = "fallback" if trade.get("fallback") else "main"
+        allowed = peak_allowed_percent(extreme, high, low, tolerance, range_fraction)
         daily["peak_results"][trade["trade_id"]] = {
-            "strategy": strategy, "win": on_time and distance <= Decimal(str(tolerance)), "on_time": on_time,
+            "strategy": "main", "win": on_time and distance <= allowed, "on_time": on_time,
             "high": str(high), "low": str(low), "exit_price": str(exit_price),
-            "distance_percent": str(distance), "graded_at": now.isoformat(),
+            "distance_percent": str(distance), "allowed_percent": str(allowed.quantize(Decimal("0.0001"))),
+            "graded_at": now.isoformat(),
         }
-        return self._peak_reviews(strategy, now, tolerance)
+        return self._peak_reviews("main", now, tolerance)
 
     def record_missed_peak(self, trade: dict[str, Any], now: datetime, tolerance: float) -> list[dict[str, Any]]:
         daily = self.data["daily_reviews"]
-        if daily is None or not trade.get("daily_peak") or trade["trade_id"] in daily["peak_results"]:
+        if daily is None or not self._is_main_peak_trade(trade) or trade["trade_id"] in daily["peak_results"]:
             return []
         session = get_trading_session(datetime.fromisoformat(trade["opened_at"]).astimezone(EASTERN).date())
         if session is None or now < session.exit_time or trade["exit_quantity"] >= trade["entry_quantity"]:
             return []
-        strategy = "fallback" if trade.get("fallback") else "main"
         trade["peak_window_missed"] = True
         daily["peak_results"][trade["trade_id"]] = {
-            "strategy": strategy, "win": False, "on_time": False, "reason": "unclosed_at_cutoff",
+            "strategy": "main", "win": False, "on_time": False, "reason": "unclosed_at_cutoff",
             "graded_at": now.isoformat(),
         }
-        return self._peak_reviews(strategy, now, tolerance)
+        return self._peak_reviews("main", now, tolerance)
 
     def _peak_reviews(self, strategy: str, now: datetime, tolerance: float) -> list[dict[str, Any]]:
         daily = self.data["daily_reviews"]
@@ -537,7 +576,13 @@ class EquityPerformanceStore:
             review = {"strategy": strategy, "wins": wins, "trades": 5, "target_wins": 4,
                       "through_trade": start + 5, "reviewed_at": now.isoformat(),
                       "tightening_level": min(4, self.peak_tightening_level(strategy) + (wins < 4)),
-                      "tolerance_percent": tolerance}
+                      "tolerance_percent": tolerance,
+                      "misses": [
+                          {"symbol": item["symbol"], "direction": item["direction"],
+                           **{key: daily["peak_results"][item["trade_id"]].get(key)
+                              for key in ("distance_percent", "allowed_percent", "on_time", "reason")}}
+                          for item in window if not daily["peak_results"][item["trade_id"]]["win"]
+                      ]}
             daily[strategy].append(review)
             reviews.append(review)
             start += 5
@@ -627,7 +672,12 @@ class EquityPerformanceStore:
                           "through_trade": start + 5, "reviewed_at": now.isoformat(),
                           "symbols": [trade["symbol"] for trade, _ in window],
                           "ranks": [result["best_rank"] for _, result in window],
-                          "review_level": min(MAX_LEVEL, review_level(history) + (wins < 4))}
+                          "review_level": min(MAX_LEVEL, review_level(history) + (wins < 4)),
+                          "investigation": [
+                              {"symbol": trade["symbol"], "direction": trade["direction"], "day": result["day"],
+                               "rank": result["best_rank"], "leaders": result.get("leaders", [])}
+                              for trade, result in window if result[hit] is not True
+                          ]}
                 history.append(review)
                 review["level"] = self.top_mover_level(kind)
                 reviews.append(review)
@@ -677,7 +727,11 @@ class EquityPerformanceStore:
 
     def _refine_after_loss(self, trade: dict[str, Any], now: datetime, config: BotConfig,
                            min_confirmation: float) -> dict[str, Any]:
-        """Tighten entry gates one bounded step after every losing trade; survives restarts and review resets."""
+        """Tighten entry gates one bounded step after every losing main trade; survives restarts.
+
+        At the limits the daily strategy keeps trading on the tightest gates (the fallback still
+        guarantees the day's trade) rather than pausing; the legacy strategy pauses for review.
+        """
         gates = self.data["loss_adaptive"]
         changes = {}
         for name, (step, limit) in self._GATE_RULES.items():
@@ -686,11 +740,14 @@ class EquityPerformanceStore:
             if updated != current:
                 changes[name] = round(updated, 4)
         gates.update(changes)
-        if not changes:
+        pause = not changes and self.data["daily_reviews"] is None
+        if pause:
             self.data["paused"] = True
             self.data["pause_reason"] = "Loss refinement reached all tightening limits; manual review required"
         entry = {"trade_id": trade.get("trade_id"), "symbol": trade["symbol"], "refined_at": now.isoformat(),
-                 "realized_pnl_usd": trade["realized_pnl_usd"], "changes": changes, "paused": not changes}
+                 "realized_pnl_usd": trade["realized_pnl_usd"], "changes": changes, "paused": pause}
+        if not changes:
+            entry["at_limits"] = True
         self.data["loss_refinement_history"].append(entry)
         return entry
 

@@ -86,15 +86,54 @@ def test_historical_juneteenth_begins_in_2022():
     assert get_trading_session(date(2022, 6, 20)) is None
 
 
-@pytest.mark.parametrize("stamp, allowed", [
-    ("2026-03-06T09:00:00+00:00", True), ("2026-03-09T08:00:00+00:00", True),
-    ("2026-03-09T13:29:59+00:00", True), ("2026-03-09T13:30:00+00:00", False),
-    ("2026-11-02T09:00:00+00:00", True), ("2026-11-02T14:30:00+00:00", False),
-    ("2026-04-03T08:00:00+00:00", False),
+@pytest.mark.parametrize("stamp, scanning, ordering", [
+    ("2026-03-06T14:24:59+00:00", False, False),  # EST: 09:25 ET is 14:25 UTC
+    ("2026-03-06T14:25:00+00:00", True, False),
+    ("2026-03-06T14:29:59+00:00", True, False),
+    ("2026-03-06T14:30:00+00:00", True, True),
+    ("2026-03-06T20:58:59+00:00", True, True),
+    ("2026-03-06T20:59:00+00:00", False, False),  # 15:59 ET: the closing minute is the flatten's
+    ("2026-03-09T13:24:59+00:00", False, False),  # EDT: 09:25 ET is 13:25 UTC
+    ("2026-03-09T13:25:00+00:00", True, False),
+    ("2026-03-09T13:30:00+00:00", True, True),
+    ("2026-03-09T19:58:59+00:00", True, True),
+    ("2026-03-09T19:59:00+00:00", False, False),
+    ("2026-11-02T14:24:59+00:00", False, False),  # back on EST after the fall transition
+    ("2026-11-02T14:25:00+00:00", True, False),
+    ("2026-11-02T14:30:00+00:00", True, True),
+    ("2026-11-02T20:59:00+00:00", False, False),
+    ("2026-11-27T17:58:59+00:00", True, True),    # day-after-Thanksgiving early close: 12:58:59 ET
+    ("2026-11-27T17:59:00+00:00", False, False),  # 12:59 ET is its closing minute
+    ("2026-04-03T14:30:00+00:00", False, False),  # Good Friday
+    ("2026-11-26T14:30:00+00:00", False, False),  # Thanksgiving
+    ("2026-11-28T15:00:00+00:00", False, False),  # Saturday
 ])
-def test_entry_window_follows_dst_and_holidays(stamp, allowed):
-    from god_help_tradebot.schedule import premarket_entry_open
-    assert premarket_entry_open(datetime.fromisoformat(stamp)) is allowed
+def test_scan_and_order_windows_follow_dst_holidays_and_early_closes(stamp, scanning, ordering):
+    from god_help_tradebot.schedule import order_window_open, scan_window_open
+
+    moment = datetime.fromisoformat(stamp)
+    assert scan_window_open(moment) is scanning
+    assert order_window_open(moment) is ordering
+
+
+def test_scan_lead_is_configurable_and_never_reaches_the_prior_session():
+    from god_help_tradebot.schedule import scan_window_open
+
+    assert scan_window_open(datetime(2026, 11, 30, 9, 20, tzinfo=EASTERN), lead_minutes=10)
+    assert not scan_window_open(datetime(2026, 11, 30, 9, 19, 59, tzinfo=EASTERN), lead_minutes=10)
+    assert not scan_window_open(datetime(2026, 11, 28, 9, 25, tzinfo=EASTERN))  # a Saturday has no session to scan for
+
+
+@pytest.mark.parametrize("day, expected", [
+    (date(2026, 11, 30), datetime(2026, 11, 30, 19, 59, tzinfo=EASTERN)),
+    (date(2026, 11, 27), datetime(2026, 11, 27, 16, 59, tzinfo=EASTERN)),  # early close: late trading ends at 17:00
+    (date(2026, 11, 26), None),
+    (date(2026, 11, 28), None),
+])
+def test_last_trading_minute_uses_the_real_extended_close(day, expected):
+    from god_help_tradebot.schedule import last_trading_minute
+
+    assert last_trading_minute(day) == expected
 
 
 def test_bad_calendar_override_fails_closed(tmp_path, monkeypatch):

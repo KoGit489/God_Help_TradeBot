@@ -12,7 +12,7 @@ import argparse
 import sys
 
 from .botconfig import load_bot_config
-from .config import premarket_strategy
+from .config import regular_session_strategy
 from .runner import run_bot
 
 
@@ -71,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.check_account:
         return check_account()
-    config = premarket_strategy(load_bot_config(args.config_file))
+    config = regular_session_strategy(load_bot_config(args.config_file))
     if args.backtest:
         from .backtest import load_timeline, run_backtest
 

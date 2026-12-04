@@ -30,11 +30,11 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable
 
-from .config import BotConfig, premarket_strategy
+from .config import BotConfig, regular_session_strategy
 from .monitor import LoopSummary, MonitorLoop
 from .paper import OrderSide, OrderStatus, OrderType, PaperOrder, PaperBroker, Position, Quote
 from .screen import MarketSnapshot, ProfiledCandidate
-from .schedule import EASTERN, equity_order_session, extended_close, get_trading_session, premarket_entry_open, trading_period_day
+from .schedule import EASTERN, equity_order_session, extended_close, get_trading_session, order_window_open, trading_period_day
 from .state import EquityPerformanceStore
 
 
@@ -168,17 +168,17 @@ def run_backtest(
 ) -> BacktestResult:
     """Replay a timeline through the real MonitorLoop with a PaperBroker.
 
-    The default premarket replay requires recorded depth, borrow for shorts,
+    The default regular-session replay requires recorded depth, borrow for shorts,
     and reports for confirmation checks. A caller can explicitly select a
     legacy non-peak config for the original simplified PaperBroker study.
     """
-    config = config or premarket_strategy(BotConfig())
+    config = config or regular_session_strategy(BotConfig())
     result = BacktestResult()
     if not timeline:
         return result
     with TemporaryDirectory(prefix="tradebot-backtest-", dir=Path.cwd()) as directory:
         if config.daily_peak_mode:
-            config = premarket_strategy(config)
+            config = regular_session_strategy(config)
             metrics = _run_observed_replay(merge_observations(timeline), config, Path(directory),
                                            ExecutionStress(slippage_bps=0, fee_per_share=0),
                                            starting_cash=starting_cash, confirmation_override=confirmation,
@@ -228,8 +228,9 @@ class ExecutionStress:
     # Overnight (20:00-04:00) books are thinner: extra spread and partial fills.
     night_spread_multiplier: float = 1.0
     night_partial_fraction: float = 1.0
-    premarket_spread_multiplier: float = 1.0
-    premarket_partial_fraction: float = 1.0
+    # Applies while entries may be placed (the open to the closing minute): thin-book stress.
+    entry_spread_multiplier: float = 1.0
+    entry_partial_fraction: float = 1.0
     reject_stops: bool = False
 
 
@@ -335,11 +336,11 @@ class ResearchBroker(_ReplayBroker):
         order = super().submit_order(symbol, side, quantity, order_type, trading_session=trading_session, **kwargs)
         position = self.get_position(symbol)
         entry = side is OrderSide.SHORT or (side is OrderSide.BUY and (not position or position.quantity >= 0))
-        if entry and premarket_entry_open(self.now):
+        if entry and order_window_open(self.now):
             # A sparse tape must not fill a resting entry with a post-window quote.
             session = get_trading_session(self.now.date())
             assert session is not None
-            self._entry_cutoffs[order.order_id] = session.market_open
+            self._entry_cutoffs[order.order_id] = session.exit_time
         order.client_order_id = kwargs.get("client_order_id") or f"simulation-{order.order_id}"
         return order
 
@@ -357,8 +358,8 @@ class ResearchBroker(_ReplayBroker):
         if session == "NIGHT" and quote.symbol not in self.overnight_symbols:
             return []
         partial = self.stress.partial_fraction * (self.stress.night_partial_fraction if session == "NIGHT" else 1.0)
-        if premarket_entry_open(self.now):
-            partial *= self.stress.premarket_partial_fraction
+        if order_window_open(self.now):
+            partial *= self.stress.entry_partial_fraction
         filled = []
         for order in list(self.orders.values()):
             if order.status is not OrderStatus.OPEN or order.symbol != quote.symbol:
@@ -420,7 +421,7 @@ class _RecordedMonitor(MonitorLoop):
 
 def run_research_backtest(timeline: list[dict[str, Any]], config: BotConfig, directory: Path,
                           stress: ExecutionStress | None = None, *, starting_cash: float = 100000) -> dict[str, Any]:
-    return _run_observed_replay(timeline, premarket_strategy(config), directory, stress or ExecutionStress(),
+    return _run_observed_replay(timeline, regular_session_strategy(config), directory, stress or ExecutionStress(),
                                 starting_cash=starting_cash)
 
 
@@ -528,8 +529,8 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
         night = equity_order_session(when) == "NIGHT"
         spread_multiplier = Decimal(str(stress.spread_multiplier)) * (
             Decimal(str(stress.night_spread_multiplier)) if night else Decimal("1"))
-        if premarket_entry_open(when):
-            spread_multiplier *= Decimal(str(stress.premarket_spread_multiplier))
+        if order_window_open(when):
+            spread_multiplier *= Decimal(str(stress.entry_spread_multiplier))
         for raw in step.get("quotes", []):
             quote = _quote_from(raw)
             midpoint = (quote.bid + quote.ask) / 2
@@ -567,7 +568,8 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
         closed_equity *= 1 + net / float(trade["entry_notional"])
         closed_peak = max(closed_peak, closed_equity)
         closed_drawdown = max(closed_drawdown, (closed_peak - closed_equity) / closed_peak)
-    attempts = ledger.data["trades"] + list(ledger.data["active"].values())
+    # A fallback trade is designed to ride to the closing minute, so only main trades have a peak/stop window to miss.
+    attempts = [trade for trade in ledger.data["trades"] + list(ledger.data["active"].values()) if not trade.get("fallback")]
     on_time = 0
     missed = 0
     for trade in attempts:

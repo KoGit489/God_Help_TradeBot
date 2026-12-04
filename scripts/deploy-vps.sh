@@ -19,8 +19,9 @@ from datetime import datetime
 from pathlib import Path
 from god_help_tradebot.schedule import EASTERN, equity_order_session
 
-# TRADEBOT_DEPLOY_WHEN_FLAT=1 permits an in-session (04:00-20:00 or overnight) deploy, but only while the ledger below is flat;
-# the check repeats after the service stops, so an entry placed meanwhile aborts and restarts it.
+# TRADEBOT_DEPLOY_WHEN_FLAT=1 permits a deploy while any session accepts orders (including the regular 09:30 session),
+# but only while the ledger below is flat; the check repeats after the service stops, so an entry placed meanwhile
+# aborts and restarts it.
 if equity_order_session(datetime.now(EASTERN)) != "CLOSED" and os.environ.get("TRADEBOT_DEPLOY_WHEN_FLAT") != "1":
     raise SystemExit("Deploy outside the trading window so position management is not interrupted "
                      "(or set TRADEBOT_DEPLOY_WHEN_FLAT=1 to deploy now while the ledger is flat).")
@@ -54,7 +55,8 @@ for file in bot_state.json bot_config.json study_state.json exchange_calendar.js
 done
 if [[ ${TRADEBOT_ARCHIVE_LOGS:-0} == 1 ]]; then
   mkdir "$release/logs"
-  for log in bot.log trade_accuracy.log main_peak.log fallback_peak.log top_mover.log top3_mover.log; do
+  for log in bot.log win_rate.log peak_study.log top_mover.log top3_mover.log strategy_lab.log \
+      trade_accuracy.log main_peak.log fallback_peak.log; do
     for file in "$log" "$log.1" "$log.2" "$log.3"; do
       if [[ -f $file && ! -L $file ]]; then mv -- "$file" "$release/logs/"; fi
     done

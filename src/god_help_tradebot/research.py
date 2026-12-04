@@ -12,30 +12,34 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .backtest import ExecutionStress, load_timeline, merge_observations, run_research_backtest
-from .config import BotConfig, premarket_strategy
-from .schedule import EASTERN, premarket_entry_open
+from .config import LAB_BOUNDS, LAB_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
+from .schedule import EASTERN, order_window_open
 
 
 BOUNDS = {"max_limit_slippage_percent": (0.1, 0.5), "entry_chase_polls": (1, 4), "exit_chase_polls": (1, 4)}
+LAB_FINDINGS_VERSION = 1
 MINIMUMS = {"training": 100, "validation": 50, "holdout": 30, "shadow": 30}
-EXECUTION_RULES = "premarket-0400-open-single-tier-full-bp-core-native-stop10-no-flatten-v5"
-# Every promotion must survive each scenario, including thin premarket books.
+EXECUTION_RULES = "regular-0925-scan-0930-open-main-fallback-core-native-stop10-peak-close-flatten-v6"
+# Every promotion must survive each scenario, including thin books while entries are open.
 STRESS_SCENARIOS = (
     ExecutionStress(spread_multiplier=2, slippage_bps=10),
     ExecutionStress(partial_fraction=0.5, reject_every=7),
     ExecutionStress(outage_every=5, disable_borrow=True),
     ExecutionStress(reject_stops=True, slippage_bps=10),
-    ExecutionStress(premarket_spread_multiplier=3, premarket_partial_fraction=0.25, slippage_bps=10),
+    ExecutionStress(entry_spread_multiplier=3, entry_partial_fraction=0.25, slippage_bps=10),
 )
 POLICY = {"version": 1, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
           "minimum_trades": MINIMUMS, "requires_positive_net_pnl": True, "no_worse_drawdown": True,
           "execution_only": True, "requires_flat_promotion": True}
 
 
-def write_json(path: Path, payload: Any) -> None:
+def write_json(path: Path, payload: Any, *, compact: bool = False) -> None:
+    """Atomically write JSON; compact pages keep multi-year bar archives inside the storage budget."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    text = (json.dumps(payload, separators=(",", ":"), allow_nan=False) if compact
+            else json.dumps(payload, indent=2, allow_nan=False))
+    temporary.write_text(text + "\n", encoding="utf-8")
     temporary.replace(path)
 
 
@@ -51,7 +55,7 @@ def valid_parameters(parameters: Any) -> bool:
 
 
 def fixed_fingerprint(config: BotConfig) -> str:
-    fixed = {key: value for key, value in asdict(config).items() if key not in BOUNDS}
+    fixed = {key: value for key, value in asdict(config).items() if key not in BOUNDS and key not in LAB_PARAMETERS}
     fixed["execution_rules"] = EXECUTION_RULES
     return hashlib.sha256(json.dumps(fixed, sort_keys=True).encode()).hexdigest()
 
@@ -63,7 +67,7 @@ def _candidate_version(parameters: dict[str, Any], dataset: str, fixed: str) -> 
 
 def _entry_days(steps: list[dict[str, Any]]) -> list[date]:
     stamps = (datetime.fromisoformat(step["time"]).astimezone(EASTERN) for step in steps if step.get("snapshots"))
-    return sorted({stamp.date() for stamp in stamps if premarket_entry_open(stamp)})
+    return sorted({stamp.date() for stamp in stamps if order_window_open(stamp)})
 
 
 def _day(step: dict[str, Any]) -> str:
@@ -97,7 +101,7 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig) -> tuple[di
         reasons.append("no historical timeline")
     days = _entry_days(steps)
     if not days:
-        reasons.append("no premarket entry observations")
+        reasons.append("no regular-session entry observations")
     maximum_available = manifest.get("coverage_mode") == "maximum_available"
     coverage_sufficient = False
     if maximum_available:
@@ -124,7 +128,7 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig) -> tuple[di
     borrow_observed = False
     for step in steps:
         when = datetime.fromisoformat(step["time"]).astimezone(EASTERN)
-        entry_window = premarket_entry_open(when)
+        entry_window = order_window_open(when)
         borrow_observed |= entry_window and bool(step["shortable"])
         for snapshot in step["snapshots"]:
             if snapshot["symbol"] not in symbols:
@@ -202,7 +206,7 @@ class ResearchPipeline:
     def initialize(self, config: BotConfig) -> None:
         if not (self.root / "policy.json").exists():
             write_json(self.root / "policy.json", POLICY)
-        config = premarket_strategy(config)
+        config = regular_session_strategy(config)
         previous = read_json(self.root / "baseline.json")
         # Preserve frozen execution knobs, not stale strategy parameters.
         if previous is None or fixed_fingerprint(BotConfig(**previous)) != fixed_fingerprint(config):
@@ -235,7 +239,7 @@ class ResearchPipeline:
             lock.unlink(missing_ok=True)
 
     def _run(self, now: datetime) -> dict[str, Any]:
-        config = premarket_strategy(BotConfig(**read_json(self.root / "baseline.json")))
+        config = regular_session_strategy(BotConfig(**read_json(self.root / "baseline.json")))
         state = read_json(self.root / "state.json")
         if state is None:
             state = {"version": 1, "experiments": []}
@@ -263,7 +267,7 @@ class ResearchPipeline:
                 return self.save(state, "blocked_dataset_changed", reason="freeze dataset through holdout/shadow validation; new experiments need new holdout data")
             write_json(self.root / "reports" / f"{selected['version']}.json", state)
             previous_holdout = state["tested_through"]
-            config = premarket_strategy(BotConfig(**read_json(self.root / "active-baseline.json", asdict(config))))
+            config = regular_session_strategy(BotConfig(**read_json(self.root / "active-baseline.json", asdict(config))))
             write_json(self.root / "baseline.json", asdict(config))
             state = {"version": 1, "experiments": state["experiments"], "audit": audit, "prior_holdout_end": previous_holdout,
                      "execution_rules": EXECUTION_RULES, "fixed_fingerprint": fixed_fingerprint(config)}
@@ -283,7 +287,7 @@ class ResearchPipeline:
             development = [step for step in steps if _day(step) < holdout_day.isoformat()]
             development_days = _entry_days(development)
             if len(development_days) < 2:
-                return self.save(state, "blocked_data", reason="insufficient premarket development dates")
+                return self.save(state, "blocked_data", reason="insufficient regular-session development dates")
             validation_start = development_days[int(len(development_days) * 0.6)]
             training = [step for step in development if _day(step) < validation_start.isoformat()]
             state["benchmark"] = self.evaluate(steps, config)
@@ -406,9 +410,10 @@ def valid_promotion(promotion: Any) -> bool:
 
 
 class ResearchWorker:
-    def __init__(self, root: Path, data: Path) -> None:
+    def __init__(self, root: Path, data: Path, log_dir: Path | None = None) -> None:
         self.root = root
         self.data = data
+        self.log_dir = log_dir or root
         self.process = None
         self.last_launch = 0.0
 
@@ -423,14 +428,15 @@ class ResearchWorker:
         if self.last_launch and clock - self.last_launch < 3600:
             return
         self.last_launch = clock
-        config = premarket_strategy(config)
+        config = regular_session_strategy(config)
         pipeline = ResearchPipeline(self.root, self.data)
         pipeline.initialize(config)
         write_json(self.root / "active-baseline.json", asdict(config))
         environment = {key: value for key, value in os.environ.items() if key.upper() in
                        ("PATH", "PYTHONPATH", "SYSTEMROOT", "WINDIR", "HOME", "LANG", "LC_ALL", "TMP", "TEMP")}
         with (self.root / "worker.log").open("a", encoding="utf-8") as output:
-            self.process = subprocess.Popen([sys.executable, "-m", "god_help_tradebot.research", "--root", str(self.root), "--data", str(self.data)],
+            self.process = subprocess.Popen([sys.executable, "-m", "god_help_tradebot.research", "--root", str(self.root), "--data", str(self.data),
+                                             "--log-dir", str(self.log_dir)],
                                             stdin=subprocess.DEVNULL, stdout=output, stderr=output, env=environment)
 
     def close(self) -> None:
@@ -446,10 +452,68 @@ class ResearchWorker:
             lock.unlink(missing_ok=True)
 
 
+def lab_parameters(findings: Any) -> dict[str, float] | None:
+    """The strategy lab's published parameters, or None unless the whole file is current and well formed."""
+    if not (isinstance(findings, dict) and findings.get("version") == LAB_FINDINGS_VERSION
+            and findings.get("strategy_epoch") == STRATEGY_EPOCH and isinstance(findings.get("parameters"), dict)):
+        return None
+    parameters = findings["parameters"]
+    if not set(parameters) <= set(LAB_PARAMETERS):
+        return None
+    for key, value in parameters.items():
+        if type(value) not in (int, float) or not math.isfinite(value) or not LAB_BOUNDS[key][0] <= value <= LAB_BOUNDS[key][1]:
+            return None
+    return {key: float(value) for key, value in parameters.items()}
+
+
 class ExecutionController:
     def __init__(self, root: Path) -> None:
         self.root = root
         self._mover_sync_at: float | None = None
+        self._lab_sync_at: float | None = None
+        self._lab_report_at: str | None = None
+
+    def sync_lab_findings(self, loop: Any, summary: Any = None, *, force: bool = False) -> None:
+        """Adopt parameters the strategy lab published (its own gates already passed), only while flat.
+
+        `force` (startup) skips the throttle and the flat check, because nothing has traded yet. A missing,
+        stale or malformed findings file changes nothing, so the configured value always remains the fallback.
+        """
+        import time
+
+        from .monitor import LoopEvent
+
+        clock = time.monotonic()
+        if not force and self._lab_sync_at is not None and clock - self._lab_sync_at < 600:
+            return
+        self._lab_sync_at = clock
+        ledger = loop.performance_store
+        if ledger is None or not loop.config.daily_peak_mode:
+            return
+        findings = read_json(self.root / "lab-findings.json")
+        parameters = lab_parameters(findings)
+        if parameters is None:
+            return
+        events = []
+        generated = str(findings.get("checked_at"))
+        if summary is not None and generated != self._lab_report_at:
+            self._lab_report_at = generated
+            events.append(LoopEvent("strategy_lab_report", "account", str(findings.get("summary") or f"strategy lab ran at {generated}")))
+        changed = {key: value for key, value in parameters.items() if getattr(loop._base_config, key) != value}
+        flat = not (loop.exit_plans or loop._pending_limit or loop._pending_exits or ledger.data.get("active")
+                    or ledger.data.get("orders") or ledger.data.get("allocation"))
+        if changed and (force or flat):
+            before = {key: getattr(loop._base_config, key) for key in changed}
+            loop._base_config = replace(loop._base_config, **changed)
+            loop.config = ledger.effective_config(loop._base_config)
+            evidence = findings.get("evidence") if isinstance(findings.get("evidence"), dict) else {}
+            events.append(LoopEvent(
+                "strategy_lab_applied", "account",
+                "applied while flat: " + ", ".join(f"{key} {before[key]:.2f}% -> {value:.2f}%" for key, value in changed.items())
+                + f"; validation hit rate {evidence.get('previous_valid_hit_rate')}% -> {evidence.get('valid_hit_rate')}% "
+                  f"over {evidence.get('samples')} samples on {evidence.get('days')} days"))
+        if summary is not None:
+            summary.events.extend(events)
 
     def sync_top_mover_floor(self, loop: Any, summary: Any) -> None:
         """Raise (never lower) the persistent top-mover floors the research study recommends."""
@@ -487,6 +551,13 @@ class ExecutionController:
                 ))
 
     def restore(self, loop: Any) -> None:
+        self._restore_refinements(loop)
+        try:
+            self.sync_lab_findings(loop, force=True)
+        except (OSError, ValueError):
+            pass  # advisory file; an unreadable one leaves the configured values in force
+
+    def _restore_refinements(self, loop: Any) -> None:
         refinements = loop.performance_store.data["execution_refinements"]
         active = refinements["active"]
         if active is not None:
@@ -559,6 +630,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Isolated, credential-free strategy research")
     parser.add_argument("--root", default="research")
     parser.add_argument("--data", default="data")
+    parser.add_argument("--log-dir", default=None, help="directory for strategy_lab.log (default: --root)")
     parser.add_argument("--audit", action="store_true")
     args = parser.parse_args()
     if hasattr(os, "nice"):
@@ -574,7 +646,7 @@ def main() -> None:
         resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
     pipeline = ResearchPipeline(args.root, args.data)
     from .botconfig import load_bot_config
-    config = premarket_strategy(BotConfig(**read_json(pipeline.root / "active-baseline.json", asdict(load_bot_config()))))
+    config = regular_session_strategy(BotConfig(**read_json(pipeline.root / "active-baseline.json", asdict(load_bot_config()))))
     pipeline.initialize(config)
     if not args.audit:
         try:
@@ -585,6 +657,12 @@ def main() -> None:
                                            cache_path=pipeline.root / "top-mover-study-cache.json"))
         except Exception as error:  # the study never blocks the execution research below
             write_json(pipeline.root / "top-mover-study-error.json", {"error": type(error).__name__, "detail": str(error)})
+        try:
+            from .strategy_lab import run_strategy_lab
+
+            run_strategy_lab(pipeline.root, config, log_dir=args.log_dir or pipeline.root)
+        except Exception as error:  # nor does the strategy lab
+            write_json(pipeline.root / "strategy-lab-error.json", {"error": type(error).__name__, "detail": str(error)})
     try:
         if args.audit:
             report, _ = audit_dataset(pipeline.root / "history", datetime.now(timezone.utc), config)

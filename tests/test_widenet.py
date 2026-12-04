@@ -69,7 +69,7 @@ class _WideScreener:
         return self._response(f"{rank_type}{direction}")
 
     def list_most_active(self, category, rank_type=None, sort_by=None, direction=None):
-        assert sort_by in ("RELATIVE_VOLUME_10D", "VOLUME", "TURNOVER", "AMPLITUDE")
+        assert sort_by == rank_type and sort_by in ("RELATIVE_VOLUME_10D", "VOLUME", "AMPLITUDE")
         return self._response(rank_type)
 
 
@@ -88,8 +88,8 @@ def _wide_broker(overlap=False):
 def test_full_rankings_use_bounded_rotating_quote_batches() -> None:
     broker, batches = _wide_broker()
     first = discover_market_snapshots(broker, BotConfig(), allow_shorts=True)
-    assert len(broker.session.data_client.screener.calls) == 11
-    assert first.unique_symbols == 2200
+    assert len(broker.session.data_client.screener.calls) == 9
+    assert first.unique_symbols == 1800
     assert len(first.snapshots) == 400
     assert len(batches) == 4
     assert all(len(batch) <= 100 for batch in batches)
@@ -99,7 +99,7 @@ def test_full_rankings_use_bounded_rotating_quote_batches() -> None:
         results.append(discover_market_snapshots(
             broker, BotConfig(), allow_shorts=True, quote_offset=results[-1].next_offset,
         ))
-    assert len({snapshot.symbol for result in results for snapshot in result.snapshots}) == 2200
+    assert len({snapshot.symbol for result in results for snapshot in result.snapshots}) == 1800
 
 
 def test_overlapping_rankings_are_deduplicated_before_quotes() -> None:

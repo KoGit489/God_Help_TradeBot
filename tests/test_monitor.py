@@ -205,7 +205,7 @@ def test_core_screener_price_fallback_skips_live_quote_request():
 
 
 @pytest.mark.parametrize("profile,side", [("momentum", OrderSide.BUY), ("loser", OrderSide.SHORT)])
-def test_core_screener_estimate_cannot_authorize_premarket_strategy_entry(tmp_path, profile, side):
+def test_core_screener_estimate_sizes_a_long_market_entry_but_never_a_short(tmp_path, profile, side):
     broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
     broker.session = None
     broker.get_latest_quote = lambda symbol: None
@@ -222,7 +222,14 @@ def test_core_screener_estimate_cannot_authorize_premarket_strategy_entry(tmp_pa
     summary = LoopSummary()
     loop._enter((ProfiledCandidate(RankedCandidate(snapshot, 1.0), profile), False), summary)
 
-    assert not summary.entries and not paper.orders
+    if side is OrderSide.BUY:
+        # A CORE market order needs no limit price; the estimate only sizes it, within 2% headroom of $1,000.
+        order, = summary.entries
+        assert (order.side, order.order_type, order.quantity, order.trading_session) == (OrderSide.BUY, OrderType.MARKET, 98, "CORE")
+        assert [event.kind for event in summary.events][:2] == ["quote_fallback", "entry"]
+    else:
+        assert not summary.entries and not paper.orders  # short exposure is sized from a live ask only
+        assert summary.events[-1].kind == "entry_quote_wait"
 
 
 def test_expired_screener_cache_cannot_authorize_quote_fallback():
@@ -238,7 +245,7 @@ def test_expired_screener_cache_cannot_authorize_quote_fallback():
     assert summary.events[-1].kind == "quote_rejected"
 
 
-def test_premarket_short_cannot_turn_screen_price_into_limit(tmp_path):
+def test_a_rejected_market_entry_never_becomes_a_limit_priced_from_a_screen_estimate(tmp_path):
     broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
     broker.session = None
     broker.get_latest_quote = lambda symbol: None
@@ -251,16 +258,17 @@ def test_premarket_short_cannot_turn_screen_price_into_limit(tmp_path):
 
     broker.submit_order = reject_market
     loop = MonitorLoop(broker, BotConfig(full_account_allocation=True, daily_peak_mode=True),
-                       allow_shorts=True, now_provider=lambda: _open_market_now().replace(hour=5),
+                       allow_shorts=True, now_provider=_open_market_now,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"))
     snapshot = replace(_snapshot("TEST", 10, 9, 11), bid=10, ask=10, live_quote_available=False)
     loop._discovery_cache = [snapshot]
     loop._discovery_at = monotonic()
     summary = LoopSummary()
-    loop._enter((ProfiledCandidate(RankedCandidate(snapshot, 1.0), "loser"), False), summary)
-    assert attempts == []
+    loop._enter((ProfiledCandidate(RankedCandidate(snapshot, 1.0), "momentum"), False), summary)
+    assert attempts == [OrderType.MARKET]  # the limit retry is refused: no executable quote to price it from
     assert not summary.entries
-    assert summary.events[-1].kind == "quote_rejected"
+    assert summary.events[-1].kind == "entry_quote_wait"
+    assert ("TEST", "CORE", _open_market_now().date()) in loop._limit_only
 
 
 def test_valid_but_wide_live_quote_remains_rejected():

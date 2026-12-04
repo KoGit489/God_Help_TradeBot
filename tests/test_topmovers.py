@@ -12,6 +12,7 @@ import god_help_tradebot.topmovers as topmovers
 from god_help_tradebot import BotConfig, MonitorLoop
 from god_help_tradebot.autoscreen import DESCENDING, discover_market_snapshots
 from god_help_tradebot.broker import WebullSandboxBroker
+from god_help_tradebot.config import STRATEGY_EPOCH
 from god_help_tradebot.monitor import LoopSummary
 from god_help_tradebot.paper import OrderSide, OrderStatus, OrderType, PaperOrder
 from god_help_tradebot.patterns import Bar, head_shoulders_score, inverse_head_shoulders_score
@@ -97,7 +98,9 @@ def test_trades_are_graded_on_their_direction_list_across_the_sessions_they_held
     assert applicable_lists(premarket) == ("DAY_1", "PRE_MARKET")
     assert grade_trade(premarket, lists) | {"lists": None} == {
         "status": "graded", "side": "gainers", "lists": None, "best_rank": 1, "best_list": "PRE_MARKET",
-        "on_list": True, "top3": True}
+        "on_list": True, "top3": True,
+        "leaders": [{"rank": 1, "symbol": "XXX", "change_percent": 90.0, "price": 5.0},
+                    {"rank": 2, "symbol": "AAA", "change_percent": 40.0, "price": 5.0}]}  # the wrong-way STALE row is excluded
     assert applicable_lists(_trade(opened=(10, 0), closed=(11, 0))) == ("DAY_1",)
     late = _trade("LATE", opened=(15, 30), closed=(19, 0))
     assert applicable_lists(late) == ("DAY_1", "AFTER_MARKET")
@@ -265,12 +268,13 @@ def test_discovery_attaches_the_live_session_ranks():
         result = discover_market_snapshots(broker, config, allow_shorts=shorts, allow_price_fallback=True, now=now)
         return {snapshot.symbol: (snapshot.gainer_rank, snapshot.loser_rank) for snapshot in result.snapshots}
 
-    # PRE_MARKET is scanned only before the open, so DDD and EEE are not discovered during the core session.
+    # The PRE_MARKET lists are scanned only before the open (the 09:25 pre-open scan), so DDD and EEE are not
+    # discovered during the core session.
     assert ranks(_at(MONDAY, 11)) == {"AAA": (1, None), "BBB": (1, None), "CCC": (None, 1)}
-    # Shorts trade pre-market, so the PRE_MARKET Top Losers list feeds short candidates and loser ranks.
-    assert ranks(_at(MONDAY, 8)) == {"AAA": (2, None), "BBB": (None, None), "CCC": (None, 2), "DDD": (1, None),
-                                     "EEE": (None, 1)}
-    assert "EEE" not in ranks(_at(MONDAY, 8), shorts=False)
+    # The pre-open scan ranks candidates on today's PRE_MARKET lists, and Top Losers feed the short candidates.
+    assert ranks(_at(MONDAY, 9, 25)) == {"AAA": (2, None), "BBB": (None, None), "CCC": (None, 2), "DDD": (1, None),
+                                         "EEE": (None, 1)}
+    assert "EEE" not in ranks(_at(MONDAY, 9, 25), shorts=False)
     assert set(ranks(None).values()) == {(None, None)}
 
 
@@ -315,25 +319,22 @@ def test_monitor_archives_final_lists_then_grades_main_trades(tmp_path):
     assert summary.events == [] and len(screener.calls) == 6
 
 
-def test_overnight_entries_skip_list_grading_but_day_entries_held_overnight_are_graded(tmp_path):
+def test_a_trade_carried_past_the_close_is_graded_on_the_lists_of_the_day_it_opened(tmp_path):
     tuesday = MONDAY + timedelta(days=1)
-    clock = [_at(tuesday, 3)]
+    clock = [_at(MONDAY, 20, 30)]
     screener = _ListScreener({"gainers:DAY_1": [_row("HELD", 0.9)], "losers:DAY_1": [_row("ZZZ", -0.5)]})
     ledger, loop = _review_loop(tmp_path, screener, clock)
     ledger.start_daily_reviews(_at(MONDAY, 10))
-    held = _close(ledger, 1, "HELD", _at(tuesday, 2), opened=_at(MONDAY, 10))
-    night = _close(ledger, 2, "NITE", _at(tuesday, 2, 30), opened=_at(MONDAY, 21))
-    for historical in (held, night):
-        historical.pop("strategy", None)  # legacy trades predate the new epoch
-    assert topmovers.trade_day(held) == topmovers.trade_day(night) == MONDAY  # 04:00-04:00 period
-    assert topmovers.opened_after_lists_final({**night, "closed_at": _at(tuesday, 4, 5).isoformat()})
+    assert [(event.kind, event.symbol) for event in _review(loop)] == [("top_mover_capture", "market")]
+    clock[0] = _at(tuesday, 9, 40)  # the carried position is only flattened at the next open
+    held = _close(ledger, 1, "HELD", _at(tuesday, 9, 31), opened=_at(MONDAY, 10))
+    assert (held["strategy"], topmovers.trade_day(held), applicable_lists(held)) == (STRATEGY_EPOCH, MONDAY, ("DAY_1",))
     events = _review(loop)
-    assert [(event.kind, event.symbol) for event in events] == [
-        ("top_mover_capture", "market"), ("top_mover_result", "HELD"), ("top3_mover_result", "HELD"),
-        ("top_mover_not_applicable", "NITE")]
-    results = ledger.data["top_movers"]["results"]
-    assert results[held["trade_id"]]["best_rank"] == 1 and results[held["trade_id"]]["on_list"]
-    assert results[night["trade_id"]]["status"] == "not_applicable" and ledger.top_mover_pending() == []
+    assert [(event.kind, event.symbol) for event in events] == [("top_mover_result", "HELD"), ("top3_mover_result", "HELD")]
+    assert events[0].detail == "long 2026-11-30: Top Gainer list hit (#1 on DAY_1)"
+    result = ledger.data["top_movers"]["results"][held["trade_id"]]
+    assert (result["status"], result["best_rank"], result["day"]) == ("graded", 1, MONDAY.isoformat())
+    assert ledger.top_mover_pending() == []
 
 
 def test_monitor_excludes_a_day_whose_lists_were_never_archived(tmp_path):
@@ -354,20 +355,79 @@ def test_monitor_excludes_a_day_whose_lists_were_never_archived(tmp_path):
     assert ledger.top_mover_pending() == []
 
 
+def test_investigation_text_names_the_real_leaders_and_the_adjustment_in_force():
+    leaders = [{"rank": 1, "symbol": "XXX", "change_percent": 90.0, "relative_volume": 6.2},
+               {"rank": 2, "symbol": "YYY", "change_percent": 12.5},
+               {"rank": 3, "symbol": "ZZZ", "change_percent": 8.0, "relative_volume": 1.1},
+               {"rank": 4, "symbol": "WWW", "change_percent": 7.0}]
+    line = {"symbol": "AAA", "direction": "long", "day": "2026-11-30", "rank": 40, "leaders": leaders}
+    assert topmovers.investigation_text(line, {"kind": "list", "level": 2}) == (
+        "long 2026-11-30: finished #40; the list was actually led by #1 XXX +90.0% on 6.2x relative volume; "
+        "#2 YYY +12.5%; #3 ZZZ +8.0% on 1.1x relative volume; #4 WWW +7.0% (XXX: volume surge + outsized move). "
+        "Adjustment now in force (level 2/4, persistent): main candidates must hold a live rank within the top 200.")
+    assert topmovers.investigation_text({**line, "rank": None, "direction": "short"}, {"kind": "top3", "level": 3}) == (
+        "short 2026-11-30: was not on the list; the list was actually led by #1 XXX +90.0% on 6.2x relative volume; "
+        "#2 YYY +12.5%; #3 ZZZ +8.0% on 1.1x relative volume (XXX: volume surge + outsized move). "
+        "Adjustment now in force (level 3/4, persistent): main candidates are ordered by their live board rank "
+        "and must hold a live rank within the top 25.")
+    bare = {"symbol": "AAA", "direction": "long", "day": "2026-11-30", "rank": None}
+    assert topmovers.investigation_text(bare, {"kind": "list", "level": 1}) == (
+        "long 2026-11-30: was not on the list; the list's leaders were not recorded. Adjustment now in force "
+        "(level 1/4, persistent): main candidates already on a live board now rank ahead of unlisted ones.")
+    for level in (2, 3, 4):  # the wording can never drift from the cutoffs apply_mover_levels really enforces
+        assert f"top {topmovers.rank_cutoff(level, 0)}" in topmovers.adjustment_text("list", level)
+        assert f"top {topmovers.rank_cutoff(0, level)}" in topmovers.adjustment_text("top3", level)
+
+
+def test_a_missed_review_investigates_the_real_leaders_and_the_adjustment_persists(tmp_path):
+    clock = [_at(MONDAY, 20, 30)]
+    board = [_row("RANK1", 0.40) | {"relative_volume_10d": 6.0}, _row("L2", 0.12), _row("L3", 0.10),
+             _row("L4", 0.09), _row("MID1", 0.08), _row("MID2", 0.07)]
+    screener = _ListScreener({"gainers:DAY_1": board, "losers:DAY_1": [_row("ZZZ", -0.5)]})
+    ledger, loop = _review_loop(tmp_path, screener, clock)
+    ledger.start_daily_reviews(_at(MONDAY, 10))
+    for number, symbol in enumerate(("RANK1", "MID1", "MID2", "OUT1", "OUT2"), start=1):
+        _close(ledger, number, symbol, _at(MONDAY, 10, number))
+    events = _review(loop)
+    assert [(event.kind, event.symbol) for event in events[-8:]] == [
+        ("top_mover_review", "account"),
+        ("top_mover_investigation", "OUT1"), ("top_mover_investigation", "OUT2"),
+        ("top3_mover_review", "account"),
+        ("top3_mover_investigation", "MID1"), ("top3_mover_investigation", "MID2"),
+        ("top3_mover_investigation", "OUT1"), ("top3_mover_investigation", "OUT2")]
+    detail = {(event.kind, event.symbol): event.detail for event in events}
+    assert detail[("top_mover_review", "account")] == (
+        "3/5 main trades finished on their Top Gainer/Loser list; target 4/5; level 1/4 (persistent); "
+        "symbols=RANK1,MID1,MID2,OUT1,OUT2 ranks=[1, 5, 6, None, None]")
+    assert detail[("top3_mover_review", "account")].startswith("1/5 main trades finished top 3 on their list; target 4/5;")
+    assert detail[("top_mover_investigation", "OUT1")] == (
+        "long 2026-11-30: was not on the list; the list was actually led by #1 RANK1 +40.0% on 6.0x relative volume; "
+        "#2 L2 +12.0%; #3 L3 +10.0%; #4 L4 +9.0%; #5 MID1 +8.0% (RANK1: volume surge + outsized move). "
+        "Adjustment now in force (level 1/4, persistent): main candidates already on a live board now rank ahead of unlisted ones.")
+    assert detail[("top3_mover_investigation", "MID1")] == (
+        "long 2026-11-30: finished #5; the list was actually led by #1 RANK1 +40.0% on 6.0x relative volume; "
+        "#2 L2 +12.0%; #3 L3 +10.0% (RANK1: volume surge + outsized move). Adjustment now in force "
+        "(level 1/4, persistent): main candidates are ordered by their live board rank.")
+    reloaded = EquityPerformanceStore(ledger.path, "account")
+    assert (reloaded.top_mover_level("list"), reloaded.top_mover_level("top3")) == (1, 1)
+
+
 def test_review_events_reach_their_own_log_files():
     from god_help_tradebot.monitor import LoopEvent
     from god_help_tradebot.runner import _log_events
 
-    written = {channel: [] for channel in ("all", "main", "fallback", "top_mover", "top3")}
+    written = {channel: [] for channel in ("win", "peak", "top_mover", "top3")}
     loggers = {channel: SimpleNamespace(info=lambda *args, channel=channel: written[channel].append(args[1]))
                for channel in written}
     summary = LoopSummary()
-    for kind in ("top_mover_result", "top_mover_review", "top3_mover_result", "top3_mover_research_floor", "main_peak_result"):
+    for kind in ("top_mover_capture", "top_mover_result", "top_mover_investigation", "top3_mover_result", "top3_mover_review",
+                 "top_mover_research_floor", "top3_mover_research_floor", "main_peak_result", "trade_completed"):
         summary.events.append(LoopEvent(kind, "AAA", "detail"))
     _log_events(SimpleNamespace(info=lambda *args: None, warning=lambda *args: None), summary, 0, loggers)
-    assert written["top_mover"] == ["top_mover_result", "top_mover_review"]
-    assert written["top3"] == ["top3_mover_result", "top3_mover_research_floor"]
-    assert written["main"] == ["main_peak_result"]
+    assert written["top_mover"] == ["top_mover_capture", "top_mover_result", "top_mover_investigation", "top_mover_research_floor"]
+    assert written["top3"] == ["top3_mover_result", "top3_mover_review", "top3_mover_research_floor"]
+    assert written["peak"] == ["main_peak_result"]
+    assert written["win"] == ["trade_completed"]
 
 
 # --- Research backtest ------------------------------------------------------------------
@@ -385,7 +445,9 @@ def _record_day(data_dir, day):
                  _at(day, 20, 30))
     steps = [{"time": _at(day, hour, minute).isoformat(), "quotes": [],
               "snapshots": [_snapshot("BBB", 40.0), _snapshot("AAA", 30.0, gainer_rank=4)]}
-             for hour, minute in ((3, 59), (4, 0), (4, 2), (6, 59), (7, 0), (10, 0), (21, 0))]
+             # only 09:25, 09:31 and 15:58 count: 09:20 precedes the pre-open scan, 09:27 is inside the 5-minute
+             # sampling gap, and 15:59 (the closing-minute exit) and 21:00 are outside the scan window
+             for hour, minute in ((9, 20), (9, 25), (9, 27), (9, 31), (15, 58), (15, 59), (21, 0))]
     (data_dir / f"{day.isoformat()}.jsonl").write_text("".join(json.dumps(step) + "\n" for step in steps), encoding="utf-8")
 
 
@@ -406,11 +468,11 @@ def test_research_study_recommends_levels_only_with_enough_better_days(tmp_path,
 
     study = run_top_mover_study(tmp_path, BotConfig(), now=now, cache_path=cache)
     baseline = study["baseline"]
-    assert (baseline["days_with_picks"], baseline["steps"], baseline["picks"], baseline["top3_rate"]) == (9, 18, 18, 0.0)
+    assert (baseline["days_with_picks"], baseline["steps"], baseline["picks"], baseline["top3_rate"]) == (9, 27, 27, 0.0)
     best = next(item for item in study["combos"] if (item["list_level"], item["top3_level"]) == (0, 1))
     assert (best["top3_rate"], best["list_rate"], best["coverage"]) == (1.0, 1.0, 1.0)
     assert (study["recommended"], study["reason"]) == (None, "insufficient_data")
-    assert study["final_top3_rate_by_live_rank"]["gainers"]["4-10"] == {"observations": 18, "finished_top3": 18, "rate": 1.0}
+    assert study["final_top3_rate_by_live_rank"]["gainers"]["4-10"] == {"observations": 27, "finished_top3": 27, "rate": 1.0}
     assert study["final_top3_rate_by_live_rank"]["gainers"]["unranked"]["finished_top3"] == 0
 
     scanned = []
@@ -435,7 +497,7 @@ def test_research_floor_sync_raises_but_never_lowers_levels(tmp_path):
     controller = ExecutionController(root)
     summary = LoopSummary()
     controller.sync_top_mover_floor(loop, summary)
-    assert not summary.events  # the previous full-session study cannot steer premarket picks
+    assert not summary.events  # an older study version cannot steer the current picks
     study["version"] = topmovers.STUDY_VERSION
     (root / "top-mover-study.json").write_text(json.dumps(study), encoding="utf-8")
     controller._mover_sync_at = None

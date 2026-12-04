@@ -442,3 +442,160 @@ def test_runner_sleeps_for_rate_limit_cooldown(monkeypatch, tmp_path):
     result = runner.run_bot(config=BotConfig(), record_data=False, stop_flag=stop_after_cooldown)
     assert result.polls == 1
     assert sleeps == [300]
+
+
+@pytest.fixture
+def review_log_cleanup():
+    yield
+    for channel in runner.REVIEW_LOGS:
+        review_logger = logging.getLogger(f"god_help_tradebot.review.{channel}")
+        for handler in list(review_logger.handlers):
+            handler.close()
+            review_logger.removeHandler(handler)
+
+
+def test_review_loggers_write_four_files_beside_the_main_log_and_leave_the_lab_log_alone(tmp_path, review_log_cleanup):
+    loggers = runner._review_loggers(tmp_path / "bot.log")
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["peak_study.log", "top3_mover.log", "top_mover.log", "win_rate.log"]
+    summary = runner.LoopSummary(events=[
+        LoopEvent("trade_completed", "AAA", "P&L $5.00 [win]"), LoopEvent("main_peak_result", "AAA", "peak=hit"),
+        LoopEvent("top_mover_result", "AAA", "hit"), LoopEvent("top3_mover_result", "AAA", "miss"),
+        LoopEvent("strategy_lab_report", "account", "lab ran"), LoopEvent("strategy_lab_applied", "account", "applied")])
+    runner._log_events(logging.getLogger("test-review-files"), summary, 0, loggers)
+    written = {name: (tmp_path / name).read_text(encoding="utf-8") for name in runner.REVIEW_LOGS.values()}
+    assert "[trade_completed] AAA: P&L $5.00 [win]" in written["win_rate.log"]
+    assert "[main_peak_result] AAA: peak=hit" in written["peak_study.log"]
+    assert "[top_mover_result] AAA: hit" in written["top_mover.log"]
+    assert "[top3_mover_result] AAA: miss" in written["top3_mover.log"]
+    # The lab's own process writes strategy_lab.log; the runner only reports its findings in the main log.
+    assert not any("strategy_lab" in text for text in written.values())
+    assert not (tmp_path / "strategy_lab.log").exists()
+
+
+@pytest.mark.parametrize("moment, expected", [
+    ((2026, 11, 24, 9, 28, 59), 30.0), ((2026, 11, 24, 9, 29, 0), 5.0),
+    ((2026, 11, 24, 9, 32, 59), 5.0), ((2026, 11, 24, 9, 33, 0), 30.0),
+    ((2026, 11, 24, 11, 0, 0), 30.0),
+    ((2026, 11, 24, 15, 55, 59), 30.0), ((2026, 11, 24, 15, 56, 0), 5.0),
+    ((2026, 11, 24, 16, 0, 59), 5.0), ((2026, 11, 24, 16, 1, 0), 30.0),
+    ((2026, 11, 27, 12, 56, 0), 5.0),  # early close at 13:00
+    ((2026, 11, 27, 15, 56, 0), 30.0),
+    ((2026, 11, 26, 9, 30, 0), 30.0),  # Thanksgiving: no session
+])
+def test_flat_poll_interval_speeds_up_only_around_the_open_and_the_closing_minute(moment, expected):
+    from datetime import datetime
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.schedule import EASTERN
+
+    loop = SimpleNamespace(exit_plans={}, _pending_limit=None, _pending_exits={}, _now=lambda: datetime(*moment, tzinfo=EASTERN))
+    assert runner._poll_interval(loop, regular_session_strategy(BotConfig()), 30.0) == expected
+
+
+@pytest.mark.parametrize("busy", [{"exit_plans": {"AAA": object()}}, {"_pending_limit": {"symbol": "AAA"}},
+                                  {"_pending_exits": {"AAA": {}}}])
+def test_poll_interval_is_fast_while_a_position_or_order_is_live(busy):
+    from datetime import datetime
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.schedule import EASTERN
+
+    loop = SimpleNamespace(**{"exit_plans": {}, "_pending_limit": None, "_pending_exits": {}, **busy},
+                           _now=lambda: datetime(2026, 11, 24, 11, 0, tzinfo=EASTERN))
+    config = regular_session_strategy(BotConfig())
+    assert runner._poll_interval(loop, config, 30.0) == 5.0
+    assert runner._poll_interval(loop, config, 2.0) == 2.0
+    assert runner._poll_interval(loop, BotConfig(), 30.0) == 30.0  # the legacy loop keeps its configured cadence
+
+
+def _daily_sandbox(monkeypatch, tmp_path, now, funds=5_000):
+    from god_help_tradebot import PaperBroker, monitor
+
+    class Sandbox(PaperBroker, _Broker):
+        session = SimpleNamespace(data_client=SimpleNamespace(market_data=SimpleNamespace(get_batch_history_bar=None)))
+
+        def _resolve_account_id(self):
+            return "paper-test"
+
+        def assert_no_remote_open_orders(self, **kwargs):
+            pass
+
+        def assert_margin_account(self):
+            pass
+
+        def get_buying_power(self):
+            return funds
+
+    broker = Sandbox(funds)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Sandbox, "from_env", lambda: broker, raising=False)
+    monkeypatch.setattr(runner, "WebullSandboxBroker", Sandbox)
+    monkeypatch.setattr(monitor, "_default_now", lambda: now)
+    monkeypatch.setattr(runner.signal, "signal", lambda *args: None)
+    monkeypatch.setattr("time.sleep", lambda *args: None)
+    return broker
+
+
+def test_daily_startup_announces_the_regular_session_policy_and_opens_the_review_logs(
+        monkeypatch, tmp_path, caplog, review_log_cleanup):
+    import dataclasses
+    from datetime import datetime
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.schedule import EASTERN
+
+    _daily_sandbox(monkeypatch, tmp_path, datetime(2026, 11, 24, 8, 0, tzinfo=EASTERN))
+    monkeypatch.setattr(runner, "_setup_logging", lambda path: logging.getLogger("test-daily-startup"))
+    config = dataclasses.replace(regular_session_strategy(BotConfig()), research_enabled=False)
+    with caplog.at_level(logging.INFO):
+        runner.run_bot(config=config, allow_entries=False, record_data=False, max_polls=0, log_file=tmp_path / "bot.log")
+    assert ("[daily_peak_mode] sandbox only; the pre-open scan starts 5 minutes before the open; orders run from the open until "
+            "the closing minute (holidays and early closes come from the exchange calendar)") in caplog.text
+    assert "broker-held CORE 10% stop, signal-driven peak exit, closing-minute exit if neither fires" in caplog.text
+    assert "fallback = loosest weakest read traded inverse 60 minutes after the open when main found nothing, no stop, no target" in caplog.text
+    assert "[fallback_policy] enabled=True inverse=True starts=60m after the open; no stop, no target; closing-minute exit;" in caplog.text
+    assert "[daily_reviews_ready] strategy=regular-v1 " in caplog.text and "peak_level=0/4" in caplog.text
+    assert "[review_logs] win_rate.log, peak_study.log, top_mover.log, top3_mover.log" in caplog.text
+    assert "[account_buying_power] sandbox: startup buying power $5000.00 " in caplog.text
+    assert {"win_rate.log", "peak_study.log", "top_mover.log", "top3_mover.log"} <= {path.name for path in tmp_path.iterdir()}
+    assert not {"trade_accuracy.log", "main_peak.log", "fallback_peak.log", "strategy_lab.log"} & {path.name for path in tmp_path.iterdir()}
+
+
+def test_runner_gives_the_worker_the_log_directory_and_syncs_lab_findings_every_poll(
+        monkeypatch, tmp_path, caplog, review_log_cleanup):
+    from datetime import datetime
+    from god_help_tradebot import research, webull_history
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.schedule import EASTERN
+
+    seen = {}
+    syncs = []
+
+    class Worker:
+        def __init__(self, root, data, log_dir=None):
+            seen["worker"] = (root, data, log_dir)
+
+        def tick(self, config):
+            pass
+
+        def close(self):
+            seen["closed"] = True
+
+    def sync(self, loop, summary=None, *, force=False):
+        syncs.append((summary is not None, force))
+        if len(syncs) == 2:
+            raise ValueError("malformed findings")
+
+    _daily_sandbox(monkeypatch, tmp_path, datetime(2026, 11, 24, 11, 0, tzinfo=EASTERN))
+    monkeypatch.setattr(runner, "_setup_logging", lambda path: logging.getLogger("test-lab-wiring"))
+    monkeypatch.setattr(research, "ResearchWorker", Worker)
+    monkeypatch.setattr(research.ExecutionController, "tick", lambda *args: None)
+    monkeypatch.setattr(research.ExecutionController, "sync_top_mover_floor", lambda *args: None)
+    monkeypatch.setattr(research.ExecutionController, "sync_lab_findings", sync)
+    monkeypatch.setattr(webull_history.WebullHistoryResearch, "tick", lambda *args: {"status": "idle"})
+    with caplog.at_level(logging.INFO):
+        result = runner.run_bot(config=regular_session_strategy(BotConfig()), allow_entries=False, record_data=False,
+                                max_polls=2, log_file=tmp_path / "bot.log")
+    assert result.polls == 2
+    assert seen["worker"] == (tmp_path.resolve() / "research", tmp_path.resolve() / "data", tmp_path.resolve())
+    assert seen["closed"]
+    # one forced adoption at startup, then one per poll; a failing sync never stops the loop
+    assert syncs == [(False, True), (True, False), (True, False)]
+    assert "[research_wait] ValueError: strategy-lab sync error; account execution continues" in caplog.text

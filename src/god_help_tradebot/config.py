@@ -1,6 +1,15 @@
 from dataclasses import dataclass, replace
 from math import isfinite
 
+# Ledger epoch for the regular-session main + fallback strategy. A ledger carrying any other
+# label is archived and its reviews restarted once, so every logger starts from a clean slate.
+STRATEGY_EPOCH = "regular-v1"
+
+# The only parameters the strategy lab may tune, with inclusive bounds. They stay out of the
+# fixed-strategy fingerprints, so a lab change never invalidates execution research or the top-mover study.
+LAB_BOUNDS = {"peak_reversal_percent": (0.4, 2.5)}
+LAB_PARAMETERS = tuple(LAB_BOUNDS)
+
 
 @dataclass(frozen=True)
 class BotConfig:
@@ -71,12 +80,18 @@ class BotConfig:
     trade_review_enabled: bool = True
     daily_peak_mode: bool = False
     native_stop_orders: bool = False
-    # Peak-mode entry cap per Eastern period, main and fallback combined.
-    # Entries run 04:00 to the regular open (normally 09:30) Eastern; 0 disables the daily cap.
+    # Regular-session cap per Eastern market day, main and fallback combined; 0 disables the cap.
     max_trades_per_day: int = 1
     peak_reversal_percent: float = 1.0
     peak_review_tolerance_percent: float = 1.0
+    # A peak exit also counts when it lands inside this share of the post-entry high-low
+    # range of the extreme; a fixed 1% band cannot be met by any exit that waits for a 1% reversal.
+    peak_review_range_fraction: float = 0.20
     max_limit_slippage_percent: float = 0.5
+    # The pre-open scan starts this many minutes before the 9:30 open; orders wait for the open.
+    scan_lead_minutes: int = 5
+    # Fallback quality gate: deliberately loose so a trade happens every session.
+    fallback_max_spread_percent: float = 5.0
 
     def accepts_price(self, price: float) -> bool:
         return isfinite(price) and price > 0 and (
@@ -132,14 +147,25 @@ class BotConfig:
             raise ValueError("entry_cooldown_minutes cannot be negative")
         if self.max_trades_per_day < 0:
             raise ValueError("max_trades_per_day cannot be negative")
+        if not 0 <= self.scan_lead_minutes <= 30:
+            raise ValueError("scan_lead_minutes must be between 0 and 30")
+        if not isfinite(self.peak_review_range_fraction) or not 0 <= self.peak_review_range_fraction <= 0.5:
+            raise ValueError("peak_review_range_fraction must be between 0 and 0.5")
+        if not isfinite(self.fallback_max_spread_percent) or self.fallback_max_spread_percent <= 0:
+            raise ValueError("fallback_max_spread_percent must be positive")
         if self.study_interval_days < 1:
             raise ValueError("study_interval_days must be at least 1")
         if self.study_target_winning_days < 1:
             raise ValueError("study_target_winning_days must be at least 1")
 
 
-def premarket_strategy(config: BotConfig) -> BotConfig:
-    """Pin the execution contract, even when upgrading an older VPS configuration."""
+def regular_session_strategy(config: BotConfig) -> BotConfig:
+    """Pin the regular-session contract, even when upgrading an older VPS configuration.
+
+    Main: 9:25 pre-pop scan, orders from the 9:30 open, a broker-held 10% stop and a
+    signal-driven peak exit. Fallback: the weakest read traded the other way with no
+    stop and no target. Anything still open leaves in the closing minute.
+    """
     return replace(config, daily_peak_mode=True, highest_score_priority=True, full_account_allocation=True,
-                   allow_shorts=True, allow_fallback=False, paradox_fallback=False, stop_pct=0.10, native_stop_orders=True,
-                   trade_review_enabled=True, research_enabled=True)
+                   allow_shorts=True, allow_fallback=True, paradox_fallback=True, stop_pct=0.10, native_stop_orders=True,
+                   trade_review_enabled=True, research_enabled=True, max_trades_per_day=1)

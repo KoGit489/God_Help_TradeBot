@@ -4,18 +4,31 @@ Private workspace for a Webull trading bot; test and validate before live tradin
 
 ## Current status
 
-The installed sandbox strategy enters one ticker per day by default, only
-from **04:00 to before the regular open (09:30 Eastern)**. One quality-ranked
-tier buys confirmed bullish reads and shorts confirmed bearish reads, using
-available buying power in whole shares. After confirmed fills it submits a
-broker-held 10% CORE/GTC stop and looks for a
-confirmed reversal before 15:59 (earlier on short sessions). It does not
-liquidate on the clock; an unclosed position at the cutoff counts as a peak miss.
-**Webull stops execute only in regular hours.** Premarket protection still needs
-the bot's emergency limit-exit monitor. Neither a 10% loss ceiling nor a daily
-peak fill is guaranteed. The wider entry window is not a proven optimal window.
-See [deployment and strategy details](./DEPLOY.md) for the review loggers,
-safe updater and recovery checks.
+The installed sandbox strategy trades one ticker per day in the **regular session**
+(09:30 to the closing minute; holidays and early closes come from the exchange
+calendar, so 15:59 on a normal day).
+
+- **09:25 pre-pop scan, main tier.** The strongest confirmed read (news, patterns,
+  analytics, order flow and more) is bought if bullish and shorted if bearish, using
+  the account's available buying power in whole shares (never a ticker it cannot
+  afford). After the fills the bot places a broker-held 10% CORE/GTC stop, then
+  watches for the day's peak and exits on a confirmed reversal. If neither the stop
+  nor a peak exit happens, it exits in the closing minute.
+- **Fallback tier.** If the main tier found nothing an hour into the session, the bot
+  takes the weakest read in a deliberately loose pool and trades it the other way
+  (weak bullish: short; weak bearish: buy). No stop, no take-profit; it exits in the
+  closing minute.
+- **Four loggers, 4 of 5 each:** win rate, peak study, Top Gainer/Loser list and Top 3
+  list. A miss makes persistent adjustments and logs why. Each writes its own file
+  beside `bot.log`.
+- **Strategy lab.** The research worker stress-tests the same strategy on years of
+  stored bars every day (market open or closed), logs what it does to `strategy_lab.log`,
+  and may adopt one validated, bounded setting (`peak_reversal_percent`).
+
+Neither a 10% loss ceiling, a profitable trade, nor an exact daily peak is guaranteed
+(the fallback tier has no loss limit at all). See
+[deployment and strategy details](./DEPLOY.md) for the loggers, safe updater and
+recovery checks.
 
 The broker-independent foundation includes:
 

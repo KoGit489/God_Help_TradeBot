@@ -28,7 +28,9 @@ DISCOVERY_REFRESH_SECONDS = 60
 DISCOVERY_QUOTE_BATCHES = 4
 DISCOVERY_MAX_QUOTE_ATTEMPTS_PER_BATCH = 2
 MOVER_RANKS = ("DAY_1", "MIN_3", "MIN_5")
-ACTIVITY_RANKS = ("RELATIVE_VOLUME_10D", "VOLUME", "TURNOVER", "TURNOVER_RATE", "AMPLITUDE")
+# TURNOVER and TURNOVER_RATE are listed in the SDK docs but the sandbox rejects them with
+# ILLEGAL_PARAMETER on every scan, so they only added a failed call (and an error) per cycle.
+ACTIVITY_RANKS = ("RELATIVE_VOLUME_10D", "VOLUME", "AMPLITUDE")
 
 
 @dataclass
@@ -105,7 +107,7 @@ def fetch_most_active(broker: WebullSandboxBroker, limit: int = SCREENER_MAX_ROW
     response = broker.session.data_client.screener.list_most_active(
         category=US_STOCK_CATEGORY,
         rank_type=rank_type,
-        sort_by="TURNOVER" if rank_type == "TURNOVER_RATE" else rank_type,
+        sort_by=rank_type,
         direction=DESCENDING,
     )
     payload = response.json()

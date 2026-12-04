@@ -7,7 +7,7 @@ import pytest
 
 from god_help_tradebot import BotConfig, MonitorLoop, PaperBroker
 from god_help_tradebot.broker import WebullSandboxBroker
-from god_help_tradebot.paper import OrderSide, Quote
+from god_help_tradebot.paper import OrderSide, OrderType, Quote
 from decimal import Decimal
 from god_help_tradebot.schedule import EASTERN
 from god_help_tradebot.screen import MarketSnapshot
@@ -353,28 +353,55 @@ def test_paradox_fallback_targets_the_weakest_conviction() -> None:
 
 
 @pytest.mark.parametrize("permitted", ["WEAK1", "WEAK2", None])
-def test_full_allocation_tries_next_eligible_fallback_or_stands_down(tmp_path, monkeypatch, permitted):
+def test_full_allocation_tries_next_eligible_fallback_or_stands_down(tmp_path, permitted):
+    from god_help_tradebot.config import regular_session_strategy
     from god_help_tradebot.state import EquityPerformanceStore
 
     broker = PaperBroker(10_000)
     broker.get_buying_power = lambda: broker.cash
     for snap in _two_bullish_survivors():
-        broker.last_quotes[snap.symbol] = Quote(snap.symbol, Decimal("3.99"), Decimal("4.01"), Decimal("4"))
+        # Only the permitted symbol has a live spread inside the loose fallback's 5% cap.
+        bid, ask = (Decimal("3.99"), Decimal("4.01")) if snap.symbol == permitted else (Decimal("3.60"), Decimal("4.40"))
+        broker.last_quotes[snap.symbol] = Quote(snap.symbol, bid, ask, Decimal("4"))
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "sandbox")
     loop = MonitorLoop(
-        broker, BotConfig(daily_peak_mode=True, full_account_allocation=True, highest_score_priority=True,
-                          allow_shorts=True), performance_store=ledger, snapshot_provider=_two_bullish_survivors,
-        now_provider=lambda: _open_now().replace(hour=5), allow_entries=True,
+        broker, regular_session_strategy(BotConfig()), performance_store=ledger,
+        snapshot_provider=_two_bullish_survivors, now_provider=_open_now, allow_entries=True,
     )
-    monkeypatch.setattr(loop, "_entry_gates_pass", lambda symbol, direction, summary: symbol == permitted)
     summary = loop.run_once()
     if permitted is None:
         assert not summary.entries
         assert any(e.kind == "fallback_no_pick" for e in summary.events)
     else:
         order, = summary.entries
-        assert (order.symbol, order.side) == (permitted, OrderSide.BUY)
+        assert (order.symbol, order.side, order.order_type) == (permitted, OrderSide.SHORT, OrderType.MARKET)
         assert ledger.data["orders"][ledger.key(order)]["fallback"] is True
+
+
+@pytest.mark.parametrize("trends, expected", [
+    ({"WEAK1": "down", "WEAK2": "up"}, "WEAK1"),  # the weakest read's tape runs against the short: take the one that agrees
+    ({"WEAK1": "up", "WEAK2": "up"}, "WEAK2"),  # every tape disagrees: the weakest read is still traded
+    ({"WEAK1": None, "WEAK2": None}, "WEAK2"),  # no tape data at all
+])
+def test_loose_fallback_uses_the_tape_only_as_a_tiebreak(tmp_path, monkeypatch, trends, expected):
+    import god_help_tradebot.patterns as patterns
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.monitor import LoopSummary
+    from god_help_tradebot.state import EquityPerformanceStore
+
+    monkeypatch.setattr(patterns, "trend_direction", lambda broker, symbol: trends[symbol])
+    broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
+    broker.session = SimpleNamespace()
+    broker._orders = {}
+    broker.get_positions = lambda: {}
+    broker.get_latest_quote = lambda symbol: Quote(symbol, Decimal("3.99"), Decimal("4.01"), Decimal("4"))
+    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_open_now,
+                       performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"))
+
+    chosen, is_fallback = loop._loose_fallback(_two_bullish_survivors(), LoopSummary())
+
+    assert is_fallback and chosen.profile == "fallback"
+    assert chosen.candidate.snapshot.symbol == expected
 
 
 def test_with_grain_fallback_keeps_the_strongest_conviction() -> None:

@@ -84,14 +84,16 @@ def orderflow_score(broker: Any, symbol: str, now: datetime | None = None) -> fl
         return None
 
 
-def full_day_extremes(broker: Any, symbol: str, day: date) -> tuple[Decimal, Decimal] | None:
-    """Grade the entry day's 04:00-to-before-final-minute opportunity, not after-hours prices."""
+def full_day_extremes(broker: Any, symbol: str, day: date, since: datetime | None = None) -> tuple[Decimal, Decimal] | None:
+    """High and low from `since` (default: the 04:00 period start) to before the final minute, not after-hours prices."""
     from .patterns import bars_from_response
 
     session = get_trading_session(day)
     if session is None:
         return None
     start = trading_period_start(day)
+    if since is not None:
+        start = max(start, since.astimezone(EASTERN).replace(second=0, microsecond=0))
     end = session.exit_time
     cursor = int(end.timestamp() * 1000) - 1
     valid = {}

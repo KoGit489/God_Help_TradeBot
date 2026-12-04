@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from god_help_tradebot import BotConfig
 from god_help_tradebot.backtest import load_timeline, run_backtest
 
@@ -101,8 +103,9 @@ def test_backtest_no_trades_when_nothing_qualifies(tmp_path) -> None:
 def test_full_allocation_backtest_counts_chunks_as_one_trade(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     timeline = []
+    # The scan arms at 09:25 and the order goes out at the 09:30 open.
     for index, price in enumerate((3,) * 8 + (4, 3.95, 3.90, 3.90, 3.90)):
-        stamp = f"2026-10-07T04:{index:02d}:00-04:00"
+        stamp = f"2026-10-07T09:{25 + index:02d}:00-04:00"
         timeline.append({"time": stamp, "quotes": [{**_quote("GOW", price, price, price),
                                                     "ask_volume": 1000, "bid_volume": 1000}],
                          "snapshots": [_snap("GOW", 3, 2.8, 3.2)] if index < 8 else []})
@@ -110,8 +113,9 @@ def test_full_allocation_backtest_counts_chunks_as_one_trade(tmp_path, monkeypat
                                                                  for side in ("bullish", "bearish")}}})
     result = run_backtest(timeline, starting_cash=300)
     assert result.total_trades == result.wins == 1
-    assert result.trades[0].quantity == 100
-    assert result.realized_pnl == 90
+    # A 98-share CORE market chunk (2% headroom on $300 at $3.00) plus a 1-share tail count as one trade.
+    assert result.trades[0].quantity == 99
+    assert result.realized_pnl == Decimal("89.10")
     assert not result.open_exposure
     for step in timeline:
         for quote in step.get("quotes", []):

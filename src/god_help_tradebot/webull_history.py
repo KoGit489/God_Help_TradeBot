@@ -11,6 +11,21 @@ from .broker import US_STOCK_CATEGORY, is_rate_limit_error
 from .orderflow import market_time
 from .patterns import bars_from_response
 from .research import read_json, write_json
+from .screen import explosive_score
+
+MAX_COLLECTION_KEYS = 400  # symbol/timespan pairs, so 200 symbols with both daily and 5-minute history
+MAX_RETRIES = 4
+SEED_RANKED = 20
+SEED_RECENT_TRADES = 20
+_TICKER_CHARACTERS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
+
+
+def normalize_symbol(symbol: Any) -> str | None:
+    """The upper-case ticker, or None when it is not a plain US ticker."""
+    ticker = symbol.strip().upper() if isinstance(symbol, str) else ""
+    if not ticker or len(ticker) > 20 or not set(ticker) <= _TICKER_CHARACTERS:
+        return None
+    return ticker
 
 
 def _history_start(now: datetime, timespan: str) -> int:
@@ -31,34 +46,51 @@ class WebullHistoryCollector:
         self.root.mkdir(parents=True, exist_ok=True)
         self.state_path = self.root / "collection.json"
 
-    def seed(self, symbols: list[str], now: datetime) -> None:
+    def seed(self, symbols: list[str], now: datetime, *, strict: bool = True) -> int:
+        """Register symbols for collection; returns how many invalid tickers were skipped.
+
+        Explicit CLI input is strict. The live research path is not: one odd ticker in the
+        discovery cache must never stop every other symbol from being collected.
+        """
         state = read_json(self.state_path, {"version": 1, "symbols": {}, "offset": 0})
+        skipped = 0
         for symbol in symbols:
-            ticker = symbol.strip().upper()
-            if not ticker or len(ticker) > 20 or any(character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-" for character in ticker):
-                raise ValueError("invalid historical research symbol")
+            ticker = normalize_symbol(symbol)
+            if ticker is None:
+                if strict:
+                    raise ValueError("invalid historical research symbol")
+                skipped += 1
+                continue
             key = f"{ticker}-{self.timespan}"
-            if key not in state["symbols"] and len(state["symbols"]) >= 200:
+            if key not in state["symbols"] and len(state["symbols"]) >= MAX_COLLECTION_KEYS:
                 continue
             state["symbols"].setdefault(key, {"symbol": ticker, "timespan": self.timespan,
                                                "end_time": int((now - timedelta(minutes=20)).timestamp() * 1000),
                                                "start_time": _history_start(now, self.timespan),
                                                "status": "pending", "pages": 0, "bars": 0})
         write_json(self.state_path, state)
+        return skipped
 
     def tick(self, now: datetime) -> dict[str, Any]:
         state = read_json(self.state_path, {"version": 1, "symbols": {}, "offset": 0})
         next_attempt = state.get("next_attempt")
         if next_attempt and now < datetime.fromisoformat(next_attempt):
             return {"status": "cooldown", "next_attempt": next_attempt}
+        for item in state["symbols"].values():
+            # A key that failed repeatedly is parked for a day (it must not starve the others), then retried.
+            if item["status"] == "retry_exhausted" and self._parked_for(item, now) >= timedelta(hours=24):
+                item.update(status="pending", failures=0)
         pending: list[tuple[str, dict[str, Any]]] = [
             (key, item) for key, item in state["symbols"].items()
             if item["status"] in ("pending", "collecting", "rate_limited", "retry")
         ]
         if not pending:
             return {"status": "idle", "symbols": len(state["symbols"])}
-        index: int = state["offset"] % len(pending)
-        key, item = pending[index]
+        # Five years of daily bars (about two requests per symbol) are the cheapest, most valuable
+        # history, so they finish before the much larger 5-minute backfill starts.
+        pool = [pair for pair in pending if pair[1]["timespan"] == "D"] or pending
+        index: int = state["offset"] % len(pool)
+        key, item = pool[index]
         state["offset"] = index + 1
         state["next_attempt"] = (now + timedelta(seconds=60)).isoformat()
         end_time = item["end_time"]
@@ -112,11 +144,25 @@ class WebullHistoryCollector:
                 item["status"] = "retry"
                 item["reason"] = type(error).__name__
             state["next_attempt"] = (now + timedelta(minutes=5)).isoformat()
+        if item["status"] == "retry":
+            item["failures"] = item.get("failures", 0) + 1
+            if item["failures"] >= MAX_RETRIES:
+                item["status"] = "retry_exhausted"
+                item["reason"] = f"{item.get('reason', 'error')}; parked after {MAX_RETRIES} failed attempts"
+        elif item["status"] != "rate_limited":
+            item["failures"] = 0
         item["checked_at"] = now.isoformat()
         write_json(self.state_path, state)
         self.report(state, now)
         return {"symbol": item["symbol"], "timespan": item["timespan"], "status": item["status"],
                 "oldest": item.get("oldest"), "bars": item["bars"]}
+
+    @staticmethod
+    def _parked_for(item: dict[str, Any], now: datetime) -> timedelta:
+        try:
+            return now - datetime.fromisoformat(item["checked_at"])
+        except (KeyError, TypeError, ValueError):
+            return timedelta.max
 
     def _accept_page(self, key: str, item: dict[str, Any], payload: Any, end_time: int, now: datetime) -> None:
         target_status = "five_year_target_reached" if item["timespan"] == "D" else "retention_limit_reached"
@@ -126,16 +172,21 @@ class WebullHistoryCollector:
             item["reason"] = "API returned no older bars; this is observed availability, not a promised retention limit"
             return
         unique = {}
+        skipped = 0
         for bar in bars:
             timestamp = market_time(bar.time)
-            if timestamp is None or any(not math.isfinite(value) or value <= 0 for value in (bar.open, bar.high, bar.low, bar.close)) or not math.isfinite(bar.volume) or bar.volume < 0:
-                raise ValueError("invalid historical bar")
-            if not bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high:
-                raise ValueError("inconsistent historical OHLC")
+            if (timestamp is None or any(not math.isfinite(value) or value <= 0 for value in (bar.open, bar.high, bar.low, bar.close))
+                    or not math.isfinite(bar.volume) or bar.volume < 0
+                    or not bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high):
+                # One malformed bar is dropped (never repaired); rejecting the page would re-request it forever.
+                skipped += 1
+                continue
             milliseconds = int(timestamp.timestamp() * 1000)
             if item["start_time"] <= milliseconds <= end_time and timestamp <= now:
                 unique[milliseconds] = {"symbol": item["symbol"], "timespan": item["timespan"], "time": timestamp.isoformat(),
                                         "open": bar.open, "high": bar.high, "low": bar.low, "close": bar.close, "volume": bar.volume}
+        if skipped:
+            item["skipped_bars"] = item.get("skipped_bars", 0) + skipped
         if not unique:
             reached_target = any((timestamp := market_time(bar.time)) is not None and int(timestamp.timestamp() * 1000) < item["start_time"] for bar in bars)
             item["status"] = target_status if reached_target else "no_progress"
@@ -161,7 +212,7 @@ class WebullHistoryCollector:
         existed = path.exists()
         write_json(path, {"source": "Webull OpenAPI", "retrieved_at": now.isoformat(), "end_time": end_time, "bars": page,
                           "adjustment": "forward-adjusted" if item["timespan"] == "D" else "unadjusted",
-                          "has_historical_bid_ask": False, "has_historical_orderflow": False})
+                          "has_historical_bid_ask": False, "has_historical_orderflow": False}, compact=True)
         if not existed:
             item["pages"] += 1
             item["bars"] += len(page)
@@ -191,8 +242,9 @@ class WebullHistoryCollector:
     def retry_blocked(self) -> None:
         state = read_json(self.state_path, {"version": 1, "symbols": {}, "offset": 0})
         for item in state["symbols"].values():
-            if item["status"] in ("permission_blocked", "retry", "no_progress", "symbol_or_query_unavailable"):
+            if item["status"] in ("permission_blocked", "retry", "retry_exhausted", "no_progress", "symbol_or_query_unavailable"):
                 item["status"] = "pending"
+                item["failures"] = 0
         state.pop("next_attempt", None)
         write_json(self.state_path, state)
 
@@ -207,6 +259,24 @@ class WebullHistoryResearch:
             from .historical_inputs import WebullInputCollector
             self.input_collector = WebullInputCollector(root / "inputs", data_client)
 
+    @staticmethod
+    def research_symbols(loop: Any) -> list[str]:
+        """The most explosive discovered movers (the bot's likely picks), then its recent trades."""
+        config = loop.config
+        ranked = []
+        for snapshot in loop._discovery_cache:
+            if not config.accepts_price(snapshot.price) or snapshot.volume < config.min_average_volume:
+                continue
+            score = max(explosive_score(snapshot, "long"), explosive_score(snapshot, "short"))
+            if math.isfinite(score):
+                ranked.append((-score, snapshot.symbol))
+        ranked.sort()
+        symbols = [symbol for _, symbol in ranked[:SEED_RANKED]]
+        if loop.performance_store is not None:
+            symbols += [trade["symbol"] for trade in loop.performance_store.data["trades"][-SEED_RECENT_TRADES:]]
+        # Only plain tickers go on to any collector; an odd symbol is dropped, never an error.
+        return list(dict.fromkeys(ticker for ticker in map(normalize_symbol, symbols) if ticker))
+
     def tick(self, loop: Any) -> dict[str, Any]:
         if loop.exit_plans or loop._pending_limit or loop._pending_exits or loop._rate_limit_backoff_active or loop._consecutive_errors:
             return {"status": "deferred_for_trading"}
@@ -214,13 +284,9 @@ class WebullHistoryResearch:
             return {"status": "deferred_for_reconciliation"}
         now = loop._now()
         if self.seeded_at is None or now - self.seeded_at >= timedelta(minutes=5):
-            snapshots = sorted(loop._discovery_cache, key=lambda snapshot: snapshot.symbol)
-            symbols = [snapshot.symbol for snapshot in snapshots[:20]]
-            if loop.performance_store is not None:
-                symbols += [trade["symbol"] for trade in loop.performance_store.data["trades"][-20:]]
-            symbols = list(dict.fromkeys(symbols))[:20]
-            self.minute.seed(symbols, now)
-            self.daily.seed(symbols, now)
+            symbols = self.research_symbols(loop)
+            self.minute.seed(symbols, now, strict=False)
+            self.daily.seed(symbols, now, strict=False)
             if self.input_collector is not None:
                 self.input_collector.seed(symbols)
             self.seeded_at = now

@@ -65,14 +65,22 @@ def trading_period_start(day: date) -> datetime:
     return datetime.combine(day, time(4), EASTERN)
 
 
-def premarket_entry_open(now: datetime) -> bool:
+def scan_window_open(now: datetime, lead_minutes: int = 5) -> bool:
+    """The pre-open scan arms `lead_minutes` before the open and runs until the closing-minute exit."""
     now = now.astimezone(EASTERN)
     session = get_trading_session(now.date())
-    return session is not None and trading_period_start(now.date()) <= now < session.market_open
+    return session is not None and session.market_open - timedelta(minutes=lead_minutes) <= now < session.exit_time
+
+
+def order_window_open(now: datetime) -> bool:
+    """New orders run from the open to the closing-minute exit, using that day's real hours."""
+    now = now.astimezone(EASTERN)
+    session = get_trading_session(now.date())
+    return session is not None and session.market_open <= now < session.exit_time
 
 
 def last_trading_minute(day: date) -> datetime | None:
-    """Final 04:00-20:00 tradable minute of a market day (shorts and non-overnight longs)."""
+    """Last minute of the day's extended session (19:59, or 16:59 on early-close days); the day's mover lists are final after it."""
     session = get_trading_session(day)
     if session is None:
         return None

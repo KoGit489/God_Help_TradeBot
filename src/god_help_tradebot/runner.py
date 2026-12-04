@@ -2,6 +2,8 @@
 
 `run_bot` wires the sandbox adapter to the monitoring loop with all research
 layers on by default, persists exit plans to disk, and logs to a rotating file.
+The daily strategy also keeps four review logs beside it (win rate, peak study,
+Top Gainer/Loser list, Top 3 list); the research worker adds `strategy_lab.log`.
 Ctrl+C stops the loop gracefully. Live mode remains locked off.
 """
 
@@ -10,6 +12,7 @@ from __future__ import annotations
 import logging
 import signal
 import time
+from datetime import timedelta
 from decimal import Decimal
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -18,14 +21,79 @@ from typing import Callable
 from .broker import WebullSandboxBroker, is_service_unavailable_error
 from .config import BotConfig
 from .confirm import confirm_candidate
-from .monitor import LoopEvent, LoopSummary, MonitorLoop
+from .monitor import FALLBACK_MIN_VOLUME, LoopEvent, LoopSummary, MonitorLoop
 from .recorder import SessionRecorder, list_recorded_days
 from .state import StateStore, EquityPerformanceStore
 from .study import load_study_state, run_study, save_study_state, write_config_file
-from .schedule import get_trading_session
+from .schedule import EASTERN, get_trading_session
 from .topmovers import MoverListArchive
 
 LOG_FILE = Path("bot.log")
+
+# One rotating file per review logger, written beside the main log. The research worker's own
+# `strategy_lab.log` lives in the same directory but is written only by the worker process.
+REVIEW_LOGS = {
+    "win": "win_rate.log",
+    "peak": "peak_study.log",
+    "top_mover": "top_mover.log",
+    "top3": "top3_mover.log",
+}
+WIN_RATE_EVENTS = frozenset({"trade_completed", "fallback_trade_completed", "loss_refinement",
+                             "trade_performance_review", "fallback_performance_review"})
+PEAK_EVENTS = frozenset({"peak_watch", "peak_window_missed", "peak_review_wait",
+                         "main_peak_result", "main_peak_review", "main_peak_investigation"})
+FAST_POLL_SECONDS = 5.0
+
+
+def review_channel(kind: str, detail: str = "") -> str | None:
+    """The review log an event belongs to, or None when it belongs to the main log only."""
+    if kind in WIN_RATE_EVENTS:
+        return "win"
+    if kind in PEAK_EVENTS or (kind == "exit_triggered" and detail.startswith("peak_exit_order")):
+        return "peak"
+    if kind.startswith("top3_mover_"):
+        return "top3"
+    if kind.startswith("top_mover_"):
+        return "top_mover"
+    return None
+
+
+def _review_loggers(log_file: str | Path) -> dict[str, logging.Logger]:
+    loggers = {}
+    for channel, filename in REVIEW_LOGS.items():
+        review_logger = logging.getLogger(f"god_help_tradebot.review.{channel}")
+        review_logger.setLevel(logging.INFO)
+        review_logger.propagate = False
+        for handler in list(review_logger.handlers):
+            handler.close()
+            review_logger.removeHandler(handler)
+        handler = RotatingFileHandler(Path(log_file).parent / filename, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        review_logger.addHandler(handler)
+        loggers[channel] = review_logger
+    return loggers
+
+
+def _poll_interval(loop, config: BotConfig, poll_seconds: float) -> float:
+    """Seconds to wait between polls.
+
+    The daily strategy polls every few seconds while it holds a position or has an order working, and around the
+    moments that matter when flat: the open (entry) and the closing minute (flatten and reviews). The closing window is
+    read from the day's own session, so early closes are covered.
+    """
+    if not config.daily_peak_mode:
+        return poll_seconds
+    fast = min(poll_seconds, FAST_POLL_SECONDS)
+    if loop.exit_plans or loop._pending_limit or loop._pending_exits:
+        return fast
+    now = loop._now().astimezone(EASTERN)
+    session = get_trading_session(now.date())
+    if session is not None and (
+        session.market_open - timedelta(minutes=1) <= now < session.market_open + timedelta(minutes=3)
+        or session.exit_time - timedelta(minutes=3) <= now < session.market_close + timedelta(minutes=1)
+    ):
+        return fast
+    return poll_seconds
 
 
 def _setup_logging(log_file: str | Path = LOG_FILE) -> logging.Logger:
@@ -48,14 +116,8 @@ def _log_events(logger: logging.Logger, summary: LoopSummary, seen: int,
         log = logger.warning if event.kind == "service_unavailable_backoff" else logger.info
         log("[%s] %s: %s", event.kind, event.symbol, event.detail)
         if review_loggers:
-            kind = event.kind
-            channel = "all" if kind in ("trade_completed", "trade_performance_review", "loss_refinement") else (
-                "main" if kind.startswith("main_peak_") else
-                "fallback" if kind.startswith("fallback_peak_") else
-                "top_mover" if kind.startswith("top_mover_") else
-                "top3" if kind.startswith("top3_mover_") else None
-            )
-            if channel and channel in review_loggers:
+            channel = review_channel(event.kind, event.detail)
+            if channel in review_loggers:
                 review_loggers[channel].info("[%s] %s: %s", event.kind, event.symbol, event.detail)
     return len(summary.events)
 
@@ -146,21 +208,16 @@ def run_bot(
         raise RuntimeError("daily peak mode requires the persistent execution and review ledger")
     review_loggers = {}
     if config.daily_peak_mode:
-        for channel, filename in (("all", "trade_accuracy.log"), ("main", "main_peak.log"), ("fallback", "fallback_peak.log"),
-                                  ("top_mover", "top_mover.log"), ("top3", "top3_mover.log")):
-            review_logger = logging.getLogger(f"god_help_tradebot.review.{channel}")
-            review_logger.setLevel(logging.INFO)
-            review_logger.propagate = False
-            for handler in list(review_logger.handlers):
-                handler.close()
-                review_logger.removeHandler(handler)
-            handler = RotatingFileHandler(Path(log_file).parent / filename, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
-            handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-            review_logger.addHandler(handler)
-            review_loggers[channel] = review_logger
-        logger.warning("[daily_peak_mode] sandbox only; entries 04:00 to before regular open (09:30 Eastern); one quality tier; bullish buys, bearish shorts; "
-                       "full available buying power; broker-held CORE GTC 10% stop (regular hours only); bot emergency stop outside CORE; reversal signals before the final regular-session "
-                       "minute; no clock liquidation; peaks and fills are not guaranteed")
+        review_loggers = _review_loggers(log_file)
+        logger.warning(
+            "[daily_peak_mode] sandbox only; the pre-open scan starts %s minutes before the open; orders run from the open until "
+            "the closing minute (holidays and early closes come from the exchange calendar); main = strongest read, bullish buys / "
+            "bearish shorts, full available buying power, broker-held CORE 10%% stop, signal-driven peak exit, closing-minute exit "
+            "if neither fires; fallback = loosest weakest read traded inverse %s minutes after the open when main found nothing, "
+            "no stop, no target, closing-minute exit; peaks and fills are not guaranteed",
+            config.scan_lead_minutes, config.fallback_after_minutes)
+        logger.info("[review_logs] %s in %s; the research worker writes strategy_lab.log there",
+                    ", ".join(REVIEW_LOGS.values()), Path(log_file).resolve().parent)
 
     loop = MonitorLoop(
         broker,
@@ -178,14 +235,16 @@ def run_bot(
     )
     if config.daily_peak_mode:
         daily = performance_store.data["daily_reviews"]
-        logger.info("[fallback_policy] enabled=%s inverse=%s tape_guard=%s shorts_enabled=%s main_checks_per_poll=%s",
-                    loop.config.allow_fallback, loop.config.paradox_fallback, loop.config.paradox_trend_guard,
+        logger.info("[fallback_policy] enabled=%s inverse=%s starts=%sm after the open; no stop, no target; closing-minute exit; "
+                    "floors volume>=%s spread<=%.1f%% (persistent tightening %s/4); shorts_enabled=%s main_checks_per_poll=%s",
+                    loop.config.allow_fallback, loop.config.paradox_fallback, loop.config.fallback_after_minutes,
+                    FALLBACK_MIN_VOLUME, loop.config.fallback_max_spread_percent, performance_store.fallback_tightening_level,
                     loop.allow_shorts, loop.config.max_confirmations_per_cycle)
-        logger.info("[daily_reviews_ready] strategy=%s epoch=%s new_completed=%s main_graded=%s fallback_graded=%s",
+        logger.info("[daily_reviews_ready] strategy=%s epoch=%s new_completed=%s main_graded=%s peak_level=%s/4",
                     daily["strategy"],
                     daily["started_at"], len(performance_store.data["trades"]) - daily["trade_offset"],
                     sum(result["strategy"] == "main" for result in daily["peak_results"].values()),
-                    sum(result["strategy"] == "fallback" for result in daily["peak_results"].values()))
+                    performance_store.peak_tightening_level("main"))
         movers = performance_store.ensure_top_movers(loop._now())
         logger.info("[top_mover_ready] list_level=%s/4 top3_level=%s/4 graded=%s pending=%s research_floor=%s target=4/5 (persistent)",
                     performance_store.top_mover_level("list"), performance_store.top_mover_level("top3"),
@@ -201,7 +260,7 @@ def run_bot(
         if performance_store is None:
             raise ValueError("research promotion requires the account-bound performance ledger")
         root = Path(state_file).resolve().parent / "research"
-        research_worker = ResearchWorker(root, Path(data_dir).resolve())
+        research_worker = ResearchWorker(root, Path(data_dir).resolve(), log_dir=Path(log_file).resolve().parent)
         execution_controller = ExecutionController(root)
         execution_controller.restore(loop)
         from .webull_history import WebullHistoryResearch
@@ -247,6 +306,10 @@ def run_bot(
                     execution_controller.sync_top_mover_floor(loop, summary)
                 except Exception as error:
                     logger.warning("[research_wait] %s: top-mover study sync error; account execution continues", type(error).__name__)
+                try:
+                    execution_controller.sync_lab_findings(loop, summary)
+                except Exception as error:
+                    logger.warning("[research_wait] %s: strategy-lab sync error; account execution continues", type(error).__name__)
             loop.run_once(summary)
             if webull_history is not None and not loop._account_recovery_required:
                 try:
@@ -268,7 +331,7 @@ def run_bot(
             _maybe_run_study(logger, config, data_dir, study_state_file, config_file)
             backoff = (loop._consecutive_errors or getattr(loop, "_rate_limit_backoff_active", False)
                        or getattr(loop, "_service_unavailable_backoff_active", False))
-            interval = min(poll_seconds, 5.0) if config.daily_peak_mode and (loop.exit_plans or loop._pending_limit) else poll_seconds
+            interval = _poll_interval(loop, config, poll_seconds)
             if use_events and not backoff:
                 loop.wait_for_poll(interval)
             else:

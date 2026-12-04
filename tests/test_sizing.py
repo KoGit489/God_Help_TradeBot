@@ -85,11 +85,11 @@ def test_short_limit_discount_cannot_make_an_unaffordable_share_eligible(tmp_pat
     broker.get_buying_power = lambda: power[0]
     broker.last_quotes["TEST"] = Quote("TEST", Decimal("99.98"), Decimal("100"), Decimal("100"))
     loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True, full_account_allocation=True, allow_shorts=True),
-                       now_provider=lambda: datetime(2026, 12, 3, 5, tzinfo=EASTERN),
+                       now_provider=lambda: datetime(2026, 12, 3, 10, tzinfo=EASTERN),
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"))
     def submit():
         return loop._submit_execution_order("TEST", OrderSide.SHORT, 1, OrderType.LIMIT, LoopSummary(),
-                                            trading_session="ALL", limit_price=99.48, entry=True)
+                                            trading_session="CORE", limit_price=99.48, entry=True)
 
     with pytest.raises(ValueError, match="cannot fund another whole share"):
         submit()

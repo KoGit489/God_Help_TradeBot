@@ -5,7 +5,7 @@ from decimal import Decimal
 import pytest
 
 from god_help_tradebot import BotConfig
-from god_help_tradebot.config import premarket_strategy
+from god_help_tradebot.config import STRATEGY_EPOCH, regular_session_strategy
 from god_help_tradebot.backtest import ExecutionStress, ResearchBroker, run_research_backtest
 from god_help_tradebot.paper import OrderSide, OrderType, Quote, OrderStatus
 from god_help_tradebot.schedule import EASTERN
@@ -16,19 +16,22 @@ from god_help_tradebot.state import EquityPerformanceStore
 
 
 def sample_day():
-    now = datetime(2026, 11, 24, 4, tzinfo=EASTERN)
+    """Tuesday 2026-11-24 (a full session): 09:25 scan, 09:30 open entry, a spike to 13, a reversal, then the closing minute."""
+    day = datetime(2026, 11, 24, tzinfo=EASTERN)
     snapshot = dict(symbol="TEST", price=10, change_percent=3, volume=300000, average_volume=100000,
                     bid=10, ask=10, day_low=9, day_high=11)
     report = dict(score=0.9, passed=True, signals_present=3)
+    opening = day.replace(hour=9, minute=30)
+    times = [day.replace(hour=9, minute=25), day.replace(hour=9, minute=25, second=5), day.replace(hour=9, minute=29, second=55)]
+    times += [opening + timedelta(seconds=index * 5) for index in range(10)]
     steps = []
-    for index, price in enumerate((10, 10, 10, 13, 12.9, 12.8, 12.7, 12.6, 12.6, 12.6)):
-        steps.append(dict(time=(now + timedelta(seconds=index * 5)).isoformat(), snapshots=[snapshot] if index < 3 else [],
+    for index, (when, price) in enumerate(zip(times, (10, 10, 10, 10, 10, 10, 13, 12.9, 12.8, 12.7, 12.6, 12.6, 12.6))):
+        steps.append(dict(time=when.isoformat(), snapshots=[snapshot] if index < 4 else [],
                           quotes=[dict(symbol="TEST", bid=price, ask=price, last=price, bid_volume=100000, ask_volume=100000)],
                           confirmations={"TEST": {"bullish": report, "bearish": report}}))
-    steps.append(dict(time=now.replace(hour=19, minute=59).isoformat(), snapshots=[],
-                      quotes=[dict(symbol="TEST", bid=12.6, ask=12.6, last=12.6, bid_volume=100000, ask_volume=100000)]))
-    steps.append(dict(time=now.replace(hour=19, minute=59, second=10).isoformat(), snapshots=[],
-                      quotes=[dict(symbol="TEST", bid=12.6, ask=12.6, last=12.6, bid_volume=100000, ask_volume=100000)]))
+    for second in (0, 10):
+        steps.append(dict(time=day.replace(hour=15, minute=59, second=second).isoformat(), snapshots=[],
+                          quotes=[dict(symbol="TEST", bid=12.6, ask=12.6, last=12.6, bid_volume=100000, ask_volume=100000)]))
     return steps
 
 
@@ -44,6 +47,9 @@ def test_research_replays_real_monitor_without_account_calls(tmp_path):
     assert result["profit_reserve"] == 0
     assert not result["open_exposure"]
     assert not (tmp_path / "equity_performance.json").exists()
+    # The 09:25 scan only arms the pick; the order is placed at the 09:30 open and the peak exit beats the closing minute.
+    assert result["trade_keys"] == ["TEST:long:2026-11-24T09:30:00-05:00"]
+    assert (result["on_time_exit_rate"], result["missed_exit_windows"]) == (1.0, 0)
 
 
 def test_missing_historical_signals_are_not_invented(tmp_path):
@@ -55,20 +61,23 @@ def test_missing_historical_signals_are_not_invented(tmp_path):
     assert result["missing_signals"] > 0
 
 
-def test_premarket_confirmed_short_requires_borrow_and_emergency_stop(tmp_path):
+def test_confirmed_bearish_main_short_requires_borrow_and_is_closed_by_the_broker_stop(tmp_path):
     from god_help_tradebot.research import read_json
 
-    steps = sample_day()[:8]
+    steps = sample_day()[:11]
     for index, step in enumerate(steps):
-        price = 10 if index < 4 else 11.1
+        price = 10 if index < 6 else 11.1  # a squeeze through the 10% buy-stop (11.00) after the fill
         step["quotes"][0].update(bid=price, ask=price, last=price)
         step["snapshots"] = [{**step["snapshots"][0], "change_percent": -5, "volume": 500_000,
-                              "day_low": 10}] if index < 3 else []
+                              "day_low": 10}] if index < 4 else []
         step["shortable"] = {"TEST": True}
     stress = ExecutionStress(slippage_bps=0, fee_per_share=0)
     held = run_research_backtest(steps, BotConfig(), tmp_path / "short", stress, starting_cash=1000)
     trade, = read_json(tmp_path / "short" / "execution.json")["trades"]
-    assert (trade["direction"], trade["entry_quantity"], trade.get("fallback", False), held["net_pnl"]) == ("short", 100, False, -110)
+    assert (trade["direction"], trade["entry_quantity"], trade["exit_quantity"], trade.get("fallback", False),
+            trade["strategy"]) == ("short", 100, 100, False, STRATEGY_EPOCH)
+    assert trade["exit_average_price"] == "11.100" and trade["outcome"] == "loss"
+    assert -111 < held["net_pnl"] < -100  # about 10%: the stop, not a discretionary exit
     for step in steps:
         step.pop("shortable")
     unborrowable = run_research_backtest(steps, BotConfig(), tmp_path / "no-borrow", stress)
@@ -91,17 +100,21 @@ def test_research_partial_fills_respect_depth_and_limit():
     assert order.filled_quantity == 3
 
 
-def test_stressed_premarket_books_reduce_fills_only_in_the_entry_window():
+def test_stressed_thin_books_reduce_fills_only_while_entries_are_open():
     broker = ResearchBroker(1000, STRESS_SCENARIOS[-1])
-    broker.now = datetime(2026, 11, 24, 9, 29, tzinfo=EASTERN)
-    order = broker.submit_order("TEST", OrderSide.BUY, 20, OrderType.LIMIT, limit_price=10.1, trading_session="ALL")
     quote = Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"), bid_volume=Decimal("100"), ask_volume=Decimal("100"))
+    broker.now = datetime(2026, 11, 24, 9, 29, tzinfo=EASTERN)
+    early = broker.submit_order("TEST", OrderSide.BUY, 20, OrderType.LIMIT, limit_price=10.1, trading_session="ALL")
+    broker.process_quote(quote)
+    assert early.filled_quantity == 20  # before the open the thin-book stress does not apply
+    broker.now = datetime(2026, 11, 24, 10, tzinfo=EASTERN)
+    order = broker.submit_order("TEST", OrderSide.BUY, 20, OrderType.LIMIT, limit_price=10.1, trading_session="CORE")
     broker.process_quote(quote)
     assert order.filled_quantity == 5
-    broker.now += timedelta(minutes=1)
+    broker.now = datetime(2026, 11, 24, 15, 59, tzinfo=EASTERN)  # the closing-minute exit ends the entry window
     broker.process_quote(quote)
     assert order.status is OrderStatus.CANCELED and order.filled_quantity == 5
-    sell = broker.submit_order("TEST", OrderSide.SELL, 5, OrderType.LIMIT, limit_price=9.9, trading_session="ALL")
+    sell = broker.submit_order("TEST", OrderSide.SELL, 5, OrderType.LIMIT, limit_price=9.9, trading_session="CORE")
     broker.process_quote(quote)
     assert sell.filled_quantity == 5
 
@@ -172,8 +185,8 @@ def night_timeline(eligible=True):
     return steps
 
 
-@pytest.mark.parametrize("hour", (3, 10, 11, 21))
-def test_research_never_enters_outside_premarket_even_on_an_eligible_book(tmp_path, hour):
+@pytest.mark.parametrize("hour", (3, 8, 9, 16, 21))
+def test_research_never_enters_outside_the_order_window_even_on_an_eligible_book(tmp_path, hour):
     config = BotConfig(daily_peak_mode=True, full_account_allocation=True, highest_score_priority=True,
                        allow_fallback=True, allow_shorts=True)
     steps = night_timeline()[:15]
@@ -183,20 +196,73 @@ def test_research_never_enters_outside_premarket_even_on_an_eligible_book(tmp_pa
     assert (result["trades"], result["fill_events"], result["errors"], result["open_exposure"]) == (0, 0, 0, False)
 
 
-def test_replay_does_not_invent_liquidation_or_fill_an_expired_entry(tmp_path):
+@pytest.mark.parametrize("hour", (10, 15))
+def test_research_does_trade_the_same_book_while_the_order_window_is_open(tmp_path, hour):
+    config = BotConfig(daily_peak_mode=True, full_account_allocation=True, highest_score_priority=True,
+                       allow_fallback=True, allow_shorts=True)
+    steps = night_timeline()[:15]
+    for step in steps:
+        step["time"] = datetime.fromisoformat(step["time"]).replace(hour=hour).isoformat()
+    result = run_research_backtest(steps, config, tmp_path / "isolated", starting_cash=1000)
+    assert result["fill_events"] > 0 and result["open_exposure"] and result["errors"] == 0
+
+
+def test_replay_does_not_invent_a_liquidation_after_the_last_observed_quote(tmp_path):
     steps = sample_day()
     for step in steps:
         for quote in step["quotes"]:
-            quote.update(bid=10, ask=10, last=10)
+            quote.update(bid=10, ask=10, last=10)  # a flat tape: no peak and no stop
     config = BotConfig(allow_fallback=False)
-    result = run_research_backtest(steps, config, tmp_path / "held", starting_cash=1000)
-    assert result["trades"] == 0 and result["open_exposure"] and result["fill_events"] > 0
-    assert result["missed_exit_windows"] == 1 and result["on_time_exit_rate"] == 0
-    steps = steps[:2]
-    steps[0]["time"] = "2026-11-24T09:29:55-05:00"
-    steps[1]["time"] = "2026-11-24T09:30:00-05:00"
-    expired = run_research_backtest(steps, config, tmp_path / "expired", starting_cash=1000)
-    assert not expired["open_exposure"] and expired["fill_events"] == 0
+    held = run_research_backtest(steps[:-1], config, tmp_path / "held", starting_cash=1000)
+    # the closing-minute flatten is submitted at 15:59:00, but no later quote exists to fill it
+    assert held["trades"] == 0 and held["open_exposure"] and held["fill_events"] > 0
+    assert held["missed_exit_windows"] == 1 and held["on_time_exit_rate"] == 0
+    closed = run_research_backtest(steps, config, tmp_path / "closed", starting_cash=1000)
+    assert closed["trades"] == 1 and not closed["open_exposure"]
+    assert closed["missed_exit_windows"] == 1 and closed["on_time_exit_rate"] == 0  # flattened, not a peak exit
+
+
+def test_replay_cancels_a_resting_entry_at_the_closing_minute_instead_of_filling_it_late():
+    broker = ResearchBroker(1000, ExecutionStress(slippage_bps=0, fee_per_share=0))
+    broker.now = datetime(2026, 11, 24, 15, 58, 55, tzinfo=EASTERN)
+    entry = broker.submit_order("TEST", OrderSide.BUY, 10, OrderType.LIMIT, limit_price=10, trading_session="CORE")
+    broker.now = broker.now.replace(minute=59, second=0)
+    broker.process_quote(Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"), ask_volume=Decimal("100")))
+    assert entry.status is OrderStatus.CANCELED and not broker.positions.get("TEST")
+
+
+def fallback_day(collapse_price):
+    """A weak bearish read that main rejects (failed confirmation), then a price collapse after the fallback entry."""
+    day = datetime(2026, 11, 24, tzinfo=EASTERN)
+    snapshot = dict(symbol="TEST", price=10, change_percent=-0.5, volume=300000, average_volume=100000,
+                    bid=10, ask=10, day_low=9.9, day_high=10.1)
+    failing = dict(score=0.1, passed=False, signals_present=0)
+    plan = [(9, 25, 0, 10), (9, 25, 5, 10), (9, 30, 0, 10), (9, 30, 5, 10), (10, 0, 0, 10),
+            (10, 30, 0, 10), (10, 30, 5, 10), (10, 30, 10, 10), (10, 30, 15, 10),
+            (11, 0, 0, collapse_price), (11, 0, 5, collapse_price),
+            (15, 59, 0, collapse_price), (15, 59, 10, collapse_price)]
+    steps = []
+    for hour, minute, second, price in plan:
+        steps.append(dict(time=day.replace(hour=hour, minute=minute, second=second).isoformat(),
+                          snapshots=[snapshot] if (hour, minute) < (11, 0) else [],
+                          quotes=[dict(symbol="TEST", bid=price, ask=price, last=price, bid_volume=100000, ask_volume=100000)],
+                          confirmations={"TEST": {"bullish": failing, "bearish": failing}}))
+    return steps
+
+
+def test_fallback_trade_opens_after_the_delay_has_no_stop_and_rides_to_the_closing_minute(tmp_path):
+    from god_help_tradebot.research import read_json
+
+    stress = ExecutionStress(slippage_bps=0, fee_per_share=0)
+    result = run_research_backtest(fallback_day(5), BotConfig(), tmp_path / "fallback", stress, starting_cash=1000)
+    trade, = read_json(tmp_path / "fallback" / "execution.json")["trades"]
+    assert (trade["direction"], trade["fallback"], trade["strategy"]) == ("long", True, STRATEGY_EPOCH)  # a weak bearish read is bought
+    assert result["trade_keys"] == ["TEST:long:2026-11-24T10:30:00-05:00"]  # 60 minutes after the open, not at 09:30
+    assert result["loss_severity"] == pytest.approx(0.5)  # no stop: the whole 50% collapse is taken
+    assert trade["last_exit_fill_at"].startswith("2026-11-24T15:59")  # held to the closing minute
+    # a fallback has no peak or stop window, so it is neither a missed peak nor a timely exit
+    assert (result["missed_exit_windows"], result["on_time_exit_rate"]) == (0, 0.0)
+    assert result["errors"] == 0 and not result["open_exposure"]
 
 
 def test_recorded_overnight_eligibility_survives_merge_for_replay(tmp_path):
@@ -237,19 +303,26 @@ def test_recorded_screener_estimate_is_not_an_executable_quote(tmp_path):
     assert step["quotes"] == []
 
 
-def test_only_premarket_observations_count_toward_historical_entry_coverage(tmp_path):
+@pytest.mark.parametrize("stamp,counted", [
+    ("2026-11-24T14:29:59+00:00", 0),  # 09:29:59 ET: the scan is armed, but no order may be placed yet
+    ("2026-11-24T14:30:00+00:00", 1),  # exactly the 09:30 open
+    ("2026-11-24T20:58:59+00:00", 1),  # 15:58:59 ET: still inside the order window
+    ("2026-11-24T20:59:00+00:00", 0),  # 15:59:00 ET: the closing-minute exit has begun
+])
+def test_only_observations_inside_the_order_window_count_toward_historical_entry_coverage(tmp_path, stamp, counted):
     from god_help_tradebot.research import audit_dataset
 
     step = sample_day()[0]
-    step["time"] = "2026-11-24T14:30:00+00:00"  # exactly 09:30 ET
+    step["time"] = stamp
     step["shortable"] = {"TEST": True}
     for report in step["confirmations"]["TEST"].values():
         report.update(asof=step["time"], orderflow_score=.8)
     write_json(tmp_path / "day.json", [step])
     write_json(tmp_path / "manifest.json", {"files": ["day.json"]})
-    audit, timeline = audit_dataset(tmp_path, datetime.fromisoformat(step["time"]), premarket_strategy(BotConfig()))
-    assert audit["trading_days"] == audit["executable_quotes"] == audit["signal_observations"]["orderflow"] == 0
-    assert "point-in-time borrow availability unavailable" in audit["reasons"]
+    audit, timeline = audit_dataset(tmp_path, datetime.fromisoformat(step["time"]), regular_session_strategy(BotConfig()))
+    assert audit["trading_days"] == audit["executable_quotes"] == counted
+    assert audit["signal_observations"]["orderflow"] == 2 * counted  # one report per direction
+    assert ("point-in-time borrow availability unavailable" in audit["reasons"]) is not bool(counted)
     assert timeline[0]["quotes"] == step["quotes"]  # still usable for managing positions opened earlier
 
 
@@ -344,7 +417,7 @@ def test_rule_change_archives_candidate_without_reusing_old_holdout(tmp_path, mo
 def test_controller_promotes_only_when_flat_and_rolls_back_persistently(tmp_path):
     from god_help_tradebot.paper import Position
 
-    config = premarket_strategy(BotConfig())
+    config = regular_session_strategy(BotConfig())
     ledger = EquityPerformanceStore(tmp_path / "account.json", "account")
     broker = PaperBroker(1000)
     loop = MonitorLoop(broker, config, performance_store=ledger)
@@ -374,6 +447,121 @@ def test_controller_promotes_only_when_flat_and_rolls_back_persistently(tmp_path
     assert loop.config.entry_chase_polls == 2
 
 
+def lab_loop(tmp_path, config=None):
+    ledger = EquityPerformanceStore(tmp_path / "account.json", "account")
+    return MonitorLoop(PaperBroker(1000), config or regular_session_strategy(BotConfig()), performance_store=ledger), ledger
+
+
+def publish_lab_findings(root, value=1.75, checked_at="2026-11-24T22:00:00+00:00", **overrides):
+    findings = dict(version=1, strategy_epoch=STRATEGY_EPOCH, checked_at=checked_at,
+                    parameters={"peak_reversal_percent": value}, summary="strategy lab ran",
+                    evidence=dict(previous_valid_hit_rate=60.0, valid_hit_rate=70.0, samples=300, days=120))
+    findings.update(overrides)
+    write_json(root / "lab-findings.json", findings)
+
+
+@pytest.mark.parametrize("findings, expected", [
+    (dict(parameters={"peak_reversal_percent": 1.25}), {"peak_reversal_percent": 1.25}),
+    (dict(parameters={"peak_reversal_percent": 1}), {"peak_reversal_percent": 1.0}),
+    (dict(parameters={}), {}),
+    (dict(version=2), None),
+    (dict(strategy_epoch="premarket-v1"), None),
+    (dict(parameters={"peak_reversal_percent": 0.39}), None),
+    (dict(parameters={"peak_reversal_percent": 2.51}), None),
+    (dict(parameters={"peak_reversal_percent": float("nan")}), None),
+    (dict(parameters={"peak_reversal_percent": True}), None),
+    (dict(parameters={"peak_reversal_percent": "1.25"}), None),
+    (dict(parameters={"peak_reversal_percent": 1.25, "stop_pct": 0.5}), None),
+    (dict(parameters=[1.25]), None),
+])
+def test_lab_parameters_accept_only_a_current_well_formed_in_bounds_file(findings, expected):
+    from god_help_tradebot.research import lab_parameters
+
+    document = dict(version=1, strategy_epoch=STRATEGY_EPOCH, parameters={"peak_reversal_percent": 1.25})
+    document.update(findings)
+    assert lab_parameters(document) == expected
+    assert lab_parameters(None) is None and lab_parameters([]) is None
+
+
+@pytest.fixture
+def monotonic_clock(monkeypatch):
+    import time
+
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    return now
+
+
+def test_lab_findings_are_adopted_only_while_flat_and_reported_once(tmp_path, monotonic_clock):
+    loop, ledger = lab_loop(tmp_path)
+    root = tmp_path / "research"
+    publish_lab_findings(root)
+    controller = ExecutionController(root)
+    summary = LoopSummary()
+    assert loop.config.peak_reversal_percent == 1.0
+    ledger.data["active"]["TEST"] = {}  # a trade is open
+    controller.sync_lab_findings(loop, summary)
+    assert loop.config.peak_reversal_percent == loop._base_config.peak_reversal_percent == 1.0
+    assert [event.kind for event in summary.events] == ["strategy_lab_report"]
+    monotonic_clock[0] += 599
+    ledger.data["active"].clear()
+    controller.sync_lab_findings(loop, summary)  # throttled: the file is read at most every 10 minutes
+    assert loop.config.peak_reversal_percent == 1.0 and len(summary.events) == 1
+    monotonic_clock[0] += 2
+    controller.sync_lab_findings(loop, summary)
+    assert loop.config.peak_reversal_percent == loop._base_config.peak_reversal_percent == 1.75
+    report, applied = summary.events
+    assert (report.kind, applied.kind) == ("strategy_lab_report", "strategy_lab_applied")
+    assert "applied while flat: peak_reversal_percent 1.00% -> 1.75%" in applied.detail
+    assert "validation hit rate 60.0% -> 70.0% over 300 samples on 120 days" in applied.detail
+    monotonic_clock[0] += 601
+    publish_lab_findings(root, checked_at="2026-11-25T22:00:00+00:00")  # a new run with an unchanged value
+    controller.sync_lab_findings(loop, summary)
+    assert [event.kind for event in summary.events] == ["strategy_lab_report", "strategy_lab_applied", "strategy_lab_report"]
+    monotonic_clock[0] += 601
+    controller.sync_lab_findings(loop, summary)  # the same run is never reported twice
+    assert len(summary.events) == 3
+
+
+@pytest.mark.parametrize("findings", [
+    dict(strategy_epoch="premarket-v1"),
+    dict(parameters={"peak_reversal_percent": 9.0}),
+    dict(parameters={"peak_reversal_percent": 1.5, "stop_pct": 0.5}),
+    dict(version=2),
+])
+def test_stale_or_out_of_bounds_lab_findings_change_nothing(tmp_path, findings):
+    loop, _ = lab_loop(tmp_path)
+    publish_lab_findings(tmp_path / "research", 1.5, **findings)
+    summary = LoopSummary()
+    ExecutionController(tmp_path / "research").sync_lab_findings(loop, summary, force=True)
+    assert loop.config.peak_reversal_percent == loop._base_config.peak_reversal_percent == 1.0
+    assert summary.events == []
+
+
+def test_lab_findings_are_ignored_outside_the_daily_strategy_and_without_a_ledger(tmp_path):
+    legacy, _ = lab_loop(tmp_path, BotConfig())
+    publish_lab_findings(tmp_path / "research")
+    controller = ExecutionController(tmp_path / "research")
+    summary = LoopSummary()
+    controller.sync_lab_findings(legacy, summary, force=True)
+    assert legacy.config.peak_reversal_percent == 1.0 and summary.events == []
+    ledgerless = MonitorLoop(PaperBroker(1000), BotConfig())
+    controller.sync_lab_findings(ledgerless, summary, force=True)
+    assert ledgerless.config.peak_reversal_percent == 1.0 and summary.events == []
+
+
+def test_restore_adopts_lab_findings_immediately_and_survives_an_unreadable_file(tmp_path):
+    loop, ledger = lab_loop(tmp_path)
+    root = tmp_path / "research"
+    publish_lab_findings(root, 2.25)
+    ledger.data["active"]["TEST"] = {}  # the restart config starts from the default, so the lab value must return at once
+    ExecutionController(root).restore(loop)
+    assert loop._base_config.peak_reversal_percent == loop.config.peak_reversal_percent == 2.25
+    (root / "lab-findings.json").write_text("{not json", encoding="utf-8")
+    ExecutionController(root).restore(loop)  # advisory file: an unreadable one keeps the last value
+    assert loop.config.peak_reversal_percent == 2.25
+
+
 def test_audit_blocks_missing_history_and_never_calls_evaluator(tmp_path):
     pipeline = ResearchPipeline(tmp_path / "research", tmp_path / "data", evaluator=lambda *args: pytest.fail("must not replay missing data"))
     pipeline.initialize(BotConfig())
@@ -386,7 +574,7 @@ def test_audit_blocks_missing_history_and_never_calls_evaluator(tmp_path):
 def test_sequential_pipeline_reaches_shadow_only_after_all_historical_gates(tmp_path, monkeypatch):
     import god_help_tradebot.research as research
 
-    now = datetime(2026, 11, 24, 5, tzinfo=EASTERN)
+    now = datetime(2026, 11, 24, 10, tzinfo=EASTERN)
     start = now - timedelta(days=1900)
     steps = [dict(time=(start + timedelta(days=index)).isoformat(), snapshots=[{"symbol": "TEST"}]) for index in range(1900)]
     audit = dict(ready=True, fingerprint="dataset", dataset_id="generation-1", trading_days=1200,
@@ -402,7 +590,7 @@ def test_sequential_pipeline_reaches_shadow_only_after_all_historical_gates(tmp_
     assert result["status"] == "awaiting_forward_shadow"
     assert len(result["walk_forward"]) == 3
     assert len(result["stress"]) == len(STRESS_SCENARIOS) == 5
-    assert result["stress"][-1]["scenario"]["premarket_spread_multiplier"] == 3
+    assert result["stress"][-1]["scenario"]["entry_spread_multiplier"] == 3
     assert not (pipeline.root / "promotion.json").exists()
     first_calls = len(calls)
     pipeline.run(now)
@@ -453,10 +641,68 @@ def test_worker_filters_credentials_and_keeps_process_isolated(tmp_path, monkeyp
     worker.close()
 
 
-def historical_response(times, status=200):
+@pytest.mark.parametrize("configured", [True, False])
+def test_worker_points_the_research_process_at_the_shared_log_directory(tmp_path, monkeypatch, configured):
+    import subprocess
+    from god_help_tradebot.research import ResearchWorker
+
+    calls = []
+    class Process:
+        pid = 123
+        def poll(self):
+            return 0
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: calls.append(args[0]) or Process())
+    logs = tmp_path / "logs"
+    root = tmp_path / "research"
+    ResearchWorker(root, tmp_path / "data", **({"log_dir": logs} if configured else {})).tick(BotConfig())
+    command = calls[0]
+    assert command[command.index("--log-dir") + 1] == str(logs if configured else root)  # the root is the default home
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_main_survives_a_strategy_lab_failure_and_still_runs_the_execution_research(tmp_path, monkeypatch, capsys, configured):
+    import os
+    import sys
+    from pathlib import Path
+
+    import god_help_tradebot.research as research
+    import god_help_tradebot.strategy_lab as lab
+    import god_help_tradebot.topmovers as topmovers
+
+    seen = {}
+    def broken_lab(root_argument, config, **options):
+        seen.update(root=Path(root_argument), log_dir=Path(options["log_dir"]))
+        raise RuntimeError("lab exploded")
+    monkeypatch.setattr(lab, "run_strategy_lab", broken_lab)
+    monkeypatch.setattr(topmovers, "run_top_mover_study", lambda *args, **options: {"version": 0})
+    if os.name == "posix":  # keep this process's own priority and address-space limit untouched
+        import resource
+        monkeypatch.setattr(resource, "setrlimit", lambda *args: None)
+        monkeypatch.setattr(os, "nice", lambda increment: 0)
+    root = tmp_path / "research"
+    logs = tmp_path / "logs"
+    arguments = ["research", "--root", str(root), "--data", str(tmp_path / "data")]
+    monkeypatch.setattr(sys, "argv", arguments + (["--log-dir", str(logs)] if configured else []))
+    research.main()
+    assert research.read_json(root / "strategy-lab-error.json") == {"error": "RuntimeError", "detail": "lab exploded"}
+    assert not (root / "top-mover-study-error.json").exists()
+    assert seen == {"root": root.resolve(), "log_dir": logs if configured else root.resolve()}
+    assert '"status": "blocked_data"' in capsys.readouterr().out  # the pipeline still ran after the lab failed
+
+
+def bar_row(when, **overrides):
+    row = dict(time=when.isoformat(), open="1", high="2", low="0.5", close="1", volume="100")
+    row.update(overrides)
+    return row
+
+
+def history_page(rows, status=200):
     from types import SimpleNamespace
-    bars = [dict(time=when.isoformat(), open="1", high="2", low="0.5", close="1", volume="100") for when in times]
-    return SimpleNamespace(status_code=status, json=lambda: {"result": [{"symbol": "TEST", "result": bars}]})
+    return SimpleNamespace(status_code=status, json=lambda: {"result": [{"symbol": "TEST", "result": rows}]})
+
+
+def historical_response(times, status=200):
+    return history_page([bar_row(when) for when in times], status)
 
 
 def test_webull_history_pages_backward_resumes_and_stops_at_empty_page(tmp_path):
@@ -582,6 +828,150 @@ def test_webull_history_defers_api_calls_while_managing_position(tmp_path):
     history = WebullHistoryResearch(tmp_path, lambda *args, **kwargs: pytest.fail("must defer history for positions"))
     loop = SimpleNamespace(exit_plans={"TEST": object()})
     assert history.tick(loop)["status"] == "deferred_for_trading"
+
+
+@pytest.mark.parametrize("raw, expected", [("aapl", "AAPL"), (" brk.b ", "BRK.B"), ("BAD$", None), ("", None),
+                                           ("X" * 21, None), (None, None), (7, None)])
+def test_only_plain_us_tickers_are_collected(raw, expected):
+    from god_help_tradebot.webull_history import normalize_symbol
+
+    assert normalize_symbol(raw) == expected
+
+
+def test_seeding_is_strict_for_explicit_input_but_skips_odd_tickers_on_the_live_path(tmp_path):
+    from god_help_tradebot.webull_history import WebullHistoryCollector
+    from god_help_tradebot.research import read_json
+
+    now = datetime(2026, 11, 25, 12, tzinfo=EASTERN)
+    collector = WebullHistoryCollector(tmp_path, lambda *args, **kwargs: pytest.fail("seeding makes no request"))
+    with pytest.raises(ValueError, match="invalid historical research symbol"):
+        collector.seed(["GOOD", "BAD$"], now)
+    assert collector.seed(["GOOD", "BAD$", "ok"], now, strict=False) == 1
+    assert sorted(read_json(collector.state_path)["symbols"]) == ["GOOD-M5", "OK-M5"]
+
+
+def test_daily_history_is_collected_before_the_five_minute_backfill(tmp_path):
+    from god_help_tradebot.webull_history import WebullHistoryCollector
+
+    now = datetime(2026, 11, 25, 12, tzinfo=EASTERN)
+    requested = []
+    served = {}
+    def get_bars(symbols, category, timespan, **kwargs):
+        key = (symbols[0], timespan)
+        requested.append(key)
+        served[key] = served.get(key, 0) + 1
+        return historical_response([now - timedelta(days=1)] if served[key] == 1 else [])
+    minute = WebullHistoryCollector(tmp_path, get_bars)
+    daily = WebullHistoryCollector(tmp_path, get_bars, timespan="D")
+    minute.seed(["AAA", "BBB"], now)
+    daily.seed(["AAA", "BBB"], now)
+    for index in range(5):
+        minute.tick(now + timedelta(minutes=2 * index))
+    assert [timespan for _, timespan in requested] == ["D", "D", "D", "D", "M5"]
+    assert {symbol for symbol, timespan in requested if timespan == "D"} == {"AAA", "BBB"}
+
+
+def test_a_symbol_that_keeps_failing_is_parked_for_a_day_then_retried(tmp_path):
+    from god_help_tradebot.webull_history import MAX_RETRIES, WebullHistoryCollector
+    from god_help_tradebot.research import read_json
+
+    start = datetime(2026, 11, 25, 12, tzinfo=EASTERN)
+    attempts = []
+    def get_bars(*args, **kwargs):
+        attempts.append(1)
+        raise RuntimeError("unparseable response")
+    collector = WebullHistoryCollector(tmp_path, get_bars, timespan="D")
+    collector.seed(["BAD"], start)
+    statuses = [collector.tick(start + timedelta(minutes=6 * index))["status"] for index in range(MAX_RETRIES)]
+    assert statuses == ["retry"] * (MAX_RETRIES - 1) + ["retry_exhausted"]
+    parked_at = start + timedelta(minutes=6 * (MAX_RETRIES - 1))
+    assert collector.tick(parked_at + timedelta(hours=23))["status"] == "idle"
+    assert len(attempts) == MAX_RETRIES  # parked: no more requests
+    assert collector.tick(parked_at + timedelta(hours=24, minutes=1))["status"] == "retry"  # reopened for another try
+    assert len(attempts) == MAX_RETRIES + 1
+    assert read_json(collector.state_path)["symbols"]["BAD-D"]["failures"] == 1
+
+
+def test_retry_blocked_reopens_a_parked_symbol_immediately(tmp_path):
+    from god_help_tradebot.webull_history import MAX_RETRIES, WebullHistoryCollector
+
+    start = datetime(2026, 11, 25, 12, tzinfo=EASTERN)
+    def get_bars(*args, **kwargs):
+        raise RuntimeError("unparseable response")
+    collector = WebullHistoryCollector(tmp_path, get_bars, timespan="D")
+    collector.seed(["BAD"], start)
+    for index in range(MAX_RETRIES):
+        collector.tick(start + timedelta(minutes=6 * index))
+    later = start + timedelta(minutes=6 * MAX_RETRIES)
+    assert collector.tick(later)["status"] == "idle"
+    collector.retry_blocked()
+    assert collector.tick(later)["status"] == "retry"
+
+
+def test_only_consecutive_failures_park_a_symbol(tmp_path):
+    from god_help_tradebot.webull_history import WebullHistoryCollector
+    from god_help_tradebot.research import read_json
+
+    start = datetime(2026, 11, 25, 12, tzinfo=EASTERN)
+    outcomes = iter([None, None, "page", None, None, None])
+    def get_bars(*args, **kwargs):
+        if next(outcomes) is None:
+            raise RuntimeError("unparseable response")
+        return historical_response([start - timedelta(days=1)])
+    collector = WebullHistoryCollector(tmp_path, get_bars, timespan="D")
+    collector.seed(["TEST"], start)
+    statuses = [collector.tick(start + timedelta(minutes=6 * index))["status"] for index in range(6)]
+    assert statuses == ["retry", "retry", "collecting", "retry", "retry", "retry"]  # one success restarts the count
+    assert read_json(collector.state_path)["symbols"]["TEST-D"]["failures"] == 3
+
+
+def test_a_malformed_bar_is_skipped_not_repaired_and_does_not_reject_the_page(tmp_path):
+    from god_help_tradebot.webull_history import WebullHistoryCollector
+    from god_help_tradebot.research import read_json
+
+    now = datetime(2026, 11, 25, 12, tzinfo=EASTERN)
+    good = now - timedelta(days=2)
+    rows = [bar_row(good), bar_row(now - timedelta(days=1), high="0.4"), bar_row(now - timedelta(days=3), close="-1"),
+            bar_row(now - timedelta(days=4), open="0")]
+    collector = WebullHistoryCollector(tmp_path, lambda *args, **kwargs: history_page(rows), timespan="D")
+    collector.seed(["TEST"], now)
+    result = collector.tick(now)
+    assert (result["status"], result["bars"]) == ("collecting", 1)
+    assert read_json(collector.state_path)["symbols"]["TEST-D"]["skipped_bars"] == 3
+    page, = (tmp_path / "bars" / "TEST-D").glob("*.json")
+    assert [bar["time"] for bar in read_json(page)["bars"]] == [good.isoformat()]
+    assert len(page.read_text(encoding="utf-8").strip().splitlines()) == 1  # pages are stored compactly
+
+
+def test_research_symbols_follow_the_bots_likely_picks_then_its_recent_trades():
+    from types import SimpleNamespace
+    from god_help_tradebot.screen import MarketSnapshot
+    from god_help_tradebot.webull_history import WebullHistoryResearch
+
+    def snapshot(symbol, change, volume, price=10.0):
+        return MarketSnapshot(symbol, price, change, volume, 200_000, price - 0.01, price + 0.01, price * 0.9, price)
+    cache = [snapshot("MILD", 4, 400_000), snapshot("BAD$", 40, 6_000_000), snapshot("HOT", 25, 3_000_000),
+             snapshot("THIN", 30, 50_000), snapshot("FREE", 30, 3_000_000, price=0)]
+    store = SimpleNamespace(data={"trades": [{"symbol": "old"}, {"symbol": "HOT"}]})
+    loop = SimpleNamespace(config=BotConfig(), _discovery_cache=cache, performance_store=store)
+    # most explosive first; an odd ticker, a thin one and a priceless one never reach a collector; no duplicates
+    assert WebullHistoryResearch.research_symbols(loop) == ["HOT", "MILD", "OLD"]
+
+
+def test_history_research_tick_never_fails_on_an_odd_discovered_symbol(tmp_path):
+    from types import SimpleNamespace
+    from god_help_tradebot.screen import MarketSnapshot
+    from god_help_tradebot.webull_history import WebullHistoryResearch
+
+    now = datetime(2026, 11, 25, 12, tzinfo=EASTERN)
+    cache = [MarketSnapshot(symbol, 10.0, 25, 3_000_000, 200_000, 9.99, 10.01, 9.0, 10.0) for symbol in ("BAD$", "GOOD")]
+    loop = SimpleNamespace(exit_plans={}, _pending_limit={}, _pending_exits={}, _rate_limit_backoff_active=False,
+                           _consecutive_errors=0, performance_store=None, _now=lambda: now, config=BotConfig(),
+                           _discovery_cache=cache)
+    requested = []
+    history = WebullHistoryResearch(tmp_path, lambda symbols, *args, **kwargs: requested.append(symbols) or historical_response([]))
+    assert history.tick(loop)["status"] == "exhausted"  # an empty daily page, not the ValueError the odd ticker used to cause
+    assert requested == [["GOOD"]]
 
 
 def test_daily_history_uses_verified_end_only_paging(tmp_path):
