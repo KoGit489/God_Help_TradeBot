@@ -82,6 +82,99 @@ def test_price_priority_selects_highest_affordable_qualified_stock(monkeypatch):
     assert loop._select_candidate(snapshots, LoopSummary()) is None
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("bearish", [False, True])
+@pytest.mark.parametrize("price", [0.50, 300.0])
+def test_regular_tiers_choose_by_read_then_affordability_and_refresh_balance(tmp_path, monkeypatch, fallback, bearish, price):
+    from dataclasses import replace
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.monitor import LoopSummary
+    from god_help_tradebot.state import EquityPerformanceStore
+
+    config = regular_session_strategy(BotConfig(min_symbol_price=2, max_symbol_price=5))
+    broker = PaperBroker(1000)
+    broker.get_buying_power = lambda: broker.cash
+    loop = MonitorLoop(broker, config, now_provider=_open_now,
+                       performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "test"))
+    monkeypatch.setattr(loop, "_passes_confirmation", lambda *args, **kwargs: True)
+    snapshots = []
+    for symbol, scale, volume in (("BEST", 2, 0.5 if fallback else 8),
+                                  ("NEXT", 1, 0.75 if fallback else 5),
+                                  ("CHEAPER", 0.25, 1 if fallback else 3),
+                                  ("PRICIER", 2.5, 1.25 if fallback else 2.5)):
+        value = price * scale
+        change = (1 if fallback else 6) * (-1 if bearish else 1)
+        read = _snapshot(symbol, value, change, volume, value if bearish else value * 0.94,
+                         value * 1.06 if bearish else value)
+        snapshots.append(replace(read, bid=value, ask=value))
+        broker.last_quotes[symbol] = Quote(symbol, Decimal(str(value)), Decimal(str(value)), Decimal(str(value)))
+
+    for power, expected in ((price * 3, "BEST"), (price * 1.5, "NEXT"), (price * 0.6, "CHEAPER")):
+        broker.cash = Decimal(str(power))
+        selected, is_fallback = loop._select_candidate(snapshots, LoopSummary())
+        assert (selected.candidate.snapshot.symbol, is_fallback) == (expected, fallback)
+        assert selected.profile == (("fallback_loser" if bearish else "fallback") if fallback
+                                    else ("loser" if bearish else "momentum"))
+    for power in (Decimal("0"), Decimal("NaN"), None):
+        broker.get_buying_power = lambda: power
+        summary = LoopSummary()
+        assert loop._select_candidate(snapshots, summary) is None
+        assert summary.events[-1].kind == "sizing_blocked"
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_regular_tiers_skip_a_pick_whose_live_quote_became_unaffordable(tmp_path, monkeypatch, fallback):
+    from dataclasses import replace
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.monitor import LoopSummary
+    from god_help_tradebot.state import EquityPerformanceStore
+
+    broker = PaperBroker(100)
+    broker.get_buying_power = lambda: broker.cash
+    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_open_now,
+                       performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "test"))
+    monkeypatch.setattr(loop, "_passes_confirmation", lambda *args, **kwargs: True)
+    snapshots = [
+        replace(_snapshot("BEST", 90, 6, 0.5 if fallback else 8, 84, 90), bid=90, ask=90),
+        replace(_snapshot("NEXT", 80, 6, 1 if fallback else 4, 75, 80), bid=80, ask=80),
+    ]
+    broker.last_quotes["BEST"] = Quote("BEST", Decimal("101"), Decimal("101"), Decimal("101"))
+    broker.last_quotes["NEXT"] = Quote("NEXT", Decimal("80"), Decimal("80"), Decimal("80"))
+    chosen, is_fallback = loop._select_candidate(snapshots, LoopSummary())
+    assert (chosen.candidate.snapshot.symbol, is_fallback) == ("NEXT", fallback)
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("bearish", [False, True])
+def test_regular_entry_refreshes_funds_again_at_submission(tmp_path, monkeypatch, fallback, bearish):
+    from dataclasses import replace
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.monitor import LoopSummary
+    from god_help_tradebot.state import EquityPerformanceStore
+
+    broker = PaperBroker(1000)
+    funds = iter([Decimal("1000"), Decimal("600"), Decimal("310")])
+    broker.get_buying_power = lambda: next(funds)
+    quote = Quote("PICK", Decimal("300"), Decimal("300"), Decimal("300"))
+    broker.last_quotes["PICK"] = quote
+    ledger = EquityPerformanceStore(tmp_path / "ledger.json", "test")
+    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_open_now,
+                       performance_store=ledger)
+    monkeypatch.setattr(loop, "_passes_confirmation", lambda *args, **kwargs: True)
+    snapshot = replace(_snapshot("PICK", 300, -6 if bearish else 6, 1 if fallback else 5,
+                                 300 if bearish else 280, 320 if bearish else 300), bid=300, ask=300)
+    summary = LoopSummary()
+    chosen = loop._select_candidate([snapshot], summary)
+    assert chosen is not None
+    loop._enter(chosen, summary)
+    (order,) = summary.entries
+    expected_short = not bearish if fallback else bearish
+    assert (order.side, order.quantity, order.order_type) == (
+        OrderSide.SHORT if expected_short else OrderSide.BUY, 1, OrderType.MARKET)
+    assert ledger.data["orders"][ledger.key(order)].get("fallback", False) == fallback
+    assert next(funds, None) is None
+
+
 @pytest.mark.parametrize("bearish", [False, True])
 @pytest.mark.parametrize("paradox, blocked, expected", [
     (True, False, "LOW"), (True, True, "HIGH_WEAK"), (False, False, "HIGH"),

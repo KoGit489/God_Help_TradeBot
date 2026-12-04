@@ -27,6 +27,18 @@ def test_account_price_priority_preserves_share_cap_and_allows_sub_dollar_prices
     assert plan.quantity == 199_999
 
 
+@pytest.mark.parametrize("build,stop_ratio", [(build_trade_plan, 0.9), (build_short_plan, 1.1)])
+@pytest.mark.parametrize("price", [0.50, 300.0])
+def test_regular_strategy_ignores_saved_price_band_but_keeps_whole_share_sizing(build, stop_ratio, price):
+    from god_help_tradebot.config import regular_session_strategy
+
+    config = regular_session_strategy(BotConfig(min_symbol_price=2, max_symbol_price=5))
+    plan = build(price, price * stop_ratio, config, account_value=1000)
+    assert plan.quantity == int(Decimal("980") / Decimal(str(price)))
+    with pytest.raises(ValueError, match="one share"):
+        build(price, price * stop_ratio, config, account_value=price / 2)
+
+
 @pytest.mark.parametrize("buying_power", [None, Decimal("0"), Decimal("-1"), Decimal("NaN")])
 def test_entry_scan_is_blocked_without_spendable_buying_power(monkeypatch, buying_power):
     from god_help_tradebot import MonitorLoop, PaperBroker

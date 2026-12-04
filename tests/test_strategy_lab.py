@@ -216,6 +216,47 @@ def test_replay_sends_the_fallback_only_when_main_found_nothing_and_never_gives_
     assert lab.replay_trades([deep], FLAT, BotConfig())["fallback_all"][0].kind == "close"
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("long", [False, True])
+def test_replay_skips_unaffordable_picks_and_uses_cash_left_after_losses(fallback, long):
+    def roster(day, picks):
+        return lab.DayPicks(day, 10, () if fallback else picks, picks if fallback else (), ())
+
+    costly = pick(long=long, open_=1000)._replace(symbol="COSTLY")
+    loss = pick(long=long, open_=50, high=56, low=44, close=45 if long else 55)._replace(symbol="LOSS")
+    expensive = pick(long=long, open_=95)._replace(symbol="TOO_MUCH")
+    cheap = pick(long=long, open_=40, high=40, low=40, close=40)._replace(symbol="CHEAP")
+    days = [roster(1, (costly, loss)), roster(2, (expensive, cheap))]
+    replay = lab.replay_trades(days, FLAT, regular_session_strategy(BotConfig()), starting_cash=100)
+    trades = replay["fallback_needed" if fallback else "main"]
+    assert [trade.symbol for trade in trades] == ["LOSS", "CHEAP"]
+    assert trades[0].ret == pytest.approx(-10)
+    if fallback:
+        assert [trade.symbol for trade in replay["fallback_all"]] == ["LOSS", "CHEAP"]
+        assert {trade.kind for trade in trades} == {"close"}
+
+
+def test_replay_uses_affordable_fallback_when_every_main_pick_is_too_expensive():
+    costly = pick(open_=101)
+    cheap = pick(long=False, open_=0.5, high=0.5, low=0.4, close=0.4)._replace(symbol="PENNY")
+    day = lab.DayPicks(1, 10, (costly,), (cheap,), ())
+    replay = lab.replay_trades([day], FLAT, regular_session_strategy(BotConfig()), starting_cash=100)
+    assert not replay["main"]
+    assert replay["fallback_needed"][0].symbol == "PENNY"
+
+
+def test_replay_checks_stressed_entry_cost_and_stops_when_no_share_is_affordable():
+    scenario = lab.Scenario("slip", "", slippage=0.35)
+    costly = pick(open_=100, high=100, low=100, close=100)._replace(symbol="BOUNDARY")
+    cheap = pick(open_=50, high=50, low=50, close=50)._replace(symbol="AFFORDABLE")
+    days = [lab.DayPicks(1, 10, (costly, cheap), (), ())]
+    assert lab.replay_trades(days, scenario, BotConfig(), starting_cash=100)["main"][0].symbol == "AFFORDABLE"
+    assert lab.replay_trades(days, scenario, BotConfig(), starting_cash=49)["main"] == []
+    for cash in (0, -1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="starting cash"):
+            lab.replay_trades(days, scenario, BotConfig(), starting_cash=cash)
+
+
 def test_summaries_report_win_rate_sides_years_and_a_bootstrap_range():
     start = date(2025, 12, 29).toordinal()
     trades = [lab.Trade(start + index, "T", index % 2 == 0, "momentum", 1.0 if index % 4 else -2.0, "close", 3.0)
@@ -313,6 +354,32 @@ def test_fallback_ranks_the_weakest_read_first_and_trades_the_inverse_side():
     assert not lab.rank_fallback([snapshot("FLAT", 10.0, 0.0, 1_000_000, 1_000_000, 10.0, 10.0)], BotConfig())  # no read at all
 
 
+@pytest.mark.parametrize("price", [0.50, 300.0])
+def test_lab_ranks_main_and_inverse_fallback_outside_saved_price_band(price):
+    config = regular_session_strategy(BotConfig(min_symbol_price=2, max_symbol_price=5))
+    reads = [snapshot("LONG", price, 3, 5_000_000, 1_000_000, price * 0.97, price),
+             snapshot("SHORT", price, -4, 5_000_000, 1_000_000, price, price * 1.04)]
+    assert {item.snapshot.symbol for item, _ in lab.rank_main(reads, config)} == {"LONG", "SHORT"}
+    assert {item.symbol: long for _, item, long in lab.rank_fallback(reads, config)} == {"LONG": False, "SHORT": True}
+
+
+def test_day_rosters_keep_affordable_candidates_beyond_the_first_five(monkeypatch):
+    config = regular_session_strategy(BotConfig())
+    reads = [snapshot(f"S{i}", 200 if i < 6 else 50, 3, 5_000_000, 1_000_000, 1, 200) for i in range(7)]
+    sessions = {item.symbol: (item.price,) * 4 for item in reads}
+    monkeypatch.setattr(lab, "MIN_DAY_SYMBOLS", 1)
+    monkeypatch.setattr(lab, "day_snapshots", lambda *args: (reads, sessions))
+    monkeypatch.setattr(lab, "rank_main",
+                        lambda *args: [(lab.RankedCandidate(item, 1), "momentum") for item in reads])
+    monkeypatch.setattr(lab, "rank_fallback", lambda *args: [(1, item, False) for item in reads])
+    store = lab.DailyStore()
+    store.by_day[1] = []
+    days = lab.build_day_picks(store, config, 2)
+    replay = lab.replay_trades(days, FLAT, config, starting_cash=100)
+    assert [trade.symbol for trade in replay["main"]] == ["S6"]
+    assert [trade.symbol for trade in replay["fallback_all"]] == ["S6"]
+
+
 # --- Five-minute peak simulation --------------------------------------------------------------------
 
 
@@ -380,6 +447,17 @@ def test_samples_honor_the_borrow_desk_and_the_late_entry_scenarios():
     assert refused.days == [1] and len(refused.table[1.0]) == 1  # only the long was tried
     delayed = lab.simulate_samples([lab.M5Day(1, "TEST", True, long_day.bars[:7])], (1.0,), lab.Scenario("d", "", entry_delay_bars=3), config)
     assert delayed.days == []  # fewer than the minimum bars remain after the delay
+
+
+def test_peak_samples_skip_unaffordable_entries_including_slippage_and_late_entries():
+    path = bars_from(staircase())
+    cheap = lab.M5Day(1, "AFFORDABLE", True, path)
+    costly = lab.M5Day(1, "TOO_MUCH", True, [tuple(value * 3 for value in row) for row in path])
+    config = regular_session_strategy(BotConfig())
+    assert lab.simulate_samples([costly, cheap], (1.0,), FLAT, config, starting_cash=150).symbols == ["AFFORDABLE"]
+    assert not lab.simulate_samples([cheap], (1.0,), SCENARIO["wide_slippage"], config, starting_cash=100).symbols
+    late = lab.Scenario("late", "", entry_delay_bars=10)
+    assert not lab.simulate_samples([cheap], (1.0,), late, config, starting_cash=100).symbols  # fewer than the minimum bars remain after the delay
 
 
 # --- Calibration and promotion gates -----------------------------------------------------------------
@@ -573,6 +651,19 @@ def test_samples_follow_the_exchange_calendar_for_holidays_and_early_closes(tmp_
         date(2026, 11, 25): 78, date(2026, 11, 27): 42}
 
 
+def test_peak_rosters_and_sample_caps_do_not_hide_the_next_affordable_symbol(tmp_path):
+    reads = [snapshot(f"A{i:02}", 200, 3, 5_000_000, 1_000_000, 194, 200) for i in range(26)]
+    reads.append(snapshot("Z", 50, 3, 5_000_000, 1_000_000, 48.5, 50))
+    assert lab.rank_explosive(reads, regular_session_strategy(BotConfig()), buying_power=100) == (("Z", True),)
+    day = date(2026, 11, 25)
+    symbols = [(item.symbol, True) for item in reads[:10] + reads[-1:]]
+    for symbol, _ in symbols:
+        write_pages(tmp_path, f"{symbol}-M5", m5_rows(symbol, day, staircase(50 if symbol == "Z" else 200)))
+    picks = [lab.DayPicks(day.toordinal(), 11, (), (), tuple(symbols))]
+    collected = lab.collect_m5_samples(tmp_path / "webull" / "bars", picks, day.toordinal() - 1, starting_cash=100)
+    assert [sample.symbol for sample in collected["samples"]] == ["Z"]
+
+
 # --- The whole lab on a synthetic archive ------------------------------------------------------------
 
 
@@ -609,7 +700,7 @@ def test_three_scenarios_publish_a_better_reversal_the_bot_can_read(research):
     assert not (root / lab.ERROR_FILE).exists()
 
     text = log_text(root)
-    for tag in ("lab_start", "lab_data", "lab_main", "lab_fallback", "lab_recent", "lab_peak", "lab_peak_table",
+    for tag in ("lab_start", "lab_affordability", "lab_data", "lab_main", "lab_fallback", "lab_recent", "lab_peak", "lab_peak_table",
                 "lab_stress", "lab_decision", "lab_limits"):
         assert f"[{tag}]" in text, tag
     assert "peak_reversal_percent published" in text
@@ -674,6 +765,19 @@ def test_a_second_pass_does_nothing_until_there_is_new_data_and_six_hours_have_p
     assert run(root, first, hour=17)["generated_at"] == one["generated_at"]  # but only two hours have passed
     assert "the data changed but the last run was only" in log_text(root)
     assert run(root, first, hour=22)["generated_at"] != one["generated_at"]  # seven hours later it runs again
+
+
+def test_changing_lab_cash_replays_the_archive_without_reusing_other_budget_evidence(research):
+    root, first = research
+    one = run(root, first)
+    assert one["peak"]["decision"]["action"] == "candidate"
+    two = run(root, first, hour=16, starting_cash=50)
+    assert two["run_key"] != one["run_key"]
+    assert two["starting_cash"] == 50
+    assert two["peak"]["samples"] == 0  # the synthetic M5 entry is $100
+    state = json.loads((root / lab.STATE_FILE).read_text(encoding="utf-8"))
+    assert state["starting_cash"] == 50 and state["candidates"] == {}
+    assert "simulated starting cash=$50.00" in log_text(root)
 
 
 def test_an_exhausted_time_budget_publishes_nothing_and_is_retried_later(research):

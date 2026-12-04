@@ -164,8 +164,11 @@ def regular_session_strategy(config: BotConfig) -> BotConfig:
 
     Main: 9:25 pre-pop scan, orders from the 9:30 open, a broker-held 10% stop and a
     signal-driven peak exit. Fallback: the weakest read traded the other way with no
-    stop and no target. Anything still open leaves in the closing minute.
+    stop and no target. Both tiers ignore the legacy price band and use current
+    buying power; quality, not share price, determines ranking. Anything still open
+    leaves in the closing minute.
     """
-    return replace(config, daily_peak_mode=True, highest_score_priority=True, full_account_allocation=True,
+    return replace(config, daily_peak_mode=True, account_price_priority=True,
+                   highest_score_priority=True, full_account_allocation=True,
                    allow_shorts=True, allow_fallback=True, paradox_fallback=True, stop_pct=0.10, native_stop_orders=True,
                    trade_review_enabled=True, research_enabled=True, max_trades_per_day=1)

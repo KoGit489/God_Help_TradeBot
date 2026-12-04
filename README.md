@@ -18,12 +18,19 @@ calendar, so 15:59 on a normal day).
   takes the weakest read in a deliberately loose pool and trades it the other way
   (weak bullish: short; weak bearish: buy). No stop, no take-profit; it exits in the
   closing minute.
+- **No fixed share-price band on either tier.** The bot skips unaffordable picks for
+  the next eligible candidate, refreshing buying power before scans, selection and
+  submission. Sub-dollar and expensive stocks are eligible; valid quotes, whole-share
+  affordability, liquidity and broker restrictions still apply.
 - **Four loggers, 4 of 5 each:** win rate, peak study, Top Gainer/Loser list and Top 3
   list. A miss makes persistent adjustments and logs why. Each writes its own file
   beside `bot.log`.
 - **Strategy lab.** The research worker stress-tests the same strategy on years of
   stored bars every day (market open or closed), logs what it does to `strategy_lab.log`,
   and may adopt one validated, bounded setting (`peak_reversal_percent`).
+  Its band-free daily replay starts with $100,000 simulated cash and updates that
+  balance after trades; unaffordable main and fallback picks are skipped. Five-minute
+  peak samples use independent budgets. This is not the actual account's balance.
 
 Neither a 10% loss ceiling, a profitable trade, nor an exact daily peak is guaranteed
 (the fallback tier has no loss limit at all). See

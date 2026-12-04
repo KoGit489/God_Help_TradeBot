@@ -51,7 +51,8 @@ from .screen import (
 from .state import peak_allowed_percent
 from .webull_history import normalize_symbol
 
-LAB_VERSION = 1
+LAB_VERSION = 2
+STARTING_CASH = 100_000.0
 REPORT_FILE = "strategy-lab.json"
 FINDINGS_FILE = "lab-findings.json"
 STATE_FILE = "strategy-lab-state.json"
@@ -67,8 +68,6 @@ MAX_GAP_DAYS = 5
 MIN_DAY_SYMBOLS = 10
 MAX_ROWS_PER_SYMBOL = 4095  # row indexes share a 12-bit code with the symbol index
 RECENT_DAILY_DAYS = 252
-MAIN_PICKS = 5
-FALLBACK_PICKS = 5
 
 # Five-minute peak study.
 M5_WINDOW_DAYS = 180
@@ -97,11 +96,12 @@ MIN_RERUN = timedelta(hours=6)  # the collector adds pages every minute; re-runn
 
 LIMITS = (
     "Signals are rebuilt from bars only (no historical news, analytics, order book or quotes); the 09:25 read is proxied by the open against the prior close.",
-    "Daily prices are forward-adjusted, so the price band is approximate; symbols were collected because they recently moved, which favors survivors and past winners.",
+    "Daily prices are forward-adjusted, so historical affordability is approximate; symbols were collected because they recently moved, which favors survivors and past winners.",
     "Five-minute history reaches back about 180 days, so peak tuning uses only those days and the most explosive collected movers.",
     "The live bot confirms a peak over several 5-second samples; the replay exits the moment a level trades, so real exits lag it.",
     "The fallback replay enters at the open on daily bars; the live fallback waits about an hour.",
     "The bar archive is a backfill that is never refreshed: a symbol's newest bar is the day the collector first saw it, so the latest market days (and, over months, the 180-day five-minute window) age until new symbols are collected.",
+    "Affordability uses simulated, unleveraged cash, not the live account: daily replays compound whole-share P&L (assuming full allocation including limit tails); each independent five-minute sample starts with the initial cash. Historical margin, fees and partial fills are not modeled here.",
 )
 
 
@@ -376,11 +376,12 @@ def rank_fallback(snapshots: list[MarketSnapshot], config: BotConfig) -> list[tu
     return [(score, snapshot, long) for score, _, snapshot, long in pool]
 
 
-def rank_explosive(snapshots: list[MarketSnapshot], config: BotConfig) -> tuple[tuple[str, bool], ...]:
+def rank_explosive(snapshots: list[MarketSnapshot], config: BotConfig, buying_power: float = STARTING_CASH) -> tuple[tuple[str, bool], ...]:
     """The day's most explosive movers and the side of their stronger read (the five-minute study's universe)."""
     ranked = []
     for snapshot in snapshots:
-        if snapshot.change_percent == 0 or not config.accepts_price(snapshot.price) or snapshot.volume < FALLBACK_MIN_VOLUME:
+        if (snapshot.change_percent == 0 or not config.accepts_price(snapshot.price)
+                or snapshot.price > buying_power or snapshot.volume < FALLBACK_MIN_VOLUME):
             continue
         long_score = explosive_score(snapshot, "long")
         short_score = explosive_score(snapshot, "short")
@@ -389,7 +390,8 @@ def rank_explosive(snapshots: list[MarketSnapshot], config: BotConfig) -> tuple[
     return tuple((symbol, long) for _, symbol, long in ranked[:RANKED_PER_DAY])
 
 
-def build_day_picks(store: DailyStore, config: BotConfig, first_m5_ordinal: int, budget: Budget | None = None) -> list[DayPicks]:
+def build_day_picks(store: DailyStore, config: BotConfig, first_m5_ordinal: int, budget: Budget | None = None,
+                    *, starting_cash: float = STARTING_CASH) -> list[DayPicks]:
     days: list[DayPicks] = []
     for count, ordinal in enumerate(sorted(store.by_day)):
         if budget is not None and count % 50 == 0:
@@ -402,22 +404,27 @@ def build_day_picks(store: DailyStore, config: BotConfig, first_m5_ordinal: int,
             return Pick(symbol, long, profile, score, *sessions[symbol])
 
         main = tuple(pick(item.snapshot.symbol, profile in ("momentum", "prepop"), profile, item.score)
-                     for item, profile in rank_main(snapshots, config)[:MAIN_PICKS])
+                     for item, profile in rank_main(snapshots, config))
         fallback = tuple(pick(snapshot.symbol, long, "fallback", score)
-                         for score, snapshot, long in rank_fallback(snapshots, config)[:FALLBACK_PICKS])
-        explosive = rank_explosive(snapshots, config) if ordinal >= first_m5_ordinal else ()
+                         for score, snapshot, long in rank_fallback(snapshots, config))
+        explosive = rank_explosive(snapshots, config, starting_cash) if ordinal >= first_m5_ordinal else ()
         days.append(DayPicks(ordinal, len(snapshots), main, fallback, explosive))
     return days
+
+
+def _daily_entry(pick: Pick, scenario: Scenario) -> float:
+    base = pick.day_open
+    if scenario.entry_drift:
+        base = (base + scenario.entry_drift * max(pick.day_high - base, 0.0) if pick.long
+                else base - scenario.entry_drift * max(base - pick.day_low, 0.0))
+    slip = scenario.slippage / 100
+    return base * (1 + slip) if pick.long else base * (1 - slip)
 
 
 def daily_trade(ordinal: int, pick: Pick, scenario: Scenario, stop_fraction: float | None) -> Trade:
     """Entry at the open, then the broker stop (if any, assumed hit whenever the day's range touched it) or the close."""
     slip = scenario.slippage / 100
-    base = pick.day_open
-    if scenario.entry_drift:
-        base = (base + scenario.entry_drift * max(pick.day_high - base, 0.0) if pick.long
-                else base - scenario.entry_drift * max(base - pick.day_low, 0.0))
-    entry = base * (1 + slip) if pick.long else base * (1 - slip)
+    entry = _daily_entry(pick, scenario)
     exit_price, kind = pick.day_close, "close"
     if stop_fraction is not None:
         stop = entry * (1 - stop_fraction) if pick.long else entry * (1 + stop_fraction)
@@ -431,30 +438,49 @@ def daily_trade(ordinal: int, pick: Pick, scenario: Scenario, stop_fraction: flo
     return Trade(ordinal, pick.symbol, pick.long, pick.profile, result(exit_price), kind, result(best))
 
 
-def _first_allowed(picks: tuple[Pick, ...], ordinal: int, scenario: Scenario) -> Pick | None:
+def _first_allowed(picks: tuple[Pick, ...], ordinal: int, scenario: Scenario,
+                   buying_power: float = STARTING_CASH) -> Pick | None:
     for pick in picks:
-        if pick.long or not borrow_denied(pick.symbol, ordinal, scenario.borrow_denied):
+        if (0 < max(pick.day_open, _daily_entry(pick, scenario)) <= buying_power
+                and (pick.long or not borrow_denied(pick.symbol, ordinal, scenario.borrow_denied))):
             return pick
     return None
 
 
-def replay_trades(days: list[DayPicks], scenario: Scenario, config: BotConfig) -> dict[str, list[Trade]]:
+def _cash_after_trade(cash: float, pick: Pick, trade: Trade, scenario: Scenario) -> float:
+    entry = _daily_entry(pick, scenario)
+    quantity = int(Decimal(str(cash)) / Decimal(str(max(pick.day_open, entry))))
+    return round(cash + quantity * entry * trade.ret / 100, 2)
+
+
+def replay_trades(days: list[DayPicks], scenario: Scenario, config: BotConfig,
+                  *, starting_cash: float = STARTING_CASH) -> dict[str, list[Trade]]:
     """Main = best roster pick with the 10% stop; fallback = weakest read, no stop, only when main found nothing."""
+    if not math.isfinite(starting_cash) or starting_cash <= 0:
+        raise ValueError("strategy lab starting cash must be finite and positive")
     if scenario.recent_only:
         days = days[-RECENT_DAILY_DAYS:]
     main: list[Trade] = []
     needed: list[Trade] = []
     every: list[Trade] = []
+    cash = fallback_cash = starting_cash
     for day in days:
-        chosen = _first_allowed(day.main, day.ordinal, scenario)
-        backup = _first_allowed(day.fallback, day.ordinal, scenario)
+        chosen = _first_allowed(day.main, day.ordinal, scenario, cash)
         if chosen is not None:
-            main.append(daily_trade(day.ordinal, chosen, scenario, config.stop_pct))
+            trade = daily_trade(day.ordinal, chosen, scenario, config.stop_pct)
+            main.append(trade)
+            cash = _cash_after_trade(cash, chosen, trade, scenario)
+        else:
+            backup = _first_allowed(day.fallback, day.ordinal, scenario, cash)
+            if backup is not None:
+                trade = daily_trade(day.ordinal, backup, scenario, None)
+                needed.append(trade)
+                cash = _cash_after_trade(cash, backup, trade, scenario)
+        backup = _first_allowed(day.fallback, day.ordinal, scenario, fallback_cash)
         if backup is not None:
             trade = daily_trade(day.ordinal, backup, scenario, None)
             every.append(trade)
-            if chosen is None:
-                needed.append(trade)
+            fallback_cash = _cash_after_trade(fallback_cash, backup, trade, scenario)
     return {"main": main, "fallback_needed": needed, "fallback_all": every}
 
 
@@ -563,13 +589,16 @@ def simulate_exit(bars: list[tuple[float, float, float, float]], long: bool, rev
     return entry, last * (1 - slip) if long else last * (1 + slip), "close"
 
 
-def simulate_samples(samples: list[M5Day], values: Iterable[float], scenario: Scenario, config: BotConfig) -> Tape:
+def simulate_samples(samples: list[M5Day], values: Iterable[float], scenario: Scenario, config: BotConfig,
+                     *, starting_cash: float = STARTING_CASH) -> Tape:
     tape = Tape([], [], {value: [] for value in values})
     for sample in samples:
         if not sample.long and borrow_denied(sample.symbol, sample.ordinal, scenario.borrow_denied):
             continue
         bars = sample.bars[scenario.entry_delay_bars:]
         if len(bars) < MIN_TRADE_BARS:
+            continue
+        if bars[0][0] * (1 + scenario.slippage / 100 if sample.long else 1) > starting_cash:
             continue
         high = max(bar[1] for bar in bars)
         low = min(bar[2] for bar in bars)
@@ -760,7 +789,8 @@ def regular_bars(packed: array, shift: int, close_minute: int) -> list[tuple[flo
     return bars
 
 
-def collect_m5_samples(bars_dir: Path, days: list[DayPicks], first_ordinal: int, budget: Budget | None = None) -> dict[str, Any]:
+def collect_m5_samples(bars_dir: Path, days: list[DayPicks], first_ordinal: int, budget: Budget | None = None,
+                       *, starting_cash: float = STARTING_CASH) -> dict[str, Any]:
     """Per M5-window day, up to SAMPLES_PER_DAY of the ranked explosive movers with full regular-session coverage."""
     archives = {folder.name[:-3] for folder in bars_dir.glob("*-M5") if folder.is_dir()} if bars_dir.is_dir() else set()
     wanted: dict[str, dict[int, bool]] = {}
@@ -803,7 +833,7 @@ def collect_m5_samples(bars_dir: Path, days: list[DayPicks], first_ordinal: int,
             for symbol, long in day.explosive:
                 packed = raw.get((day.ordinal, symbol))
                 bars = None if packed is None else regular_bars(packed, shift, close_minute)
-                if bars is not None:
+                if bars is not None and bars[0][0] <= starting_cash:
                     samples.append(M5Day(day.ordinal, symbol, long, bars))
                     taken += 1
                     if taken >= SAMPLES_PER_DAY:
@@ -925,16 +955,16 @@ def _log_replay(log: LabLog, tag: str, label: str, summary: dict[str, Any]) -> N
         log(tag, f"{label} win rate across bootstrap resamples (5th/50th/95th): {summary['win_rate_5_50_95']}")
 
 
-def _recent_picks(days: list[DayPicks], scenario: Scenario, config: BotConfig, count: int = 5) -> list[str]:
-    lines = []
+def _recent_picks(days: list[DayPicks], replay: dict[str, list[Trade]], count: int = 5) -> list[str]:
+    lines: list[str] = []
+    traded = {trade.ordinal: (tier, trade) for tier, key in (("main", "main"), ("fallback", "fallback_needed"))
+              for trade in replay[key]}
     for day in days[-count:]:
-        chosen = _first_allowed(day.main, day.ordinal, scenario)
-        tier, pick = ("main", chosen) if chosen is not None else ("fallback", _first_allowed(day.fallback, day.ordinal, scenario))
-        if pick is None:
+        if day.ordinal not in traded:
             lines.append(f"{date.fromordinal(day.ordinal)} no pick")
             continue
-        trade = daily_trade(day.ordinal, pick, scenario, config.stop_pct if tier == "main" else None)
-        lines.append(f"{date.fromordinal(day.ordinal)} {tier} {pick.symbol} {'long' if pick.long else 'short'} {pick.profile} "
+        tier, trade = traded[day.ordinal]
+        lines.append(f"{date.fromordinal(day.ordinal)} {tier} {trade.symbol} {'long' if trade.long else 'short'} {trade.profile} "
                      f"{_pct(trade.ret)} ({trade.kind})")
     return lines
 
@@ -948,26 +978,33 @@ def _write_outputs(root: Path, state: dict[str, Any], report: dict[str, Any], mo
 
 
 def run_strategy_lab(root: str | Path, config: BotConfig, *, now: datetime | None = None, log_dir: str | Path | None = None,
-                     budget_seconds: float = BUDGET_SECONDS) -> dict[str, Any]:
+                     budget_seconds: float = BUDGET_SECONDS, starting_cash: float = STARTING_CASH) -> dict[str, Any]:
     """Run one lab pass: replay, tune, stress, publish. Never raises on thin data; returns the report."""
     root = Path(root)
     config = regular_session_strategy(config)
     moment = (now or datetime.now(timezone.utc)).astimezone(EASTERN)
     log = LabLog(Path(log_dir) if log_dir is not None else root)
     try:
-        return _run(root, config, moment, log, Budget(budget_seconds))
+        if not math.isfinite(starting_cash) or starting_cash <= 0:
+            raise ValueError("strategy lab starting cash must be finite and positive")
+        return _run(root, config, moment, log, Budget(budget_seconds), starting_cash)
     finally:
         log.close()
 
 
-def _run(root: Path, config: BotConfig, moment: datetime, log: LabLog, budget: Budget) -> dict[str, Any]:
+def _run(root: Path, config: BotConfig, moment: datetime, log: LabLog, budget: Budget, starting_cash: float) -> dict[str, Any]:
     today = moment.date()
     scenario = scenario_for(today)
     state = _load_state(root)
+    if state.get("starting_cash") != starting_cash:
+        state = _fresh_state()
+        state["starting_cash"] = starting_cash
     bars_dir = root / "webull" / "bars"
     fingerprint = data_fingerprint(bars_dir)
     config_hash = hashlib.sha256(json.dumps(asdict(config), sort_keys=True).encode()).hexdigest()
-    run_key = hashlib.sha256(f"{LAB_VERSION}|{STRATEGY_EPOCH}|{config_hash}|{scenario.name}|{today}".encode()).hexdigest()[:16]
+    run_key = hashlib.sha256(
+        f"{LAB_VERSION}|{STRATEGY_EPOCH}|{config_hash}|{scenario.name}|{today}|{starting_cash}".encode()
+    ).hexdigest()[:16]
     position = SCENARIOS.index(scenario) + 1
     try:
         previous = read_json(root / REPORT_FILE)
@@ -987,17 +1024,21 @@ def _run(root: Path, config: BotConfig, moment: datetime, log: LabLog, budget: B
             return previous
     log("lab_start", f"day={today} scenario={scenario.name} ({position}/{len(SCENARIOS)}: {scenario.note}) "
                      f"epoch={STRATEGY_EPOCH} lab=v{LAB_VERSION} data={fingerprint}")
+    log("lab_affordability", f"no fixed price band; simulated starting cash=${starting_cash:,.2f}; "
+                            "main/fallback skip unaffordable picks and compound whole-share P&L; "
+                            "fallback-only replay has a separate balance; m5 samples each use the starting cash")
     current = round(config.peak_reversal_percent, 4)
     report: dict[str, Any] = {
         "version": 1, "lab_version": LAB_VERSION, "strategy_epoch": STRATEGY_EPOCH, "generated_at": moment.isoformat(),
         "day": today.isoformat(), "run_key": run_key, "fingerprint": fingerprint, "status": "ok",
         "scenario": {**asdict(scenario), "index": position, "of": len(SCENARIOS)},
         "current_peak_reversal_percent": current, "limits": list(LIMITS),
+        "starting_cash": starting_cash,
     }
     try:
         store = load_daily(bars_dir, today.toordinal() - 1, budget)
         first_m5 = today.toordinal() - M5_WINDOW_DAYS
-        days = build_day_picks(store, config, first_m5, budget)
+        days = build_day_picks(store, config, first_m5, budget, starting_cash=starting_cash)
         span = store.span()
         report["data"] = {"daily": {
             "symbols": len(store.bars), "rows": store.rows, "bad_rows": store.bad_rows, "replayed_days": len(days),
@@ -1011,7 +1052,8 @@ def _run(root: Path, config: BotConfig, moment: datetime, log: LabLog, budget: B
             log("lab_decision", f"waiting for data: {note}")
             history = {"action": "waiting", "note": note}
         else:
-            history = _evaluate(report, days, bars_dir, config, scenario, state, today, current, first_m5, log, budget)
+            history = _evaluate(report, days, bars_dir, config, scenario, state, today, current, first_m5, log, budget,
+                                starting_cash)
         state["history"] = (state["history"] + [{"day": today.isoformat(), "scenario": scenario.name, **history}])[-HISTORY_LIMIT:]
     except LabBudgetExceeded:
         report["status"] = "time_budget_exceeded"
@@ -1023,12 +1065,13 @@ def _run(root: Path, config: BotConfig, moment: datetime, log: LabLog, budget: B
 
 
 def _evaluate(report: dict[str, Any], days: list[DayPicks], bars_dir: Path, config: BotConfig, scenario: Scenario,
-              state: dict[str, Any], today: date, current: float, first_m5: int, log: LabLog, budget: Budget) -> dict[str, Any]:
+              state: dict[str, Any], today: date, current: float, first_m5: int, log: LabLog, budget: Budget,
+              starting_cash: float) -> dict[str, Any]:
     seed = today.toordinal()
     baseline = SCENARIOS[0]
-    replays = {baseline.name: replay_trades(days, baseline, config)}
+    replays = {baseline.name: replay_trades(days, baseline, config, starting_cash=starting_cash)}
     if scenario is not baseline:
-        replays[scenario.name] = replay_trades(days, scenario, config)
+        replays[scenario.name] = replay_trades(days, scenario, config, starting_cash=starting_cash)
     report["main"], report["fallback"] = {}, {}
     for name, replay in replays.items():
         main = summarize(replay["main"], bootstrap_seed=seed if scenario.bootstrap and name == scenario.name else None)
@@ -1038,10 +1081,10 @@ def _evaluate(report: dict[str, Any], days: list[DayPicks], bars_dir: Path, conf
         _log_replay(log, "lab_main", f"{name} replay of the main screens (10% stop, held to the close; daily proxy)", main)
         _log_replay(log, "lab_fallback", f"{name} replay of the fallback on days main found nothing (weakest read, inverse, no stop)", needed)
         _log_replay(log, "lab_fallback", f"{name} replay of the fallback on every day", every)
-    log("lab_recent", "last replayed days: " + "; ".join(_recent_picks(days, baseline, config)))
+    log("lab_recent", "last replayed days: " + "; ".join(_recent_picks(days, replays[baseline.name])))
     budget.check()
 
-    collected = collect_m5_samples(bars_dir, days, first_m5, budget)
+    collected = collect_m5_samples(bars_dir, days, first_m5, budget, starting_cash=starting_cash)
     info = collected["info"]
     report["data"]["m5"] = info
     log("lab_data", f"m5: {info['archives']} archives, {info['symbols']} symbols ranked in the 180-day window, {info['samples']} samples over "
@@ -1056,7 +1099,7 @@ def _evaluate(report: dict[str, Any], days: list[DayPicks], bars_dir: Path, conf
         log("lab_decision", note, level=logging.WARNING)
         return {"action": "waiting", "note": note}
     values = sorted(set(GRID) | {current})
-    base = simulate_samples(collected["samples"], values, baseline, config)
+    base = simulate_samples(collected["samples"], values, baseline, config, starting_cash=starting_cash)
     tuning = tune(base, current)
     report["peak"] = {"current": current, "samples": tuning["samples"], "days": tuning["days"], "status": tuning["status"],
                       "table": {f"{value:.4g}": row for value, row in tuning["rows"].items()}, "reason": tuning["reason"]}
@@ -1069,7 +1112,8 @@ def _evaluate(report: dict[str, Any], days: list[DayPicks], bars_dir: Path, conf
                                           for value, item in sorted(tuning["rows"].items())) + " (training/validation hit rate)")
     stress = None
     if tuning["candidate"] and scenario is not baseline:
-        stressed = None if scenario.bootstrap or scenario.recent_only else simulate_samples(collected["samples"], (current, tuning["best"]), scenario, config)
+        stressed = None if scenario.bootstrap or scenario.recent_only else simulate_samples(
+            collected["samples"], (current, tuning["best"]), scenario, config, starting_cash=starting_cash)
         stress = stress_check(scenario, base, stressed, current, tuning["best"], seed)
         report["peak"]["stress"] = {"scenario": scenario.name, **stress}
         log("lab_stress", f"{scenario.name}: candidate {tuning['best']:.2f}% vs current {current:.2f}%: "

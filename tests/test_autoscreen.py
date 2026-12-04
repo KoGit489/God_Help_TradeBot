@@ -114,14 +114,15 @@ def test_account_price_priority_discovers_stocks_above_twenty_dollars():
 
 def test_discovery_only_enriches_symbols_within_current_buying_power(monkeypatch):
     from god_help_tradebot import autoscreen
+    from god_help_tradebot.config import regular_session_strategy
 
-    rows = [_row("LOW", 8, 0.06, 500_000, 2.5, 7, 9), _row("HIGH", 81, 0.12, 700_000, 4, 70, 90)]
+    rows = [_row("LOW", 0.5, 0.06, 500_000, 2.5, 0.4, 0.6), _row("HIGH", 81, 0.12, 700_000, 4, 70, 90)]
     broker = _broker(rows, {})
     batches = []
     monkeypatch.setattr(autoscreen, "enrich_with_quotes",
                         lambda broker, selected: batches.append([s.symbol for s in selected]) or selected)
-    for power in (8, 81, 7.99):
-        autoscreen.discover_market_snapshots(broker, BotConfig(account_price_priority=True),
+    for power in (0.5, 81, 0.49):
+        autoscreen.discover_market_snapshots(broker, regular_session_strategy(BotConfig()),
                                              allow_shorts=True, buying_power=power)
     assert batches == [["LOW"], ["HIGH", "LOW"]]  # insufficient for even LOW: no quote request
 

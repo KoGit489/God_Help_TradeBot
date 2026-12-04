@@ -45,7 +45,7 @@ The installed sandbox command, CLI replay and research worker use this strategy
 - **Main tier: confirmed read, broker-held stop, peak exit.** The 09:25 pre-pop scan
   ranks four profiles from the live Webull lists, highest score first: pre-pop (most
   active), momentum (gainers), fade and loser (bearish reads). A candidate must clear
-  the screening gates (relative volume, spread, the default $1-$20 price interval,
+  the screening gates (relative volume, spread, a valid positive price,
   affordability, tape alignment, a minimum count of signal groups backed by real data)
   and a confirmation score blended from capital flow, analyst ratings, ticker news,
   chart patterns and order flow, with the SPY/QQQ tape and the broad news backdrop
@@ -64,6 +64,17 @@ The installed sandbox command, CLI replay and research worker use this strategy
   position leaves in the closing minute, so it is unprotected until then and can lose
   far more than 10%. Repeated fallback misses nudge its volume floor, relative-volume
   floor and spread cap tighter, one persistent level at a time (up to four).
+- **No fixed price band on either tier.** Sub-dollar and above-$20 shares are eligible;
+  an older `min_symbol_price` / `max_symbol_price` setting does not restrict this strategy.
+  Main ranks by signal quality, not price; fallback still ranks the weakest eligible
+  read and trades it inverse. Unaffordable candidates are skipped for the next eligible
+  pick. Buying power is fetched before discovery, selection, entry sizing and submission,
+  and again for allocation chunks. Missing, non-finite or nonpositive funds block new
+  entries rather than substituting a fixed budget. Both tiers require at least one
+  affordable whole share at the current quote (using the ask conservatively for shorts).
+  Market sizing retains 2% headroom; a limit tail can use the remainder. Liquidity,
+  spreads, borrow availability and broker restrictions still apply; a daily fill is
+  not guaranteed.
 - **One trade per market day** (`max_trades_per_day=1`), main and fallback combined.
   Closing early doesn't grant a second trade. The ledger and pending-order checks
   survive restarts. Allocation chunks remain one trade. A ticker the broker rejects
@@ -449,9 +460,17 @@ credentials. Each run:
    on every stored trading day. The open stands in for the 09:25 read. Win rate,
    mean and median return, stop rate, a perfect-peak ceiling and the split by
    side, profile and year are logged.
+   Both tiers ignore the fixed price band and skip unaffordable candidates in rank
+   order, including candidates beyond the former five-pick shortlist. Each scenario
+   starts with $100,000 of **simulated cash**, compounds whole-share P&L after each
+   closed trade, and uses the updated balance for the next selection. The standalone
+   fallback-on-every-day comparison has its own balance, separate from main plus fallback.
+   Modeled entry slippage and delayed-entry prices also affect affordability.
 2. Replays the signal-driven peak exit on five-minute bars for reversal sizes from
    0.4% to 2.5%, and grades each exit with the same rule as the live peak logger.
-   The first 70% of the days train and the last 30% validate.
+   The first 70% of the days train and the last 30% validate. These are independent
+   samples, each subject to the same initial simulated cash budget, not a shared
+   portfolio or the actual account balance.
 3. Applies one **stress scenario per Eastern calendar day**, rotating through
    `baseline`, `wide_slippage` (0.35% per side), `borrow_denied` (30% of shorts
    refused), `late_entry`, `bootstrap` (200 resamples), `recent_regime` (latest 40% of
@@ -463,7 +482,7 @@ credentials. Each run:
    Entry-side results are advisory and are never applied.
 
 `strategy_lab.log` sits beside `bot.log` (the worker writes it; rotating 1 MB, three
-backups) and records every step in plain words with a tag: `lab_start`,
+backups) and records every step in plain words with a tag: `lab_start`, `lab_affordability`,
 `lab_data`, `lab_main`, `lab_fallback`, `lab_recent`, `lab_peak`, `lab_peak_table`,
 `lab_stress`, `lab_decision` and `lab_limits`. When the archive has too little data
 it says so (`waiting for data`) instead of guessing; an interrupted run is
@@ -484,8 +503,9 @@ publish again after it passes its gates anew).
 
 Known limits (also logged on every run): signals are rebuilt from bars only (no
 historical news, analytics, order book or quotes); daily prices are
-forward-adjusted and the symbols were collected because they recently moved, which
-favors survivors; five-minute history covers only about 180 days; the live bot
+forward-adjusted (historical affordability is approximate) and the symbols were
+collected because they recently moved, which favors survivors; five-minute history
+covers only about 180 days; the live bot
 confirms a peak over several 5-second samples while the replay exits the instant a
 level trades; and the fallback replay enters at the open while the live fallback
 waits about an hour. The archive is also a backfill that is never refreshed: a
@@ -493,6 +513,10 @@ symbol's newest bar is the day the collector first saw it (`lab_data` prints the
 archive's first and last dates), so the latest market days, and over months the
 180-day five-minute window, age until new symbols are collected. Treat it as
 calibration evidence, not a promise of profit.
+The cash model assumes full allocation including limit tails, and omits historical
+margin requirements, fees and partial fills. The credential-free worker never reads
+or trades the live account. Lab v2 restarts its promotion evidence for this new
+affordability model; live trade history, review levels and position state are not reset.
 Five-minute coverage keeps growing after a deploy, so expect `waiting for data` or
 `kept` decisions before the first publication.
 
@@ -994,13 +1018,17 @@ requests for that cycle and backs off for 300 seconds; it does not count toward
 the fatal consecutive-error halt. Other errors still use the normal halt/restart
 guard. `entry_blocked` events include a concise rejection reason.
 
-### Legacy library account-price-priority mode (not the installed regular-session policy)
+### Legacy library price-priority ranking (not the installed regular-session ranking)
 
-Set `account_price_priority` to `true` in `bot_config.json` to ignore the legacy
+Direct library callers can set `account_price_priority` to `true` to ignore the legacy
 `min_symbol_price` / `max_symbol_price` interval and fixed dollar-risk/value caps.
-Normal candidates are ranked by descending stock price, then screen score, while
-retaining confirmation, trend, spread, volume, timing, and recovery gates. The
+With `highest_score_priority` off, normal candidates are ranked by descending stock
+price, then screen score, while retaining confirmation, trend, spread, volume, timing,
+and recovery gates. The
 bounded discovery scanner is not an exhaustive scan of every US stock.
+The installed regular-session strategy pins both flags on: it ignores the band
+but ranks main candidates by score, never by share price. The legacy band remains
+available to library callers with `account_price_priority` off.
 
 The bot reports buying power at startup as `[account_buying_power]`, refreshes
 it before each new candidate scan and selection, and again before entry. It
@@ -1090,8 +1118,10 @@ Live order submission remains disabled.
 
 ### Preactivation review
 
-- The strategy retains the configured $1-$20 default price interval, pre-pop
-  priority, momentum chase cap (+20% default), normal confirmation gates,
+- The strategy has no fixed price interval; affordability is the only price ceiling.
+  Sub-dollar stocks can have poor liquidity and large spreads, while expensive stocks
+  can concentrate the account in very few shares. The strategy retains pre-pop
+  tie priority, momentum chase cap (+20% default), normal confirmation gates,
   and opposite-direction weakest-score fallback after the first hour.
   Pending second confirmations and unexamined budget-overflow candidates do
   not count as rejected signals and cannot trigger the paradox fallback.
