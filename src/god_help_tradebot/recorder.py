@@ -72,6 +72,11 @@ class SessionRecorder:
             "previous_close": snapshot.previous_close,
             "gainer_rank": snapshot.gainer_rank,
             "loser_rank": snapshot.loser_rank,
+            "same_time_relative_volume": snapshot.same_time_relative_volume,
+            "market_relative_strength": snapshot.market_relative_strength,
+            "selection_history_days": snapshot.selection_history_days,
+            "selection_asof": snapshot.selection_asof,
+            "selection_rules": snapshot.selection_rules,
         }
 
     @staticmethod

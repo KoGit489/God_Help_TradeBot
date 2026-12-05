@@ -396,6 +396,7 @@ class WebullHistoryResearch:
         now = loop._now()
         if self.seeded_at is None or now - self.seeded_at >= timedelta(minutes=5):
             symbols = self.research_symbols(loop)
+            self.minute.seed(["SPY", "QQQ"], now, strict=False)
             known = read_json(self.daily.state_path, {"symbols": {}})["symbols"]
             slots = MAX_COLLECTION_KEYS - MAX_M1_KEYS - sum(v["timespan"] != "M1" for v in known.values())
             paired = []

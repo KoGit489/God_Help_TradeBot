@@ -411,7 +411,7 @@ def _study_day(path: Path, day: date, lists: dict[str, list[dict[str, Any]]], co
                     or (last is not None and when - last < sample)):
                 continue
             try:
-                snapshots = [_snapshot_from(item) for item in json.loads(line).get("snapshots") or ()]
+                snapshots = [_snapshot_from(item, when=when) for item in json.loads(line).get("snapshots") or ()]
             except (KeyError, TypeError, ValueError):
                 continue
             if not any(snapshot.gainer_rank is not None or snapshot.loser_rank is not None for snapshot in snapshots):
@@ -443,12 +443,13 @@ def _study_day(path: Path, day: date, lists: dict[str, list[dict[str, Any]]], co
 
 
 def study_fingerprint(config: BotConfig, sample: timedelta = STUDY_SAMPLE) -> str:
+    from .selection_signals import SELECTION_RULES
     import dataclasses
     import hashlib
 
     fields = {key: value for key, value in dataclasses.asdict(regular_session_strategy(config)).items()
               if key not in LAB_PARAMETERS and key not in LEGACY_PEAK_PARAMETERS}
-    payload = {"config": fields, "strategy_epoch": STRATEGY_EPOCH, "study": STUDY_VERSION,
+    payload = {"config": fields, "strategy_epoch": STRATEGY_EPOCH, "selection_rules": SELECTION_RULES, "study": STUDY_VERSION,
                "sample": sample.total_seconds(), "limit": LIST_LIMIT}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 

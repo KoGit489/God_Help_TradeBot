@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from math import isfinite
+from math import isfinite, log2
 from typing import TypeGuard
 
 from .config import BotConfig
@@ -28,6 +28,11 @@ class MarketSnapshot:
     # Best live rank on the session's Top Gainer / Top Loser lists (1 = top), if listed.
     gainer_rank: int | None = None
     loser_rank: int | None = None
+    same_time_relative_volume: float | None = None
+    market_relative_strength: float | None = None
+    selection_history_days: int = 0
+    selection_asof: str | None = None
+    selection_rules: str | None = None
 
     @property
     def gap_percent(self) -> float | None:
@@ -138,9 +143,22 @@ def explosive_score(snapshot: MarketSnapshot, direction: str = "long") -> float:
         pressure = snapshot.range_position
     liquidity = 1.0 - min(snapshot.spread_percent / 5, 1.0)
     return round(
-        (volume_surge * 0.40) + (velocity * 0.30) + (pressure * 0.20) + (liquidity * 0.10),
+        (volume_surge * 0.40) + (velocity * 0.30) + (pressure * 0.20) + (liquidity * 0.10)
+        + selection_bonus(snapshot, direction),
         4,
     )
+
+
+def selection_bonus(snapshot: MarketSnapshot, direction: str) -> float:
+    """Each optional input can move ranking by at most 0.05; existing eligibility gates stay intact."""
+    bonus = 0.0
+    volume = snapshot.same_time_relative_volume
+    strength = snapshot.market_relative_strength
+    if volume is not None and isfinite(volume) and volume >= 0:
+        bonus += 0.05 * max(-1, min(1, log2(max(volume, 0.5))))
+    if strength is not None and isfinite(strength):
+        bonus += 0.05 * max(-1, min(1, strength * (-1 if direction == "short" else 1) / 2))
+    return bonus
 
 
 def _score(snapshot: MarketSnapshot) -> float:
@@ -189,7 +207,8 @@ def _prepop_score(snapshot: MarketSnapshot) -> float:
     # Mild positive drift is a small plus; big pops are excluded by the filters.
     drift = min(max(snapshot.change_percent, 0.0) / PREPOP_MAX_CHANGE_PERCENT, 1.0)
     quote_penalty = 0.10 if not snapshot.live_quote_available else 0.0
-    return round(max(0.0, (volume * 0.50) + (coil * 0.30) + (drift * 0.20) - quote_penalty), 4)
+    return round(max(0.0, (volume * 0.50) + (coil * 0.30) + (drift * 0.20) - quote_penalty)
+                 + selection_bonus(snapshot, "long"), 4)
 
 
 def best_candidate(
@@ -249,7 +268,8 @@ def _fade_score(snapshot: MarketSnapshot) -> float:
     pop = min(snapshot.change_percent / 50, 1.0)
     slide = 1.0 - snapshot.range_position
     fade_signature = (pop * 0.5) + (slide * 0.5)
-    return round((fade_signature * 0.5) + (explosive_score(snapshot, "short") * 0.5), 4)
+    return round((fade_signature * 0.5) + (explosive_score(snapshot, "short") * 0.5)
+                 + selection_bonus(snapshot, "short") * 0.5, 4)
 
 
 # --- Loser (bearish momentum) profile ----------------------------------------

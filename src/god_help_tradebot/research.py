@@ -20,7 +20,7 @@ from .schedule import EASTERN, order_window_open
 BOUNDS = {"max_limit_slippage_percent": (0.1, 0.5), "entry_chase_polls": (1, 4), "exit_chase_polls": (1, 4)}
 LAB_FINDINGS_VERSION = 1
 MINIMUMS = {"training": 100, "validation": 50, "holdout": 30, "shadow": 30}
-EXECUTION_RULES = "regular-close-v2-both-core-native-stop10-close-minus-one-minute-verified-book-v8"
+EXECUTION_RULES = "regular-close-v2-native-stop10-close-selection-signals-v9"
 # Every promotion must survive each scenario, including thin books while entries are open.
 STRESS_SCENARIOS = (
     ExecutionStress(spread_multiplier=2, slippage_bps=10),
@@ -56,8 +56,10 @@ def valid_parameters(parameters: Any) -> bool:
 
 
 def fixed_fingerprint(config: BotConfig) -> str:
+    from .selection_signals import SELECTION_RULES
     fixed = {key: value for key, value in asdict(config).items() if key not in BOUNDS and key not in LEGACY_PEAK_PARAMETERS}
     fixed["execution_rules"] = EXECUTION_RULES
+    fixed["selection_rules"] = SELECTION_RULES
     return hashlib.sha256(json.dumps(fixed, sort_keys=True).encode()).hexdigest()
 
 
@@ -97,6 +99,9 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
     webull = webull if webull is not None else directory.parent / "webull"
     archive = HistoricalInputArchive(webull / "inputs" / "archive")
     augmented = archive.overlay_steps(steps, webull / "reconstructed-features.jsonl", overlay_actions=False)
+    from .selection_signals import SelectionArchive
+    selection_archive = SelectionArchive(webull / "bars")
+    augmented += selection_archive.overlay(steps)
     if not steps:
         reasons.append("no historical timeline")
     days = _entry_days(steps)
@@ -120,6 +125,7 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
     if not any(delisted is not None and delisted <= now.astimezone(EASTERN).date() for _, delisted, _ in by_symbol.values()):
         reasons.append("point-in-time delisted universe unavailable")
     signal_counts = {name: 0 for name in ("capital_flow", "analysts", "news", "patterns", "orderflow")}
+    selection_counts = {"same_time_relative_volume": 0, "market_relative_strength": 0}
     fields = {"capital_flow": "large_flow_ratio", "analysts": "analyst_buy_ratio", "news": "news_article_count", "patterns": "pattern_score", "orderflow": "orderflow_score"}
     executable_quotes = 0
     borrow_observed = 0
@@ -130,7 +136,9 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
         candidates = {s["symbol"] for s in step["snapshots"]}
         for row in step["snapshots"]:
             try:
-                snapshot = _snapshot_from(row)
+                snapshot = _snapshot_from(row, when=when)
+                for field in selection_counts:
+                    selection_counts[field] += int(entry_window and getattr(snapshot, field) is not None)
                 if not all(math.isfinite(v) for v in (snapshot.price, snapshot.change_percent, snapshot.day_high,
                                                        snapshot.day_low, snapshot.bid, snapshot.ask)) or snapshot.price <= 0:
                     raise ValueError("invalid candidate price")
@@ -181,6 +189,8 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
         reasons.append("entry candidates missing fresh same-symbol observed trade and two-sided depth")
     if not all(signal_counts.values()):
         reasons.append("one or more historical signal groups unavailable; never fabricated")
+    if config.daily_peak_mode and not all(selection_counts.values()):
+        reasons.append("matched-time volume or market-relative strength evidence unavailable")
     if config.allow_shorts and (not borrow_observed or missing_borrow):
         reasons.append("point-in-time borrow availability unavailable")
     fingerprint = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode())
@@ -191,6 +201,7 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
             "source": manifest.get("source"), "first_day": str(days[0]) if days else None,
             "last_day": str(days[-1]) if days else None, "trading_days": len(days), "symbols": len(by_symbol),
             "signal_observations": signal_counts, "executable_quotes": executable_quotes,
+            "selection_signal_observations": selection_counts,
             "entry_candidates_without_depth": unmatched_quotes, "borrow_observations": borrow_observed,
             "entry_candidates_without_borrow": missing_borrow, "verified_file_hashes": hashes if hashes == manifest.get("sha256") else {},
             "provenance_scope": "Local hashes and dated source references checked; vendor authenticity and completeness require operator verification.",
@@ -407,6 +418,10 @@ def valid_promotion(promotion: Any) -> bool:
         audit = evidence["audit"]
         minimum_days = 90 if audit.get("coverage_mode") == "maximum_available" else 1000
         if audit["ready"] is not True or audit["trading_days"] < minimum_days or audit.get("coverage_sufficient", minimum_days == 1000) is not True:
+            return False
+        selection_counts = audit.get("selection_signal_observations", {})
+        if not all(type(selection_counts.get(name)) is int and selection_counts[name] > 0
+                   for name in ("same_time_relative_volume", "market_relative_strength")):
             return False
         expected = _candidate_version(promotion["parameters"], audit["fingerprint"], promotion["fixed_fingerprint"])
         if promotion["version"] != expected or not acceptable(**promotion["training"], minimum=MINIMUMS["training"]):
@@ -650,9 +665,13 @@ def main() -> None:
         try:
             from .topmovers import run_top_mover_study
 
-            write_json(pipeline.root / "top-mover-study.json",
-                       run_top_mover_study(Path(args.data), config, now=datetime.now(timezone.utc),
-                                           cache_path=pipeline.root / "top-mover-study-cache.json"))
+            previous = read_json(pipeline.root / "top-mover-study.json")
+            study = run_top_mover_study(Path(args.data), config, now=datetime.now(timezone.utc),
+                                       cache_path=pipeline.root / "top-mover-study-cache.json")
+            if previous is not None and previous.get("fingerprint") != study["fingerprint"]:
+                digest = hashlib.sha256(json.dumps(previous, sort_keys=True).encode()).hexdigest()[:16]
+                write_json(pipeline.root / "reports" / f"top-mover-{digest}-previous-rules.json", previous)
+            write_json(pipeline.root / "top-mover-study.json", study)
         except Exception as error:  # the study never blocks the execution research below
             write_json(pipeline.root / "top-mover-study-error.json", {"error": type(error).__name__, "detail": str(error)})
         try:

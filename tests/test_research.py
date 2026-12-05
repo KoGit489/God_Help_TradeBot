@@ -68,6 +68,39 @@ def test_research_replays_real_monitor_without_account_calls(tmp_path):
     assert trade["last_exit_fill_at"] == "2026-11-24T15:59:10-05:00"
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+def test_execution_replay_uses_recorded_selection_signals_for_both_tiers(tmp_path, fallback):
+    from god_help_tradebot.selection_signals import SELECTION_RULES
+
+    steps = sample_day()
+    for step in steps:
+        when = datetime.fromisoformat(step["time"])
+        if fallback and when.hour < 15:
+            when += timedelta(hours=1)
+            step["time"] = when.isoformat()
+            for quote in step["quotes"]:
+                quote["asof"] = when.isoformat()
+            step["borrow"] = {s: {"source": "fixture", "asof": when.isoformat(), "shortable": True}
+                              for s in ("TEST", "BETTER")}
+        if step["snapshots"]:
+            stronger = {**step["snapshots"][0], "symbol": "BETTER", "same_time_relative_volume": 2.0,
+                        "market_relative_strength": 2.0, "selection_history_days": 3,
+                        "selection_rules": SELECTION_RULES,
+                        "selection_asof": when.replace(minute=when.minute // 5 * 5, second=0).isoformat()}
+            step["snapshots"].append(stronger)
+        step["quotes"].append({**step["quotes"][0], "symbol": "BETTER"})
+        if "confirmations" in step:
+            step["confirmations"]["BETTER"] = step["confirmations"]["TEST"]
+            if fallback:
+                for reports in step["confirmations"].values():
+                    for report in reports.values():
+                        report.update(score=0.1, passed=False, asof=when.isoformat())
+    result = run_research_backtest(steps, regular_session_strategy(BotConfig()), tmp_path / "new-signals", starting_cash=1000)
+    expected = "TEST:short:2026-11-24T10:30:00-05:00" if fallback else "BETTER:long:2026-11-24T09:30:00-05:00"
+    assert result["trade_keys"] == [expected]
+    assert result["errors"] == 0 and not result["open_exposure"]
+
+
 def test_missing_historical_signals_are_not_invented(tmp_path):
     timeline = sample_day()
     for step in timeline:
@@ -388,7 +421,8 @@ def artifact(config):
     pair = {"baseline": metrics(100), "candidate": metrics(110)}
     return {"version": version, "parameters": parameters, "previous": {key: getattr(config, key) for key in BOUNDS},
             "policy": POLICY, "fixed_fingerprint": fixed_fingerprint(config), "training": pair,
-            "evidence": {"audit": {"ready": True, "trading_days": 1200, "fingerprint": fingerprint},
+            "evidence": {"audit": {"ready": True, "trading_days": 1200, "fingerprint": fingerprint,
+                                   "selection_signal_observations": {"same_time_relative_volume": 100, "market_relative_strength": 100}},
                          "walk_forward": [pair] * 3, "holdout": pair,
                          "stress": [{**pair, "scenario": asdict(stress)} for stress in STRESS_SCENARIOS],
                          "shadow": {**pair, "paired_trades": 100}}}
@@ -398,6 +432,12 @@ def test_promotion_requires_evidence_and_exact_approved_bounds():
     promotion = artifact(BotConfig())
     assert valid_promotion(promotion)
     promotion["parameters"]["entry_chase_polls"] = 5
+    assert not valid_promotion(promotion)
+
+
+def test_promotion_cannot_reuse_audit_without_new_selection_evidence():
+    promotion = artifact(BotConfig())
+    promotion["evidence"]["audit"].pop("selection_signal_observations")
     assert not valid_promotion(promotion)
     assert not acceptable(metrics(), metrics(110, trades=4), 30)
     assert not acceptable(metrics(), {**metrics(110), "open_exposure": True}, 30)

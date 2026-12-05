@@ -37,6 +37,66 @@ promise that the full order will fill at the displayed price.
 The installed sandbox command, CLI replay and research worker use this strategy
 (ledger epoch `regular-close-v2`). Direct library callers can still select legacy bracket mode.
 
+### Selection inputs: matched volume and market-relative strength
+
+The selection rules are `matched-m5-volume-market-strength-v1`. This is a
+ranking enhancement, not a change to the 10% stop, closing-minute exit, price-band
+policy, signal quorum or execution safeguards. It is not a proven profitability
+improvement.
+
+- **Matched-time relative volume:** cumulative completed M5 volume divided by
+  mean cumulative volume over the same Eastern-time window in the latest five
+  usable prior sessions (at least three, within 21 calendar days). Every required
+  bar must exist; missing intervals are not assumed to be zero. Zero-volume
+  historical baselines are excluded. Windows use 04:00 through the completed
+  premarket cutoff at/before the open; from 09:35 onward they use the regular open
+  through the last completed five-minute boundary. Holidays, DST and early closes
+  are respected.
+- **Market-relative strength:** the stock's window return minus the mean of SPY
+  and QQQ window returns, in percentage points. Both benchmarks must cover the
+  identical window. This is market-relative, not sector-relative; no sector
+  mapping is invented.
+- **Contribution:** matched volume adds `0.05 * clamp(log2(ratio), -1, 1)`
+  (zero volume receives -0.05); market strength adds
+  `0.05 * clamp(direction * excess_return / 2, -1, 1)`, where direction is +1 for
+  a bullish read and -1 for a bearish read. Each input is capped at +/-0.05.
+  These affect main ranking and the original read ranked by inverse fallback,
+  not a new confirmation signal group. Missing inputs contribute no adjustment.
+  The existing relative-volume eligibility gate is unchanged.
+
+Live discovery requests unadjusted M5 bars for at most three rotating candidate
+symbols per scan and the two shared benchmarks once per completed window.
+Candidate priority starts at the strongest and weakest existing price/volume
+readings. No extra data reads happen while a position is managed. Permission
+errors and unavailable data produce `selection_signal_wait`; rate limits use the
+existing loop backoff. `selection_signals` reports per-scan coverage. The bounded
+collector cannot guarantee coverage of every ticker before entry.
+
+Recorded snapshots retain `same_time_relative_volume`, `market_relative_strength`,
+`selection_history_days`, `selection_asof` and `selection_rules`. Execution replay
+uses those exact inputs; a signal timestamp must match the completed decision
+window. Old datasets can be enriched from authentic unadjusted M5 archives, never
+from future/incomplete bars or fabricated quotes. Recorded availability is not
+overwritten. The execution audit and promotion artifact must demonstrate both
+new input types; previous-rule evidence cannot certify this strategy.
+
+Lab v4 uses the same calculations for its daily opening proxy where M5 history
+exists, and re-ranks its M5/M1 candidate sample pools at the relevant tier's entry
+time. Daily-only history leaves both inputs absent; M1 exit precision does not
+invent missing M5 selection evidence. These remain advisory sampled bar studies,
+not full historical selection/execution certification. Reports include selection
+coverage. The collector also seeds SPY/QQQ M5 history within its existing storage
+and request limits; exhausted archive capacity or missing permissions can leave
+benchmark history unavailable.
+
+**No log reset for this update:** retain all operational/review logs, review
+levels and batches, account/order state, raw data and HIHO history. The review
+epoch remains `regular-close-v2`. Old execution-research, lab and Top Mover study
+results are archived/re-evaluated under changed fingerprints rather than reused.
+New `selection_signal_policy` and `lab_selection_signals` diagnostics are additive.
+
+### Trading rules
+
 - **The trading window is read from the exchange calendar every day.** The scan
   starts five minutes before that day's open (09:25 normally), orders are permitted
   from the open (09:30:00) to the closing-minute exit, and anything still open is
@@ -503,7 +563,7 @@ Machine-readable results are in `research/strategy-lab.json` (report),
 `research/strategy-lab-error.json` and `research/worker.log` and never touches the bot.
 
 The bot reads `lab-findings.json` at startup and every 10 minutes and logs
-`strategy_lab_report` without applying any strategy parameter. Lab v3 archives
+`strategy_lab_report` without applying any strategy parameter. Lab v4 archives
 old state/report/findings under `research/reports/` and starts new advisory
 history. Execution fingerprints and top-mover study fingerprints change as well,
 so old candidates or cached recommendations cannot be applied. Raw bars,

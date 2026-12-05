@@ -96,9 +96,10 @@ for attempt in {1..30}; do
   systemctl is-active --quiet tradebot
   [[ $(systemctl show tradebot --no-pager -p InvocationID --value) == "$invocation" ]]
   logs=$(journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation" |
-    sed -nE '/\[(account_ready|account_buying_power|fallback_policy|daily_reviews_ready|trade_review_ready)\]/p')
+    sed -nE '/\[(account_ready|account_buying_power|fallback_policy|daily_reviews_ready|trade_review_ready|selection_signal_policy)\]/p')
   if [[ $logs == *"[account_ready]"* && $logs == *"[fallback_policy]"* &&
-        $logs == *"[daily_reviews_ready] strategy=regular-close-v2"* && $logs == *"paused=False"* ]] &&
+        $logs == *"[daily_reviews_ready] strategy=regular-close-v2"* && $logs == *"paused=False"* &&
+        $logs == *"[selection_signal_policy] rules=matched-m5-volume-market-strength-v1"* ]] &&
       grep -Eq 'startup buying power \$[0-9,.]*[1-9][0-9,.]* ' <<<"$logs"; then
     printf '%s\n' "$logs"
     printf 'Running commit %s\n' "$(git rev-parse HEAD)"

@@ -65,8 +65,9 @@ class BacktestResult:
         return self.wins / self.total_trades if self.total_trades else 0.0
 
 
-def _snapshot_from(data: dict[str, Any]) -> MarketSnapshot:
-    return MarketSnapshot(
+def _snapshot_from(data: dict[str, Any], *, when: datetime | None = None) -> MarketSnapshot:
+    from .selection_signals import validate
+    return validate(MarketSnapshot(
         symbol=str(data["symbol"]),
         price=float(data["price"]),
         change_percent=float(data["change_percent"]),
@@ -87,7 +88,12 @@ def _snapshot_from(data: dict[str, Any]) -> MarketSnapshot:
         live_quote_available=data.get("live_quote_available", True) is True,
         gainer_rank=int(data["gainer_rank"]) if data.get("gainer_rank") is not None else None,
         loser_rank=int(data["loser_rank"]) if data.get("loser_rank") is not None else None,
-    )
+        same_time_relative_volume=float(data["same_time_relative_volume"]) if data.get("same_time_relative_volume") is not None else None,
+        market_relative_strength=float(data["market_relative_strength"]) if data.get("market_relative_strength") is not None else None,
+        selection_history_days=int(data.get("selection_history_days", 0)),
+        selection_asof=data.get("selection_asof"),
+        selection_rules=data.get("selection_rules"),
+    ), when)
 
 
 def _quote_from(data: dict[str, Any]) -> Quote:

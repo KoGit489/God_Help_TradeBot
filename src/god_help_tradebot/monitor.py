@@ -1421,6 +1421,15 @@ class MonitorLoop:
             if not snapshots:
                 self._main_review.clear()
                 return
+            from .selection_signals import validate, without_signals
+            checked = []
+            for snapshot in snapshots:
+                try:
+                    checked.append(validate(snapshot, self._now()))
+                except ValueError as error:
+                    summary.events.append(LoopEvent("selection_signal_wait", snapshot.symbol, str(error)))
+                    checked.append(without_signals(snapshot))
+            snapshots = checked
             self._record(snapshots)
 
             chosen = self._select_candidate(snapshots, summary)
@@ -1522,6 +1531,11 @@ class MonitorLoop:
         self._discovery_at = time.monotonic()
         self._discovery_offset = result.next_offset
         self._discovery_cache = result.snapshots
+        if self.config.daily_peak_mode:
+            from .selection_signals import LiveSelectionSignals
+            if not hasattr(self, "_selection_signals"):
+                self._selection_signals = LiveSelectionSignals()
+            self._discovery_cache = self._selection_signals.enrich(self.broker, result.snapshots, self._now())
         logging.getLogger("god_help_tradebot").info(
             "[scan_summary] unique=%s price_eligible=%s quote_enriched=%s price_fallback=%s next_offset=%s",
             result.unique_symbols, result.eligible_symbols,

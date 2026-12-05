@@ -80,6 +80,7 @@ def test_input_archive_cannot_restamp_or_launder_imported_depth(tmp_path):
 
 
 def package(directory):
+    from god_help_tradebot.selection_signals import SELECTION_RULES
     # Entirely offline contract fixture; not market evidence.
     now = datetime(2026, 12, 3, 12, tzinfo=EASTERN)
     days = [now - timedelta(days=n) for n in reversed(range(165)) if order_window_open(now - timedelta(days=n))][-90:]
@@ -87,7 +88,10 @@ def package(directory):
     for when in days:
         tick = data(when)
         tick.update(snapshots=[dict(symbol="XYZ", price=10, change_percent=1, volume=300, average_volume=100,
-                                    bid=10, ask=10.01, day_low=9.9, day_high=10.2)],
+                                    bid=10, ask=10.01, day_low=9.9, day_high=10.2,
+                                    selection_rules=SELECTION_RULES, selection_asof=when.isoformat(),
+                                    selection_history_days=3, same_time_relative_volume=2,
+                                    market_relative_strength=1)],
                     confirmations={"XYZ": {"bullish": dict(score=.8, passed=True, signals_present=5, asof=when.isoformat(),
                                                           large_flow_ratio=.8, analyst_buy_ratio=.6, news_article_count=1,
                                                           pattern_score=.7, orderflow_score=.8)}})
@@ -111,6 +115,25 @@ def package(directory):
                     sha256={p.name: sha256(p) for p in directory.iterdir()})
     write_json(directory / "manifest.json", manifest)
     return now
+
+
+def test_old_bundle_without_selection_evidence_cannot_certify_new_strategy(tmp_path):
+    source = tmp_path / "old"
+    now = package(source)
+    path = source / "tape.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        snapshot = row["snapshots"][0]
+        for key in ("selection_rules", "selection_asof", "selection_history_days",
+                    "same_time_relative_volume", "market_relative_strength"):
+            snapshot.pop(key)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    manifest = json.loads((source / "manifest.json").read_text())
+    manifest["sha256"]["tape.jsonl"] = sha256(path)
+    write_json(source / "manifest.json", manifest)
+    report, _ = audit_dataset(source, now, regular_session_strategy(BotConfig()))
+    assert not report["ready"]
+    assert "matched-time volume or market-relative strength evidence unavailable" in report["reasons"]
 
 
 def test_bundle_installs_only_after_matching_offline_audit(tmp_path):

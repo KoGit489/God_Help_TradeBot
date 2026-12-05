@@ -24,6 +24,14 @@ calendar, so 15:59 on a normal day).
   can nominate a candidate but cannot authorize a market order. Before entry or
   adding a chunk, the bot checks the current two-sided book and the tier's spread
   limit. Once invested, it waits rather than switching tickers.
+- **Two additional selection inputs.** Completed five-minute bars provide
+  same-time-of-day relative volume and price strength relative to the mean SPY/QQQ
+  return over the same window. Each contributes at most +/-0.05 to ranking;
+  eligibility, confirmation, affordability, stops and exit time are unchanged.
+  Both main and inverse fallback use them. Missing, incomplete or stale data is
+  reported rather than invented; collection is bounded, so not every candidate
+  necessarily has both inputs on every scan. These are hypotheses to evaluate,
+  not proven improvements in returns.
 - **Exit reconciliation.** The clock or a protective failure requests an exit; it does not mean a fill.
   If a stop cancellation is in progress, the bot polls it, accounts for racing
   fills and retries the remaining position in the same session. `exit_delayed`
@@ -44,6 +52,12 @@ calendar, so 15:59 on a normal day).
   M5 and M1 studies model the same stop/close policy separately. M1 uses the
   observed closing-minute open; daily/M5 prices are explicitly coarse proxies.
   Neither is an executable order-book backtest.
+  New selection inputs use the same calculation against unadjusted M5 history,
+  including in M1 exit studies; daily-only history cannot reconstruct them.
+  Reports show coverage and old research results are archived before re-evaluation.
+- **Logs and history are retained.** This selection update does not reset review
+  batches, learned review levels, HIHO's history, or log files. It invalidates old
+  research recommendations/evidence and adds signal-coverage diagnostics.
 - **Execution backtester.** The separate worker needs point-in-time quotes and
   depth, dated borrow, and evidence of universe and corporate-action coverage.
   It can audit a local historical bundle; without verified data it reports

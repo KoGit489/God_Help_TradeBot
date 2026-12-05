@@ -46,8 +46,9 @@ from .screen import (
     screen_prepop_candidates,
 )
 from .webull_history import MAX_M1_KEYS, M1_BUDGET, normalize_symbol
+from .selection_signals import SELECTION_RULES, SelectionArchive
 
-LAB_VERSION = 3
+LAB_VERSION = 4
 STARTING_CASH = 100_000.0
 REPORT_FILE = "strategy-lab.json"
 FINDINGS_FILE = "lab-findings.json"
@@ -76,6 +77,7 @@ BUDGET_SECONDS = 600.0
 MIN_RERUN = timedelta(hours=6)  # the collector adds pages every minute; re-running more often only repeats the same answer
 
 LIMITS = (
+    "Selection uses matched-time M5 volume and SPY/QQQ-relative returns only where completed unadjusted M5 archives support them. Daily-only history cannot supply either; missing coverage is reported, not fabricated.",
     "Signals are rebuilt from bars only (no historical news, analytics, order book or quotes); the 09:25 read is proxied by the open against the prior close.",
     "Daily prices are forward-adjusted, so historical affordability is approximate; symbols were collected because they recently moved, which favors survivors and past winners.",
     "Daily closes are a coarse proxy, not the 15:59 price. M5 cannot resolve 15:59: it exits at the final five-minute bar OPEN (normally 15:55), excluding that bar's future range. Only M1 uses the observed closing-minute open.",
@@ -297,6 +299,7 @@ class DayPicks(NamedTuple):
     main: tuple[Pick, ...]
     fallback: tuple[Pick, ...]
     explosive: tuple[tuple[str, bool], ...]
+    selection_snapshots: tuple[MarketSnapshot, ...] = ()
 
 
 class Trade(NamedTuple):
@@ -381,14 +384,17 @@ def rank_explosive(snapshots: list[MarketSnapshot], config: BotConfig, buying_po
 
 
 def build_day_picks(store: DailyStore, config: BotConfig, first_m5_ordinal: int, budget: Budget | None = None,
-                    *, starting_cash: float = STARTING_CASH) -> list[DayPicks]:
+                    *, starting_cash: float = STARTING_CASH, signals: SelectionArchive | None = None) -> list[DayPicks]:
     days: list[DayPicks] = []
     for count, ordinal in enumerate(sorted(store.by_day)):
-        if budget is not None and count % 50 == 0:
+        if budget is not None:
             budget.check()
         snapshots, sessions = day_snapshots(store, ordinal)
         if len(snapshots) < MIN_DAY_SYMBOLS:
             continue
+        session = get_trading_session(date.fromordinal(ordinal))
+        if signals is not None and session is not None and ordinal >= first_m5_ordinal:
+            snapshots = [signals.enrich(s, session.market_open) for s in snapshots]
 
         def pick(symbol: str, long: bool, profile: str, score: float) -> Pick:
             return Pick(symbol, long, profile, score, *sessions[symbol])
@@ -401,7 +407,7 @@ def build_day_picks(store: DailyStore, config: BotConfig, first_m5_ordinal: int,
         intraday = affordable_main or fallback
         explosive = tuple((item.symbol, item.long) for item in intraday if item.day_open <= starting_cash)[:RANKED_PER_DAY] \
             if ordinal >= first_m5_ordinal else ()
-        days.append(DayPicks(ordinal, len(snapshots), main, fallback, explosive))
+        days.append(DayPicks(ordinal, len(snapshots), main, fallback, explosive, tuple(snapshots) if explosive else ()))
     return days
 
 
@@ -581,6 +587,31 @@ def _sample_profile(day: DayPicks, symbol: str, long: bool) -> str:
                  if pick.symbol == symbol and pick.long == long), "main")
 
 
+def _intraday_order(day: DayPicks, signals: SelectionArchive, config: BotConfig) -> tuple[tuple[str, bool], ...]:
+    """Re-rank the advisory sample pool using evidence available at its tier's entry time."""
+    session = get_trading_session(date.fromordinal(day.ordinal))
+    if not day.selection_snapshots or session is None:
+        return day.explosive
+    snapshots = {s.symbol: s for s in day.selection_snapshots}
+    ranked = []
+    for symbol, long in day.explosive:
+        snapshot = snapshots.get(symbol)
+        if snapshot is None:
+            continue
+        fallback = _sample_profile(day, symbol, long) == "fallback"
+        when = session.market_open + timedelta(minutes=config.fallback_after_minutes if fallback else 0)
+        snapshot = signals.enrich(snapshot, when)
+        if fallback:
+            pool = rank_fallback([snapshot], config)
+            score = pool[0][0] if pool else 0.0
+            key = score if config.paradox_fallback else -score
+        else:
+            pool = rank_main([snapshot], config)
+            key = -pool[0][0].score if pool else 0.0
+        ranked.append((key, symbol, long))
+    return tuple((symbol, long) for _, symbol, long in sorted(ranked))
+
+
 def _pack_day(rows: dict[int, tuple[float, float, float, float, float]]) -> array:
     packed = array("d")
     for minute in sorted(rows):
@@ -674,7 +705,7 @@ def regular_bars(packed: array, shift: int, close_minute: int) -> list[tuple[flo
 
 
 def collect_m5_samples(bars_dir: Path, days: list[DayPicks], first_ordinal: int, budget: Budget | None = None,
-                       *, starting_cash: float = STARTING_CASH) -> dict[str, Any]:
+                       *, starting_cash: float = STARTING_CASH, config: BotConfig | None = None) -> dict[str, Any]:
     """Per M5-window day, up to SAMPLES_PER_DAY of the ranked explosive movers with full regular-session coverage."""
     archives = {folder.name[:-3] for folder in bars_dir.glob("*-M5") if folder.is_dir()} if bars_dir.is_dir() else set()
     wanted: dict[str, dict[int, bool]] = {}
@@ -708,13 +739,14 @@ def collect_m5_samples(bars_dir: Path, days: list[DayPicks], first_ordinal: int,
                             "stamp_convention": convention, "stamp_votes": {"start": start_votes, "end": end_votes},
                             "archives": len(archives)}
     samples: list[M5Day] = []
+    signals = SelectionArchive(bars_dir, budget.check if budget is not None else None)
     if convention != "unclear":
         for day in days:
             close_minute = close_of(day.ordinal)
             if close_minute is None:
                 continue
             taken = 0
-            for symbol, long in day.explosive:
+            for symbol, long in _intraday_order(day, signals, config or regular_session_strategy(BotConfig())):
                 packed = raw.get((day.ordinal, symbol))
                 bars = None if packed is None else regular_bars(packed, shift, close_minute)
                 if packed is not None and bars is not None and bars[0][0] <= starting_cash:
@@ -726,6 +758,7 @@ def collect_m5_samples(bars_dir: Path, days: list[DayPicks], first_ordinal: int,
                         break
     info["samples"] = len(samples)
     info["days"] = len({sample.ordinal for sample in samples})
+    info["selection_signals"] = signals.coverage
     return {"samples": samples, "info": info}
 
 
@@ -830,12 +863,14 @@ def m1_precision_study(bars_dir: Path, days: list[DayPicks], first_ordinal: int,
     except M1ArchiveBudgetExceeded:
         return {**result, "status": "m1_archive_byte_budget_exceeded"}
     info["usable_before_cash_and_sample_cap"] = len(packed)
+    signals = SelectionArchive(bars_dir, budget.check)
+    info["selection_signals"] = signals.coverage
 
     def samples() -> Iterable[M1Day]:
         # Keep the archive columnar. Only the symbol-day currently being simulated needs boxed OHLC.
         for day in days:
             taken = 0
-            for symbol, long in day.explosive:
+            for symbol, long in _intraday_order(day, signals, config):
                 rows = packed.get((day.ordinal, symbol))
                 if rows is None:
                     continue
@@ -1010,12 +1045,18 @@ def _run(root: Path, config: BotConfig, moment: datetime, log: LabLog, budget: B
         "day": today.isoformat(), "run_key": run_key, "fingerprint": fingerprint, "status": "ok",
         "scenario": {**asdict(scenario), "index": position, "of": len(SCENARIOS)},
         "exit_policy": "both tiers: 10% stop or close-minus-one-minute", "advisory_only": True, "limits": list(LIMITS),
+        "selection_rules": SELECTION_RULES,
         "starting_cash": starting_cash,
     }
     try:
         store = load_daily(bars_dir, today.toordinal() - 1, budget)
         first_m5 = today.toordinal() - M5_WINDOW_DAYS
-        days = build_day_picks(store, config, first_m5, budget, starting_cash=starting_cash)
+        signals = SelectionArchive(bars_dir, budget.check)
+        days = build_day_picks(store, config, first_m5, budget, starting_cash=starting_cash, signals=signals)
+        report["selection_signals"] = signals.coverage
+        log("lab_selection_signals", f"rules={SELECTION_RULES} coverage={json.dumps(signals.coverage)}; "
+                                    "daily-only history keeps missing inputs absent; intraday tiers use entry-time evidence")
+        del signals
         span = store.span()
         report["data"] = {"daily": {
             "symbols": len(store.bars), "rows": store.rows, "bad_rows": store.bad_rows, "replayed_days": len(days),
@@ -1069,7 +1110,7 @@ def _evaluate(report: dict[str, Any], days: list[DayPicks], bars_dir: Path, conf
     log("lab_recent", "last replayed days: " + "; ".join(_recent_picks(days, replays[baseline.name])))
     budget.check()
 
-    collected = collect_m5_samples(bars_dir, days, first_m5, budget, starting_cash=starting_cash)
+    collected = collect_m5_samples(bars_dir, days, first_m5, budget, starting_cash=starting_cash, config=config)
     info = collected["info"]
     report["data"]["m5"] = info
     log("lab_data", f"m5: {info['archives']} archives, {info['symbols']} symbols ranked in the 180-day window, {info['samples']} samples over "

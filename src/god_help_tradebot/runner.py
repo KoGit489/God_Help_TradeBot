@@ -213,6 +213,9 @@ def run_bot(
             config.scan_lead_minutes, config.fallback_after_minutes)
         logger.info("[review_logs] %s in %s; the research worker writes strategy_lab.log there",
                     ", ".join(REVIEW_LOGS.values()), Path(log_file).resolve().parent)
+        from .selection_signals import SELECTION_RULES
+        logger.info("[selection_signal_policy] rules=%s matched-time M5 volume and SPY/QQQ-relative strength; "
+                    "bounded ranking only; missing data is reported; stop/close policy unchanged", SELECTION_RULES)
 
     loop = MonitorLoop(
         broker,
