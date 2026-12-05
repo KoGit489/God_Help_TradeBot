@@ -11,15 +11,16 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .backtest import ExecutionStress, load_timeline, merge_observations, run_research_backtest
+from .backtest import ExecutionStress, _snapshot_from, load_timeline, merge_observations, run_research_backtest
 from .config import LAB_BOUNDS, LAB_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
+from .execution_evidence import observed_borrow, observed_quote, source_time
 from .schedule import EASTERN, order_window_open
 
 
 BOUNDS = {"max_limit_slippage_percent": (0.1, 0.5), "entry_chase_polls": (1, 4), "exit_chase_polls": (1, 4)}
 LAB_FINDINGS_VERSION = 1
 MINIMUMS = {"training": 100, "validation": 50, "holdout": 30, "shadow": 30}
-EXECUTION_RULES = "regular-0925-scan-0930-open-main-fallback-core-native-stop10-peak-close-flatten-v6"
+EXECUTION_RULES = "regular-0925-scan-0930-open-main-fallback-core-native-stop10-peak-close-flatten-verified-book-v7"
 # Every promotion must survive each scenario, including thin books while entries are open.
 STRESS_SCENARIOS = (
     ExecutionStress(spread_multiplier=2, slippage_bps=10),
@@ -80,23 +81,22 @@ def merge_steps(paths: list[Path], *, now: datetime, max_bytes: int = 128_000_00
     return merge_observations((step for path in paths for step in load_timeline(path)), now=now)
 
 
-def audit_dataset(directory: Path, now: datetime, config: BotConfig) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: Path | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    from .history_bundle import check_provenance, members
+    from .historical_inputs import HistoricalInputArchive
+
     manifest = read_json(directory / "manifest.json", {})
     reasons = []
-    for key in ("dataset_id", "source", "point_in_time", "includes_delisted", "corporate_actions_complete"):
-        valid = isinstance(manifest.get(key), str) and bool(manifest[key].strip()) if key in ("dataset_id", "source") else manifest.get(key) is True
+    for key in ("dataset_id", "source", "source_ref", "point_in_time", "includes_delisted", "corporate_actions_complete"):
+        valid = isinstance(manifest.get(key), str) and bool(manifest[key].strip()) if key in ("dataset_id", "source", "source_ref") else manifest.get(key) is True
         if not valid:
             reasons.append(f"missing verified manifest declaration: {key}")
-    paths = []
-    for name in manifest.get("files", []):
-        path = (directory / name).resolve()
-        if directory.resolve() not in path.parents or path.suffix not in (".jsonl", ".json") or not path.is_file():
-            raise ValueError("history file must be an existing dataset-local JSON/JSONL file")
-        paths.append(path)
+    paths, sidecars = members(directory, manifest)
     steps = merge_steps(paths, now=now)
-    from .historical_inputs import HistoricalInputArchive
-    archive = HistoricalInputArchive(directory.parent / "webull" / "inputs" / "archive")
-    augmented = archive.overlay_steps(steps, directory.parent / "webull" / "reconstructed-features.jsonl")
+    by_symbol, hashes = check_provenance(manifest, directory, paths, sidecars, steps, now, reasons)
+    webull = webull if webull is not None else directory.parent / "webull"
+    archive = HistoricalInputArchive(webull / "inputs" / "archive")
+    augmented = archive.overlay_steps(steps, webull / "reconstructed-features.jsonl", overlay_actions=False)
     if not steps:
         reasons.append("no historical timeline")
     days = _entry_days(steps)
@@ -117,64 +117,83 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig) -> tuple[di
         coverage_sufficient = bool(len(days) >= 1000 and days[0] <= cutoff and days[-1] >= (now - timedelta(days=7)).date())
         if not coverage_sufficient:
             reasons.append("five-year trading-day coverage unavailable")
-    universe = manifest.get("universe", [])
-    symbols = {item.get("symbol") for item in universe if isinstance(item, dict)}
-    by_symbol = {item["symbol"]: item for item in universe if isinstance(item, dict) and item.get("symbol")}
-    if not any(isinstance(item, dict) and item.get("delisted_at") for item in universe):
+    if not any(delisted is not None and delisted <= now.astimezone(EASTERN).date() for _, delisted, _ in by_symbol.values()):
         reasons.append("point-in-time delisted universe unavailable")
     signal_counts = {name: 0 for name in ("capital_flow", "analysts", "news", "patterns", "orderflow")}
     fields = {"capital_flow": "large_flow_ratio", "analysts": "analyst_buy_ratio", "news": "news_article_count", "patterns": "pattern_score", "orderflow": "orderflow_score"}
     executable_quotes = 0
-    borrow_observed = False
+    borrow_observed = 0
+    unmatched_quotes = missing_borrow = 0
     for step in steps:
         when = datetime.fromisoformat(step["time"]).astimezone(EASTERN)
         entry_window = order_window_open(when)
-        borrow_observed |= entry_window and bool(step["shortable"])
-        for snapshot in step["snapshots"]:
-            if snapshot["symbol"] not in symbols:
+        candidates = {s["symbol"] for s in step["snapshots"]}
+        for row in step["snapshots"]:
+            try:
+                snapshot = _snapshot_from(row)
+                if not all(math.isfinite(v) for v in (snapshot.price, snapshot.change_percent, snapshot.day_high,
+                                                       snapshot.day_low, snapshot.bid, snapshot.ask)) or snapshot.price <= 0:
+                    raise ValueError("invalid candidate price")
+            except (KeyError, ValueError, TypeError, OverflowError):
+                reasons.append("invalid point-in-time candidate snapshot")
+        for symbol in candidates | {q["symbol"] for q in step["quotes"]} | set(step["confirmations"]) | set(step["borrow"]):
+            if symbol not in by_symbol:
                 reasons.append("historical candidate absent from point-in-time universe")
             else:
-                member = by_symbol[snapshot["symbol"]]
-                listed = member.get("listed_at")
-                delisted = member.get("delisted_at")
-                if not listed or when.date().isoformat() < listed or (delisted and when.date().isoformat() > delisted):
+                listed, delisted, known = by_symbol[symbol]
+                if when < known or when.date() < listed or (delisted and when.date() > delisted):
                     reasons.append("candidate outside verified listing interval")
+        books = set()
         for quote in step["quotes"]:
-            values = [float(quote.get(key, 0)) for key in ("bid", "ask", "last")]
-            if not all(math.isfinite(value) and value > 0 for value in values) or values[0] > values[1]:
+            try:
+                values = [float(quote.get(key, 0)) for key in ("bid", "ask", "last")]
+            except (ValueError, TypeError):
+                values = []
+            if len(values) != 3 or not all(math.isfinite(value) and value > 0 for value in values) or values[0] > values[1]:
                 reasons.append("invalid quote prices")
-            elif all(math.isfinite(size) and size >= 1 for size in
-                     (float(quote.get(key) or 0) for key in ("bid_volume", "ask_volume"))):
+            if observed_quote(quote, when) is not None:
                 executable_quotes += int(entry_window)
-        for reports in step["confirmations"].values():
-            for report in reports.values():
+                books.add(quote["symbol"])
+        if entry_window:
+            known_borrow = {symbol for symbol, row in step["borrow"].items() if observed_borrow(row, when) is not None}
+            borrow_observed += len(candidates & known_borrow)
+            missing_borrow += len(candidates - known_borrow)
+            unmatched_quotes += len(candidates - books)
+        for symbol, reports in step["confirmations"].items():
+            for direction, report in reports.items():
                 if not report.get("asof"):
                     reasons.append("historical signal timestamp unavailable")
                     continue
-                asof = datetime.fromisoformat(str(report["asof"]))
-                if asof.tzinfo is None or asof > when:
+                asof = source_time(report.get("asof"))
+                if asof is None or asof > when:
                     reasons.append("future or unverified signal timestamp")
-                if not isinstance(report.get("signals_present"), int) or not isinstance(report.get("passed"), bool) or not math.isfinite(float(report.get("score", float("nan")))):
+                if (direction not in ("bullish", "bearish") or type(report.get("signals_present")) is not int
+                        or report["signals_present"] < 0 or not isinstance(report.get("passed"), bool)
+                        or type(report.get("score")) not in (int, float) or not math.isfinite(report["score"])):
                     reasons.append("invalid historical confirmation")
                 for group, field in fields.items():
-                    signal_counts[group] += int(entry_window and report.get(field) is not None and (field != "news_article_count" or report[field] > 0))
+                    value = report.get(field)
+                    signal_counts[group] += int(entry_window and symbol in candidates and type(value) in (int, float)
+                                                and math.isfinite(value) and (field != "news_article_count" or value > 0))
     if not executable_quotes:
         reasons.append("executable quote-depth data unavailable")
+    if unmatched_quotes:
+        reasons.append("entry candidates missing fresh same-symbol observed trade and two-sided depth")
     if not all(signal_counts.values()):
         reasons.append("one or more historical signal groups unavailable; never fabricated")
-    if config.allow_shorts and not borrow_observed:
+    if config.allow_shorts and (not borrow_observed or missing_borrow):
         reasons.append("point-in-time borrow availability unavailable")
     fingerprint = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode())
-    for path in paths:
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(65536), b""):
-                fingerprint.update(chunk)
+    fingerprint.update(json.dumps(hashes, sort_keys=True).encode())
     for chunk in json.JSONEncoder(sort_keys=True, allow_nan=False).iterencode(steps):
         fingerprint.update(chunk.encode())
     return {"ready": not reasons, "reasons": sorted(set(reasons)), "dataset_id": manifest.get("dataset_id"),
             "source": manifest.get("source"), "first_day": str(days[0]) if days else None,
-            "last_day": str(days[-1]) if days else None, "trading_days": len(days), "symbols": len(symbols),
+            "last_day": str(days[-1]) if days else None, "trading_days": len(days), "symbols": len(by_symbol),
             "signal_observations": signal_counts, "executable_quotes": executable_quotes,
+            "entry_candidates_without_depth": unmatched_quotes, "borrow_observations": borrow_observed,
+            "entry_candidates_without_borrow": missing_borrow, "verified_file_hashes": hashes if hashes == manifest.get("sha256") else {},
+            "provenance_scope": "Local hashes and dated source references checked; vendor authenticity and completeness require operator verification.",
             "historical_fields_augmented": augmented,
             "coverage_mode": "maximum_available" if maximum_available else "five_years", "coverage_sufficient": coverage_sufficient,
             "fingerprint": fingerprint.hexdigest()}, steps

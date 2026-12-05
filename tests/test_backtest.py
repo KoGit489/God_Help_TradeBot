@@ -107,9 +107,9 @@ def test_full_allocation_backtest_counts_chunks_as_one_trade(tmp_path, monkeypat
     for index, price in enumerate((3,) * 8 + (4, 3.95, 3.90, 3.90, 3.90)):
         stamp = f"2026-10-07T09:{25 + index:02d}:00-04:00"
         timeline.append({"time": stamp, "quotes": [{**_quote("GOW", price, price, price),
-                                                    "ask_volume": 1000, "bid_volume": 1000}],
+                                                    "ask_volume": 1000, "bid_volume": 1000, "asof": stamp}],
                          "snapshots": [_snap("GOW", 3, 2.8, 3.2)] if index < 8 else []})
-        timeline.append({"time": stamp, "confirmations": {"GOW": {side: {"passed": True, "score": .9, "signals_present": 3}
+        timeline.append({"time": stamp, "confirmations": {"GOW": {side: {"passed": True, "score": .9, "signals_present": 3, "asof": stamp}
                                                                  for side in ("bullish", "bearish")}}})
     result = run_backtest(timeline, starting_cash=300)
     assert result.total_trades == result.wins == 1

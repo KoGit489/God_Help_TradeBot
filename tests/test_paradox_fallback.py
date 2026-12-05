@@ -487,7 +487,7 @@ def test_loose_fallback_uses_the_tape_only_as_a_tiebreak(tmp_path, monkeypatch, 
     broker.session = SimpleNamespace()
     broker._orders = {}
     broker.get_positions = lambda: {}
-    broker.get_latest_quote = lambda symbol: Quote(symbol, Decimal("3.99"), Decimal("4.01"), Decimal("4"))
+    broker.get_execution_quote = lambda symbol: Quote(symbol, *map(Decimal, ("3.99", "4.01", "4", "100", "50")))
     loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_open_now,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"))
 
@@ -495,6 +495,23 @@ def test_loose_fallback_uses_the_tape_only_as_a_tiebreak(tmp_path, monkeypatch, 
 
     assert is_fallback and chosen.profile == "fallback"
     assert chosen.candidate.snapshot.symbol == expected
+
+
+def test_fallback_keeps_searching_after_a_page_of_missing_quotes(tmp_path):
+    from dataclasses import replace
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.monitor import FALLBACK_EXAMINE_LIMIT, LoopSummary
+    from god_help_tradebot.state import EquityPerformanceStore
+
+    rows = [replace(_two_bullish_survivors()[0], symbol=f"T{i:02d}") for i in range(FALLBACK_EXAMINE_LIMIT + 1)]
+    broker = PaperBroker(10_000)
+    last = rows[-1].symbol
+    broker.last_quotes[last] = Quote(last, *map(Decimal, ("4", "4", "4")))
+    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_open_now,
+                       performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"))
+    assert loop._loose_fallback(rows, LoopSummary()) is None
+    chosen, _ = loop._loose_fallback(rows, LoopSummary())
+    assert chosen.candidate.snapshot.symbol == last
 
 
 def test_with_grain_fallback_keeps_the_strongest_conviction() -> None:

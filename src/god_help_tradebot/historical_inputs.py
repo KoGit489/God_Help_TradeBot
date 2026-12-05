@@ -13,6 +13,12 @@ from .orderflow import market_time
 from .patterns import Bar, detect_pattern, detect_bear_pattern
 from .research import read_json, write_json
 from .broker import US_STOCK_CATEGORY, is_rate_limit_error
+from .execution_evidence import observed_quote, source_time
+
+
+def valid_symbol(symbol: Any) -> bool:
+    return (isinstance(symbol, str) and bool(symbol) and symbol not in (".", "..")
+            and all(character in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-" for character in symbol))
 
 
 def finite_number(value: Any) -> float | None:
@@ -37,10 +43,10 @@ class HistoricalInputArchive:
         self._loaded: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
     def ingest(self, symbol: str, kind: str, rows: list[dict[str, Any]], retrieved_at: datetime,
-               *, source: str = "verified import") -> int:
+               *, source: str = "") -> int:
         if kind not in ("news", "capital_flow", "analysts", "orderflow", "corporate_actions", "quotes", "borrow", "universe"):
             raise ValueError("unsupported historical input kind")
-        if not symbol or any(character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-" for character in symbol):
+        if not valid_symbol(symbol):
             raise ValueError("invalid historical input symbol")
         if retrieved_at.tzinfo is None:
             raise ValueError("historical retrieval time must be timezone-aware")
@@ -51,10 +57,21 @@ class HistoricalInputArchive:
         saved = {record["id"]: record for record in previous["records"]}
         count = 0
         for row in rows:
-            available = known_time(row, retrieved_at)
+            strict = kind in ("quotes", "borrow", "corporate_actions", "universe")
+            if strict:
+                available = source_time(row.get("available_at", row.get("asof")))
+                if available is None or not isinstance(source, str) or not source.strip():
+                    raise ValueError(f"{kind} requires a named source and explicit aware available_at/asof")
+                asof = source_time(row.get("asof", available))
+                if asof is None or asof > available or any(row.get(k, False) is not False for k in ("synthetic", "inferred")):
+                    raise ValueError(f"{kind} requires authentic evidence known by available_at")
+            else:
+                available = known_time(row, retrieved_at)
             if available > retrieved_at:
                 continue
             record = {"source": source, "available_at": available.isoformat(), "retrieved_at": retrieved_at.isoformat(), "symbol": symbol, "kind": kind}
+            if strict:
+                record.update(explicit_asof=True, asof=asof.isoformat())
             if kind == "news":
                 publication = market_time(row.get("publish_time"))
                 if publication is None or publication > retrieved_at:
@@ -70,7 +87,7 @@ class HistoricalInputArchive:
                     "orderflow": ("buy_total", "sell_total", "interval_seconds"),
                     "corporate_actions": ("type", "ratio", "amount", "effective_at"),
                     "quotes": ("bid", "ask", "last", "bid_volume", "ask_volume", "reference_price_basis"),
-                    "borrow": ("shortable", "overnight_trading_supported"), "universe": ("listed_at", "delisted_at"),
+                    "borrow": ("shortable", "expires_at", "overnight_trading_supported"), "universe": ("listed_at", "delisted_at"),
                 }[kind]
                 record.update({name: row[name] for name in allowed if name in row})
                 if kind == "corporate_actions":
@@ -93,11 +110,13 @@ class HistoricalInputArchive:
             if record["id"] not in saved:
                 saved[record["id"]] = record
                 count += 1
-        write_json(path, {"source": source, "records": sorted(saved.values(), key=lambda record: record["available_at"])})
+        write_json(path, {"source": source, "records": sorted(saved.values(), key=lambda record: datetime.fromisoformat(record["available_at"]))})
         self._loaded.pop((symbol, kind), None)
         return count
 
     def at(self, symbol: str, kind: str, when: datetime) -> list[dict[str, Any]]:
+        if not valid_symbol(symbol):
+            raise ValueError("invalid historical input symbol")
         key = (symbol, kind)
         if key not in self._loaded:
             self._loaded[key] = read_json(self.root / kind / f"{symbol}.json", {"records": []})["records"]
@@ -184,13 +203,13 @@ class HistoricalInputArchive:
             "remaining_requirements": ["verified historical quote/depth archive", "complete point-in-time universe and borrow", "source-matched historical confirmation signals"]})
         return count
 
-    def overlay_steps(self, steps: list[dict[str, Any]], feature_file: Path) -> int:
+    def overlay_steps(self, steps: list[dict[str, Any]], feature_file: Path, *, overlay_actions: bool = True) -> int:
         if not steps:
             return 0
         needed: dict[str, set[datetime]] = {}
         for step in steps:
             when = datetime.fromisoformat(step["time"])
-            symbols = {snapshot["symbol"] for snapshot in step.get("snapshots", [])} | set(step.get("confirmations", {}))
+            symbols = {r["symbol"] for key in ("snapshots", "quotes") for r in step.get(key, [])} | set(step.get("confirmations", {}))
             for symbol in symbols:
                 needed.setdefault(symbol, set()).add(when)
         requested = {symbol: sorted(times) for symbol, times in needed.items()}
@@ -213,26 +232,31 @@ class HistoricalInputArchive:
         previous_time = None
         for step in steps:
             when = datetime.fromisoformat(step["time"])
-            symbols = {snapshot["symbol"] for snapshot in step.get("snapshots", [])} | set(step.get("confirmations", {}))
+            symbols = {r["symbol"] for key in ("snapshots", "quotes") for r in step.get(key, [])} | set(step.get("confirmations", {}))
             for symbol in symbols:
-                quote_symbols = {quote["symbol"] for quote in step.get("quotes", [])}
+                index = next((i for i, q in enumerate(step.get("quotes", [])) if q["symbol"] == symbol), None)
                 quotes = self.at(symbol, "quotes", when)
-                if symbol not in quote_symbols and quotes:
-                    quote = quotes[-1]
-                    values = [finite_number(quote.get(field)) for field in ("bid", "ask", "last", "bid_volume", "ask_volume")]
-                    age = (when - datetime.fromisoformat(quote["available_at"])).total_seconds()
-                    if 0 <= age <= 30 and all(value is not None and value > 0 for value in values) and values[0] <= values[1]:
-                        step.setdefault("quotes", []).append({"symbol": symbol, **{field: quote[field] for field in ("bid", "ask", "last", "bid_volume", "ask_volume")}})
+                if quotes and (index is None or observed_quote(step["quotes"][index], when) is None):
+                    q = quotes[-1]
+                    quote = q
+                    if q.get("explicit_asof") is True and observed_quote(quote, when) is not None:
+                        if index is None:
+                            step.setdefault("quotes", []).append(quote)
+                        else:
+                            step["quotes"][index] = quote
                         augmented += 1
                 borrow = self.at(symbol, "borrow", when)
                 if borrow:
                     row = borrow[-1]
-                    fresh = (when - datetime.fromisoformat(row["available_at"])).total_seconds() <= 86400
-                    if symbol not in step.get("shortable", {}) and type(row.get("shortable")) is bool and fresh:
-                        step.setdefault("shortable", {})[symbol] = row["shortable"]
+                    fresh = row.get("explicit_asof") is True and (when - datetime.fromisoformat(row["available_at"])).total_seconds() <= 86400
+                    if symbol not in step.get("borrow", {}) and type(row.get("shortable")) is bool and fresh:
+                        evidence = {"shortable": row["shortable"], "asof": row["asof"], "source": row["source"]}
+                        if "expires_at" in row:
+                            evidence["expires_at"] = row["expires_at"]
+                        step.setdefault("borrow", {})[symbol] = evidence
                     if symbol not in step.get("overnight", {}) and type(row.get("overnight_trading_supported")) is bool and fresh:
                         step.setdefault("overnight", {})[symbol] = row["overnight_trading_supported"]
-                for action in self.at(symbol, "corporate_actions", when):
+                for action in self.at(symbol, "corporate_actions", when) if overlay_actions else ():
                     effective = market_time(action.get("effective_at"))
                     if effective is None or effective > when or (previous_time is not None and effective <= previous_time):
                         continue
@@ -355,8 +379,12 @@ class WebullInputCollector:
                         continue
                     result = {"available_at": stamp.isoformat(), "bid": bids[0]["price"], "ask": asks[0]["price"],
                               "bid_volume": bids[0].get("size"), "ask_volume": asks[0].get("size")}
-                    result["last"] = (float(result["bid"]) + float(result["ask"])) / 2
-                    result["reference_price_basis"] = "quoted_midpoint_not_trade_price"
+                    last = finite_number(row.get("last", row.get("last_price")))
+                    if last is not None and last > 0:
+                        result.update(last=last, reference_price_basis="observed_trade")
+                    else:
+                        result.update(last=(float(result["bid"]) + float(result["ask"])) / 2,
+                                      reference_price_basis="quoted_midpoint_not_trade_price")
                 normalized.append(result)
             added = self.archive.ingest(item["symbol"], item["kind"], normalized, now, source=f"Webull OpenAPI:{item['kind']}")
             item["records"] += added

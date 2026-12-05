@@ -83,6 +83,8 @@ class SessionRecorder:
             "last": float(quote.last),
             "bid_volume": str(quote.bid_volume) if quote.bid_volume is not None else None,
             "ask_volume": str(quote.ask_volume) if quote.ask_volume is not None else None,
+            "asof": quote.asof.isoformat() if quote.asof is not None else None,
+            "reference_price_basis": quote.reference_price_basis,
         }
 
     def record_confirmation(self, when: datetime, symbol: str, direction: str, report: Any) -> None:

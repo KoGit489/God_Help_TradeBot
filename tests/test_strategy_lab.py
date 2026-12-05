@@ -798,3 +798,77 @@ def test_the_data_fingerprint_changes_only_when_pages_change(tmp_path):
     assert before == lab.data_fingerprint(tmp_path / "webull" / "bars")
     write_pages(tmp_path, "AAA-D", [daily_row("AAA", date(2026, 12, 2), 10, 11, 9, 10, 1000)])
     assert lab.data_fingerprint(tmp_path / "webull" / "bars") != before
+
+
+def write_m1(root, symbol, day, *, shift=0, duration=390, omit=(), metadata=None):
+    folder = root / "webull" / "bars" / f"{symbol}-M1"
+    folder.mkdir(parents=True, exist_ok=True)
+    opening = datetime.combine(day, datetime.min.time(), EASTERN) + timedelta(hours=9, minutes=30)
+    rows = []
+    for minute in range(duration):
+        if minute in omit:
+            continue
+        # Nothing reverses until AFTER the flatten proxy. Its eventual $200 high must not affect grading.
+        flatten = minute == duration - 1
+        price = 101 if flatten else 100
+        rows.append(dict(symbol=symbol, timespan="M1", time=(opening + timedelta(minutes=minute + shift)).isoformat(),
+                         open=price, high=200 if flatten else 100, low=price, close=price, volume=100))
+    page = {"source": "Webull OpenAPI", "timespan": "M1", "symbol": symbol, "adjustment": "unadjusted",
+            "trading_sessions": ["RTH"], "bars": rows, **(metadata or {})}
+    (folder / f"{day}.json").write_text(json.dumps(page), encoding="utf-8")
+
+
+def test_m1_study_requires_real_rth_edges_and_grades_the_actual_closing_minute_open(tmp_path):
+    early, holiday, full = date(2026, 11, 27), date(2026, 11, 26), date(2026, 12, 1)
+    write_m1(tmp_path, "TEST", early, duration=210, shift=1)
+    write_m1(tmp_path, "TEST", full)
+    write_m1(tmp_path, "TEST", holiday)
+    write_m1(tmp_path, "AMB", full, omit=(389,))
+    write_m1(tmp_path, "THIN", full, omit=range(5, 160))
+    write_m1(tmp_path, "NOTM1", full, metadata={"timespan": "M5"})
+    picks = tuple((s, True) for s in ("TEST", "AMB", "THIN", "NOTM1"))
+    days = [lab.DayPicks(day.toordinal(), 10, (), (), picks) for day in (holiday, early, full)]
+    result = lab.m1_precision_study(tmp_path / "webull" / "bars", days, holiday.toordinal(), BotConfig(),
+                                    lab.SCENARIOS[0], 1.0, lab.Budget(30), 1000, 1)
+    coverage = result["coverage"]
+    assert coverage["stamp_days"] == {"start": 2, "end": 1}
+    assert (coverage["unresolved_edges"], coverage["thin_days"], coverage["rejected_pages"]) == (1, 1, 1)
+    assert (result["samples"], result["days"], result["status"], result["promotion_eligible"]) == (2, 2, "insufficient_data", False)
+    assert result["recent_pre_flatten_extrema"][-1] == {
+        "date": full.isoformat(), "symbol": "TEST", "extreme": "high", "observed_price": 100,
+        "first_extreme_bar_start_et": "09:30"}
+    for split in ("train", "valid"):
+        metrics = result["table"]["1"][split]
+        assert metrics["trigger"] == 0 and metrics["ret"] == pytest.approx((101 * .999 / (100 * 1.001) - 1) * 100, abs=.001)
+
+
+def test_m1_late_entry_uses_fifteen_elapsed_minutes_not_three_or_fifteen_observed_bars():
+    minutes = [lab.OPEN_MINUTE + i for i in range(60) if i not in (3, 4)]
+    path = [(200.0,) * 4 if m == lab.OPEN_MINUTE + 15 else (100.0,) * 4 for m in minutes]
+    sample = lab.M1Day(1, "TEST", True, path, minutes, 100.0)
+    assert not lab.simulate_samples([sample], (1.0,), SCENARIO["late_entry"], BotConfig(), starting_cash=150).days
+    missing = minutes.index(lab.OPEN_MINUTE + 15)
+    del minutes[missing], path[missing]
+    assert not lab.simulate_samples([sample], (1.0,), SCENARIO["late_entry"], BotConfig(), starting_cash=1000).days
+
+
+def test_m1_precision_is_distinct_from_the_promotable_m5_tape(research):
+    root, first = research
+    days = weekdays(first - timedelta(days=1), 12)
+    for day in days:
+        write_m1(root, "G00", day)
+    report = run(root, first)
+    m1 = report["m1_precision"]
+    assert 0 < m1["samples"] <= len(days) and m1["advisory_only"] and not m1["promotion_eligible"]
+    assert report["peak"]["samples"] == report["data"]["m5"]["samples"] > m1["samples"]
+    assert report["peak"]["decision"]["action"] == "candidate" and not report["published"]
+    assert "[lab_m1] advisory only" in log_text(root)
+
+
+def test_m1_bars_cannot_be_substituted_into_a_promotable_m5_folder(tmp_path):
+    day = date(2026, 11, 25)
+    rows = m5_rows("TEST", day, staircase())
+    write_pages(tmp_path, "TEST-M5", [{**row, "timespan": "M1"} for row in rows])
+    picks = [lab.DayPicks(day.toordinal(), 10, (), (), (("TEST", True),))]
+    result = lab.collect_m5_samples(tmp_path / "webull" / "bars", picks, day.toordinal())
+    assert not result["samples"]

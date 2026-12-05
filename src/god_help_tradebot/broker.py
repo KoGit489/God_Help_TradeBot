@@ -4,7 +4,7 @@ import os
 import uuid
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from time import monotonic
 from typing import Any, Mapping, Protocol, runtime_checkable
@@ -580,7 +580,7 @@ class WebullSandboxBroker:
     def get_latest_quote(self, symbol: str) -> Quote | None:
         ticker = symbol.upper()
         if getattr(self, "daily_peak_mode", False):
-            return self._get_session_quote(ticker)
+            return self.get_execution_quote(ticker)
         if self.session is None:
             return self._quote_cache.get(ticker)
         response = self.session.data_client.market_data.get_snapshot(ticker, US_STOCK_CATEGORY)
@@ -590,6 +590,10 @@ class WebullSandboxBroker:
         quote = _quote_from_snapshot(records[0])
         self._quote_cache[quote.symbol] = quote
         return quote
+
+    def get_execution_quote(self, symbol: str) -> Quote | None:
+        """Request the timestamped book; never substitute a cached snapshot or screener estimate."""
+        return self._get_session_quote(symbol.upper())
 
     def _get_session_quote(self, ticker: str) -> Quote | None:
         from datetime import datetime
@@ -618,18 +622,26 @@ class WebullSandboxBroker:
         if str(payload.get("symbol") or basic.get("symbol") or "").upper() != ticker:
             return None
         timestamp = depth_quote_time(payload)
-        if timestamp is None or not 0 <= (now - timestamp).total_seconds() <= 30:
+        if timestamp is None or not 0 <= (datetime.now(EASTERN) - timestamp).total_seconds() <= 30:
             return None
         bids = payload.get("bids", [])
         asks = payload.get("asks", [])
-        if not bids or not asks or not isinstance(bids[0], dict) or not isinstance(asks[0], dict):
+        if not all(isinstance(side, list) and side and isinstance(side[0], dict) for side in (bids, asks)):
             return None
-        bid = _decimal_field(bids[0], "price")
-        ask = _decimal_field(asks[0], "price")
+        try:
+            bid = _decimal_field(bids[0], "price")
+            ask = _decimal_field(asks[0], "price")
+            bid_size = _optional_decimal_field(bids[0], "size")
+            ask_size = _optional_decimal_field(asks[0], "size")
+            last = _optional_decimal_field(payload, "last", "last_price")
+        except (InvalidOperation, ValueError):
+            return None
         if not bid.is_finite() or not ask.is_finite() or not 0 < bid <= ask:
             return None
-        return Quote(ticker, bid, ask, (bid + ask) / 2,
-                     bid_volume=_decimal_field(bids[0], "size"), ask_volume=_decimal_field(asks[0], "size"))
+        traded = last is not None and last.is_finite() and last > 0
+        return Quote(ticker, bid, ask, last if traded else (bid + ask) / 2,
+                     bid_volume=bid_size, ask_volume=ask_size, asof=timestamp,
+                     reference_price_basis="observed_trade" if traded else "quoted_midpoint_not_trade_price")
 
     def get_latest_quotes(self, symbols: list[str]) -> dict[str, Quote]:
         """Fetch snapshots for many symbols in one batched request (max 100 per call)."""
@@ -728,6 +740,13 @@ class WebullSandboxBroker:
         )
         status = getattr(response, "status_code", None)
         if status != 200:
+            if status == 417:
+                try:
+                    rejection = response.json()
+                except ValueError:
+                    rejection = None
+                if isinstance(rejection, dict) and "ongoing cancellation" in str(rejection.get("message", "")).lower():
+                    raise RuntimeError("Webull sandbox order cancellation HTTP 417: ongoing cancellation")
             raise RuntimeError(f"Webull sandbox order cancellation failed with HTTP {status}")
         if order is not None:
             order.status = OrderStatus.CANCELED

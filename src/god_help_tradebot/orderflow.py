@@ -1,6 +1,6 @@
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, NamedTuple
 
 from .broker import US_STOCK_CATEGORY, is_rate_limit_error
 from .schedule import EASTERN, get_trading_session, trading_period_start
@@ -84,7 +84,19 @@ def orderflow_score(broker: Any, symbol: str, now: datetime | None = None) -> fl
         return None
 
 
+class MinuteExtremes(NamedTuple):
+    high: Decimal
+    low: Decimal
+    high_at: datetime
+    low_at: datetime
+
+
 def full_day_extremes(broker: Any, symbol: str, day: date, since: datetime | None = None) -> tuple[Decimal, Decimal] | None:
+    observed = minute_extremes(broker, symbol, day, since)
+    return (observed.high, observed.low) if observed else None
+
+
+def minute_extremes(broker: Any, symbol: str, day: date, since: datetime | None = None) -> MinuteExtremes | None:
     """High and low from `since` (default: the 04:00 period start) to before the final minute, not after-hours prices."""
     from .patterns import bars_from_response
 
@@ -139,4 +151,6 @@ def full_day_extremes(broker: Any, symbol: str, day: date, since: datetime | Non
         cursor = next_cursor
     if not covered or not valid:
         return None
-    return Decimal(str(max(bar.high for bar in valid.values()))), Decimal(str(min(bar.low for bar in valid.values())))
+    high_at = min(valid, key=lambda stamp: (-valid[stamp].high, stamp))
+    low_at = min(valid, key=lambda stamp: (valid[stamp].low, stamp))
+    return MinuteExtremes(Decimal(str(valid[high_at].high)), Decimal(str(valid[low_at].low)), high_at, low_at)

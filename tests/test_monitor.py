@@ -167,23 +167,22 @@ def test_order_operation_503_is_not_treated_as_safe_account_read_retry():
 
 
 @pytest.mark.parametrize("quote", [None, Quote("TEST", Decimal("0"), Decimal("0"), Decimal("10"))])
-def test_missing_or_invalid_quote_uses_screen_price_during_core_market(quote):
+def test_missing_or_invalid_quote_rejected_even_with_current_core_screen_price(quote):
     broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
-    broker.get_latest_quote = lambda symbol: quote
+    broker.get_execution_quote = lambda symbol: quote
     loop = MonitorLoop(broker, now_provider=_open_market_now, flatten_before_close=False)
     loop._discovery_cache = [_snapshot("TEST", 10.25, 9.0, 11.0)]
     loop._discovery_at = monotonic()
 
     summary = LoopSummary()
-    assert loop._spread_ok_at_entry("TEST", summary)
+    assert not loop._spread_ok_at_entry("TEST", summary)
     assert loop._entry_quote is None
-    assert summary.events[-1].kind == "quote_fallback"
-    assert "10.2500" in summary.events[-1].detail
+    assert summary.events[-1].kind == "quote_rejected"
 
 
 def test_quote_fallback_does_not_apply_outside_core_market():
     broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
-    broker.get_latest_quote = lambda symbol: None
+    broker.get_execution_quote = lambda symbol: None
     loop = MonitorLoop(broker, now_provider=_night_session_now, flatten_before_close=False)
     loop._discovery_cache = [_snapshot("TEST", 10.25, 9.0, 11.0)]
 
@@ -192,23 +191,24 @@ def test_quote_fallback_does_not_apply_outside_core_market():
     assert summary.events[-1].kind == "quote_rejected"
 
 
-def test_core_screener_price_fallback_skips_live_quote_request():
+def test_core_screener_only_pick_needs_a_new_depth_quote():
     broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
-    broker.get_latest_quote = lambda symbol: pytest.fail("CORE fallback should not request a live quote")
+    calls = []
+    broker.get_execution_quote = lambda s: calls.append(s) or Quote(s, *map(Decimal, ("10", "10.01", "10", "8", "4")))
     loop = MonitorLoop(broker, now_provider=_open_market_now, flatten_before_close=False)
     loop._discovery_cache = [replace(_snapshot("TEST", 10.25, 9.0, 11.0), live_quote_available=False)]
     loop._discovery_at = monotonic()
 
     summary = LoopSummary()
     assert loop._spread_ok_at_entry("TEST", summary)
-    assert summary.events[-1].kind == "quote_fallback"
+    assert calls == ["TEST"] and loop._entry_quote.ask == Decimal("10.01")
 
 
 @pytest.mark.parametrize("profile,side", [("momentum", OrderSide.BUY), ("loser", OrderSide.SHORT)])
-def test_core_screener_estimate_sizes_a_long_market_entry_but_never_a_short(tmp_path, profile, side):
+def test_no_large_entry_in_either_direction_from_a_screener_estimate(tmp_path, profile, side):
     broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
     broker.session = None
-    broker.get_latest_quote = lambda symbol: None
+    broker.get_execution_quote = lambda symbol: None
     power = iter([Decimal("2000"), Decimal("1000")])
     broker.get_buying_power = lambda: next(power)
     paper = PaperBroker(2000)
@@ -222,21 +222,15 @@ def test_core_screener_estimate_sizes_a_long_market_entry_but_never_a_short(tmp_
     summary = LoopSummary()
     loop._enter((ProfiledCandidate(RankedCandidate(snapshot, 1.0), profile), False), summary)
 
-    if side is OrderSide.BUY:
-        # A CORE market order needs no limit price; the estimate only sizes it, within 2% headroom of $1,000.
-        order, = summary.entries
-        assert (order.side, order.order_type, order.quantity, order.trading_session) == (OrderSide.BUY, OrderType.MARKET, 98, "CORE")
-        assert [event.kind for event in summary.events][:2] == ["quote_fallback", "entry"]
-    else:
-        assert not summary.entries and not paper.orders  # short exposure is sized from a live ask only
-        assert summary.events[-1].kind == "entry_quote_wait"
+    assert not summary.entries and not paper.orders
+    assert summary.events[-1].kind == "quote_rejected"
 
 
 def test_expired_screener_cache_cannot_authorize_quote_fallback():
     from god_help_tradebot.autoscreen import DISCOVERY_REFRESH_SECONDS
 
     broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
-    broker.get_latest_quote = lambda symbol: None
+    broker.get_execution_quote = lambda symbol: None
     loop = MonitorLoop(broker, now_provider=_open_market_now)
     loop._discovery_cache = [replace(_snapshot("TEST", 10, 9, 11), live_quote_available=False)]
     loop._discovery_at = monotonic() - DISCOVERY_REFRESH_SECONDS - 1
@@ -245,10 +239,24 @@ def test_expired_screener_cache_cannot_authorize_quote_fallback():
     assert summary.events[-1].kind == "quote_rejected"
 
 
+def test_recording_disk_failure_warns_once_without_interrupting_the_exit(tmp_path, caplog):
+    from unittest.mock import Mock
+    broker = _broker_with_position("TEST", 2, 10, Quote("TEST", *map(Decimal, ("12", "12", "12"))))
+    recorder = Mock()
+    recorder.record_step.side_effect = OSError("disk full")
+    loop = MonitorLoop(broker, now_provider=_open_market_now, recorder=recorder,
+                       exit_plans={"TEST": ExitPlan("TEST", 2, Decimal("11"), Decimal("9"))})
+    summary = loop.run_once()
+    loop._record_quotes([broker.last_quotes["TEST"]])
+    assert len(summary.exits) == 1 and caplog.text.count("[recording_gap]") == 1
+
+
 def test_a_rejected_market_entry_never_becomes_a_limit_priced_from_a_screen_estimate(tmp_path):
     broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
     broker.session = None
-    broker.get_latest_quote = lambda symbol: None
+    valid = Quote("TEST", *map(Decimal, ("10", "10", "10", "8", "4")))
+    quotes = iter((valid, valid, None))
+    broker.get_execution_quote = lambda symbol: next(quotes)
     broker.get_buying_power = lambda: Decimal("1000")
     attempts = []
 
@@ -273,7 +281,7 @@ def test_a_rejected_market_entry_never_becomes_a_limit_priced_from_a_screen_esti
 
 def test_valid_but_wide_live_quote_remains_rejected():
     broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
-    broker.get_latest_quote = lambda symbol: Quote("TEST", Decimal("9"), Decimal("11"), Decimal("10"))
+    broker.get_execution_quote = lambda symbol: Quote("TEST", Decimal("9"), Decimal("11"), Decimal("10"))
     loop = MonitorLoop(broker, BotConfig(max_spread_percent=1.0), now_provider=_open_market_now,
                        flatten_before_close=False)
     loop._discovery_cache = [_snapshot("TEST", 10.0, 9.0, 11.0)]

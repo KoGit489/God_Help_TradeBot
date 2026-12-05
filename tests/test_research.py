@@ -15,6 +15,20 @@ from god_help_tradebot.monitor import LoopSummary
 from god_help_tradebot.state import EquityPerformanceStore
 
 
+def timestamp_fixture(steps):
+    for step in steps:
+        for q in step.get("quotes", []):
+            q["asof"] = step["time"]
+        for reports in step.get("confirmations", {}).values():
+            for side, report in list(reports.items()):
+                reports[side] = {**report, "asof": step["time"]}
+    return steps
+
+
+def book(broker, price="10", bid_size="100", ask_size="100", symbol="TEST"):
+    return Quote(symbol, *(Decimal(price) for _ in range(3)), Decimal(bid_size), Decimal(ask_size), asof=broker.now)
+
+
 def sample_day():
     """Tuesday 2026-11-24 (a full session): 09:25 scan, 09:30 open entry, a spike to 13, a reversal, then the closing minute."""
     day = datetime(2026, 11, 24, tzinfo=EASTERN)
@@ -32,7 +46,7 @@ def sample_day():
     for second in (0, 10):
         steps.append(dict(time=day.replace(hour=15, minute=59, second=second).isoformat(), snapshots=[],
                           quotes=[dict(symbol="TEST", bid=12.6, ask=12.6, last=12.6, bid_volume=100000, ask_volume=100000)]))
-    return steps
+    return timestamp_fixture(steps)
 
 
 def test_research_replays_real_monitor_without_account_calls(tmp_path):
@@ -70,7 +84,7 @@ def test_confirmed_bearish_main_short_requires_borrow_and_is_closed_by_the_broke
         step["quotes"][0].update(bid=price, ask=price, last=price)
         step["snapshots"] = [{**step["snapshots"][0], "change_percent": -5, "volume": 500_000,
                               "day_low": 10}] if index < 4 else []
-        step["shortable"] = {"TEST": True}
+        step["borrow"] = {"TEST": {"source": "fixture", "asof": step["time"], "shortable": True}}
     stress = ExecutionStress(slippage_bps=0, fee_per_share=0)
     held = run_research_backtest(steps, BotConfig(), tmp_path / "short", stress, starting_cash=1000)
     trade, = read_json(tmp_path / "short" / "execution.json")["trades"]
@@ -79,7 +93,8 @@ def test_confirmed_bearish_main_short_requires_borrow_and_is_closed_by_the_broke
     assert trade["exit_average_price"] == "11.100" and trade["outcome"] == "loss"
     assert -111 < held["net_pnl"] < -100  # about 10%: the stop, not a discretionary exit
     for step in steps:
-        step.pop("shortable")
+        step.pop("borrow")
+        step["shortable"] = {"TEST": True}  # a naked legacy flag cannot authorize a short
     unborrowable = run_research_backtest(steps, BotConfig(), tmp_path / "no-borrow", stress)
     assert not unborrowable["fill_events"]
 
@@ -93,29 +108,30 @@ def test_research_partial_fills_respect_depth_and_limit():
     broker = ResearchBroker(1000, ExecutionStress(partial_fraction=0.5, slippage_bps=0))
     broker.now = datetime(2026, 11, 24, 11, tzinfo=EASTERN)
     order = broker.submit_order("TEST", OrderSide.BUY, 10, OrderType.LIMIT, limit_price=10)
-    broker.process_quote(Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"), ask_volume=Decimal("3")))
+    broker.process_quote(book(broker, ask_size="3"))
     assert order.filled_quantity == 3
     assert order.status is OrderStatus.OPEN
-    broker.process_quote(Quote("TEST", Decimal("11"), Decimal("11"), Decimal("11"), ask_volume=Decimal("100")))
+    broker.now += timedelta(seconds=1)
+    broker.process_quote(book(broker, price="11"))
     assert order.filled_quantity == 3
 
 
 def test_stressed_thin_books_reduce_fills_only_while_entries_are_open():
     broker = ResearchBroker(1000, STRESS_SCENARIOS[-1])
-    quote = Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"), bid_volume=Decimal("100"), ask_volume=Decimal("100"))
     broker.now = datetime(2026, 11, 24, 9, 29, tzinfo=EASTERN)
     early = broker.submit_order("TEST", OrderSide.BUY, 20, OrderType.LIMIT, limit_price=10.1, trading_session="ALL")
-    broker.process_quote(quote)
+    broker.process_quote(book(broker))
     assert early.filled_quantity == 20  # before the open the thin-book stress does not apply
     broker.now = datetime(2026, 11, 24, 10, tzinfo=EASTERN)
     order = broker.submit_order("TEST", OrderSide.BUY, 20, OrderType.LIMIT, limit_price=10.1, trading_session="CORE")
-    broker.process_quote(quote)
+    broker.process_quote(book(broker))
     assert order.filled_quantity == 5
     broker.now = datetime(2026, 11, 24, 15, 59, tzinfo=EASTERN)  # the closing-minute exit ends the entry window
-    broker.process_quote(quote)
+    broker.process_quote(book(broker))
     assert order.status is OrderStatus.CANCELED and order.filled_quantity == 5
     sell = broker.submit_order("TEST", OrderSide.SELL, 5, OrderType.LIMIT, limit_price=9.9, trading_session="CORE")
-    broker.process_quote(quote)
+    broker.now += timedelta(seconds=1)
+    broker.process_quote(book(broker))
     assert sell.filled_quantity == 5
 
 
@@ -123,7 +139,7 @@ def test_day_order_cannot_fill_on_next_eastern_trading_date():
     broker = ResearchBroker(1000, ExecutionStress(slippage_bps=0))
     broker.now = datetime(2026, 11, 24, 19, 58, tzinfo=EASTERN)
     order = broker.submit_order("TEST", OrderSide.BUY, 10, OrderType.LIMIT, limit_price=10, trading_session="ALL")
-    quote = Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"), ask_volume=Decimal("3"))
+    quote = book(broker, ask_size="3")
     broker.process_quote(quote)
     broker.now += timedelta(days=1)
     broker.process_quote(quote)
@@ -138,7 +154,7 @@ def test_research_broker_models_extended_hours_shorts_as_limit_only():
     with pytest.raises(RuntimeError, match="outside-hours market order"):
         broker.submit_order("TEST", OrderSide.SHORT, 10, OrderType.MARKET, trading_session="ALL")
     order = broker.submit_order("TEST", OrderSide.SHORT, 10, OrderType.LIMIT, limit_price=10, trading_session="ALL")
-    broker.process_quote(Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"), bid_volume=Decimal("100")))
+    broker.process_quote(book(broker))
     assert order.status is OrderStatus.FILLED and broker.positions["TEST"].quantity == -10
     broker.shortable = set()
     with pytest.raises(RuntimeError, match="borrow unavailable"):
@@ -157,7 +173,7 @@ def test_research_broker_overnight_is_buy_only_eligible_and_expires_at_0400():
     with pytest.raises(RuntimeError, match="unsupported execution session"):
         broker.submit_order("OVN", OrderSide.BUY, 10, OrderType.LIMIT, limit_price=10, trading_session="ALL")
     order = broker.submit_order("OVN", OrderSide.BUY, 10, OrderType.LIMIT, limit_price=10, trading_session="NIGHT")
-    quote = Quote("OVN", Decimal("10"), Decimal("10"), Decimal("10"), ask_volume=Decimal("100"))
+    quote = book(broker, symbol="OVN")
     broker.process_quote(quote)
     assert order.filled_quantity == 5  # thinner overnight book: night partial fraction applies
     broker.now = datetime(2026, 12, 1, 3, 59, tzinfo=EASTERN)
@@ -182,7 +198,7 @@ def night_timeline(eligible=True):
     steps += [dict(time=(start + timedelta(seconds=index * 5)).isoformat(), snapshots=[],
                    quotes=[dict(symbol="TEST", bid=10.5, ask=10.5, last=10.5, bid_volume=100000, ask_volume=100000)])
               for index in range(24)]
-    return steps
+    return timestamp_fixture(steps)
 
 
 @pytest.mark.parametrize("hour", (3, 8, 9, 16, 21))
@@ -192,6 +208,7 @@ def test_research_never_enters_outside_the_order_window_even_on_an_eligible_book
     steps = night_timeline()[:15]
     for step in steps:
         step["time"] = datetime.fromisoformat(step["time"]).replace(hour=hour).isoformat()
+    timestamp_fixture(steps)
     result = run_research_backtest(steps, config, tmp_path / "isolated", starting_cash=1000)
     assert (result["trades"], result["fill_events"], result["errors"], result["open_exposure"]) == (0, 0, 0, False)
 
@@ -203,6 +220,7 @@ def test_research_does_trade_the_same_book_while_the_order_window_is_open(tmp_pa
     steps = night_timeline()[:15]
     for step in steps:
         step["time"] = datetime.fromisoformat(step["time"]).replace(hour=hour).isoformat()
+    timestamp_fixture(steps)
     result = run_research_backtest(steps, config, tmp_path / "isolated", starting_cash=1000)
     assert result["fill_events"] > 0 and result["open_exposure"] and result["errors"] == 0
 
@@ -227,7 +245,7 @@ def test_replay_cancels_a_resting_entry_at_the_closing_minute_instead_of_filling
     broker.now = datetime(2026, 11, 24, 15, 58, 55, tzinfo=EASTERN)
     entry = broker.submit_order("TEST", OrderSide.BUY, 10, OrderType.LIMIT, limit_price=10, trading_session="CORE")
     broker.now = broker.now.replace(minute=59, second=0)
-    broker.process_quote(Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"), ask_volume=Decimal("100")))
+    broker.process_quote(book(broker))
     assert entry.status is OrderStatus.CANCELED and not broker.positions.get("TEST")
 
 
@@ -247,7 +265,7 @@ def fallback_day(collapse_price):
                           snapshots=[snapshot] if (hour, minute) < (11, 0) else [],
                           quotes=[dict(symbol="TEST", bid=price, ask=price, last=price, bid_volume=100000, ask_volume=100000)],
                           confirmations={"TEST": {"bullish": failing, "bearish": failing}}))
-    return steps
+    return timestamp_fixture(steps)
 
 
 def test_fallback_trade_opens_after_the_delay_has_no_stop_and_rides_to_the_closing_minute(tmp_path):
@@ -314,7 +332,8 @@ def test_only_observations_inside_the_order_window_count_toward_historical_entry
 
     step = sample_day()[0]
     step["time"] = stamp
-    step["shortable"] = {"TEST": True}
+    step["quotes"][0]["asof"] = stamp
+    step["borrow"] = {"TEST": {"asof": stamp, "source": "fixture", "shortable": True}}
     for report in step["confirmations"]["TEST"].values():
         report.update(asof=step["time"], orderflow_score=.8)
     write_json(tmp_path / "day.json", [step])
@@ -350,7 +369,7 @@ def test_client_outage_cannot_guarantee_entry_cancellation_at_open():
     order = broker.submit_order("TEST", OrderSide.BUY, 10, OrderType.LIMIT, limit_price=10, trading_session="ALL")
     broker.outage = True
     broker.now = broker.now.replace(minute=30)
-    broker.process_quote(Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"), ask_volume=Decimal("100")))
+    broker.process_quote(book(broker))
     assert order.status is OrderStatus.FILLED and broker.positions["TEST"].quantity == 10
 
 
@@ -1033,15 +1052,16 @@ def test_historical_verified_quotes_and_borrow_overlay_without_invention(tmp_pat
     now = datetime(2026, 11, 25, 12, tzinfo=EASTERN)
     archive = HistoricalInputArchive(tmp_path)
     archive.ingest("TEST", "quotes", [{"available_at": now.isoformat(), "bid": 10, "ask": 10.1, "last": 10,
-                                        "bid_volume": 100, "ask_volume": 200}], now)
-    archive.ingest("TEST", "borrow", [{"available_at": now.isoformat(), "shortable": True, "overnight_trading_supported": True}], now)
-    archive.ingest("ODD", "borrow", [{"available_at": now.isoformat(), "shortable": False, "overnight_trading_supported": "yes"}], now)
+                                        "bid_volume": 100, "ask_volume": 200}], now, source="fixture")
+    archive.ingest("TEST", "borrow", [{"available_at": now.isoformat(), "shortable": True, "overnight_trading_supported": True}], now, source="fixture")
+    archive.ingest("ODD", "borrow", [{"available_at": now.isoformat(), "shortable": False, "overnight_trading_supported": "yes"}], now, source="fixture")
     before = {"time": (now - timedelta(seconds=1)).isoformat(), "snapshots": [{"symbol": "TEST"}]}
     after = {"time": now.isoformat(), "snapshots": [{"symbol": "TEST"}, {"symbol": "ODD"}]}
     archive.overlay_steps([before, after], tmp_path / "missing-features.jsonl")
     assert not before.get("quotes") and not before.get("overnight")
     assert after["quotes"][0]["bid"] == 10
-    assert after["shortable"] == {"TEST": True, "ODD": False}
+    assert after["borrow"]["TEST"] == {"asof": now.isoformat(), "source": "fixture", "shortable": True}
+    assert after["borrow"]["ODD"]["shortable"] is False
     assert after["overnight"] == {"TEST": True}  # a non-boolean eligibility flag is never invented into True/False
 
 
@@ -1149,3 +1169,122 @@ def test_feature_export_releases_input_cache_between_symbols(tmp_path):
     archive.features = checked_features
     assert archive.export_bar_features(tmp_path / "bars", tmp_path / "features.jsonl", now=now) == 3
     assert not archive._loaded
+
+
+def test_m1_collector_persists_only_observed_regular_session_data_and_resumes(tmp_path):
+    from god_help_tradebot.webull_history import WebullHistoryCollector
+    from god_help_tradebot.research import read_json
+
+    now = datetime(2026, 12, 3, 12, tzinfo=EASTERN)
+    when = now - timedelta(days=1)
+    missing = bar_row(when - timedelta(minutes=1))
+    del missing["volume"]
+    calls = []
+    def get_bars(symbols, category, span, **kwargs):
+        calls.append((symbols, span, kwargs))
+        return history_page([bar_row(when), missing] if len(calls) == 1 else [])
+    collector = WebullHistoryCollector(tmp_path, get_bars, timespan="M1")
+    collector.seed(["TEST"], now)
+    assert collector.tick(now)["bars"] == 1
+    paths = list((tmp_path / "bars" / "TEST-M1").glob("*.json"))
+    page = read_json(paths[0])
+    assert (page["source"], page["timespan"], page["adjustment"], page["trading_sessions"]) == (
+        "Webull OpenAPI", "M1", "unadjusted", ["RTH"])
+    assert [(r["time"], r["timespan"]) for r in page["bars"]] == [(when.isoformat(), "M1")]
+    assert calls[0][:2] == (["TEST"], "M1")
+    assert calls[0][2]["trading_sessions"] == ["RTH"] and calls[0][2]["real_time_required"] is False
+    assert calls[0][2]["count"] == 1200
+    restored = WebullHistoryCollector(tmp_path, get_bars, timespan="M1")
+    assert restored.tick(now + timedelta(minutes=1))["status"] == "exhausted"
+    assert calls[1][2]["end_time"] == int(when.timestamp() * 1000) - 1
+
+
+@pytest.mark.parametrize("bad", ["other_symbol", "other_span", "partial", "conflict"])
+def test_m1_collector_does_not_relabel_conflicting_or_incomplete_provider_bars(tmp_path, bad):
+    from types import SimpleNamespace
+    from god_help_tradebot.webull_history import WebullHistoryCollector
+    from god_help_tradebot.research import read_json
+
+    now = datetime(2026, 12, 3, 12, tzinfo=EASTERN)
+    row = bar_row(now - timedelta(days=1))
+    series = {"symbol": "WRONG" if bad == "other_symbol" else "TEST", "timespan": "M5" if bad == "other_span" else "M1",
+              "result": [row, {**row, "close": 2}] if bad == "conflict" else [row]}
+    response = SimpleNamespace(status_code=200, json=lambda: {"partial": bad == "partial", "result": [series]})
+    collector = WebullHistoryCollector(tmp_path, lambda *a, **kw: response, timespan="M1")
+    collector.seed(["TEST"], now)
+    cursor = read_json(collector.state_path)["symbols"]["TEST-M1"]["end_time"]
+    assert collector.tick(now)["status"] == "retry"
+    assert read_json(collector.state_path)["symbols"]["TEST-M1"]["end_time"] == cursor
+    assert not (tmp_path / "bars").exists()
+
+
+def test_m1_scheduler_makes_progress_without_taking_daily_and_m5_slots(tmp_path):
+    from god_help_tradebot.webull_history import WebullHistoryCollector
+
+    now = datetime(2026, 12, 3, 12, tzinfo=EASTERN)
+    spans = []
+    def get_bars(symbols, category, span, **kw):
+        spans.append(span)
+        when = now - timedelta(days=1, minutes=spans.count(span))
+        return history_page([bar_row(when)])
+    for span in ("M5", "D", "M1"):
+        collector = WebullHistoryCollector(tmp_path, get_bars, timespan=span)
+        collector.seed(["TEST"], now)
+    for index in range(12):
+        collector.tick(now + timedelta(minutes=index))
+    assert spans == ["D", "D", "D", "M5", "M5", "M1"] * 2
+
+
+def test_m1_has_a_bounded_share_of_keys_and_disk_without_discarding_existing_bars(tmp_path, monkeypatch):
+    from god_help_tradebot import webull_history as history
+    from god_help_tradebot.research import read_json
+
+    monkeypatch.setattr(history, "MAX_COLLECTION_KEYS", 4)
+    monkeypatch.setattr(history, "MAX_M1_KEYS", 1)
+    monkeypatch.setattr(history, "M1_BUDGET", 100)
+    now = datetime(2026, 12, 3, 12, tzinfo=EASTERN)
+    get = lambda *a, **kw: history_page([bar_row(now - timedelta(days=1))])
+    daily = history.WebullHistoryCollector(tmp_path, get, timespan="D")
+    m1 = history.WebullHistoryCollector(tmp_path, get, timespan="M1")
+    daily.seed(["TEST", "A", "B", "C"], now)
+    m1.seed(["TEST", "A"], now)
+    keys = read_json(m1.state_path)["symbols"]
+    assert set(keys) == {"TEST-D", "A-D", "B-D", "TEST-M1"}
+    assert m1.tick(now, only_keys={"TEST-M1"})["status"] == "storage_budget_reached"
+    assert not (tmp_path / "bars" / "TEST-M1").exists()
+    assert daily.tick(now + timedelta(minutes=1), only_keys={"TEST-D"})["bars"] == 1
+
+    # A saturated pre-upgrade queue can reuse a terminal, *empty* key but never lose data/cursors.
+    state = read_json(m1.state_path)
+    old = state["symbols"]
+    old["C-D"] = {**old.pop("TEST-M1"), "symbol": "C", "timespan": "D", "status": "exhausted", "pages": 1, "bars": 10}
+    write_json(m1.state_path, state)
+    m1.seed(["TEST"], now)
+    assert read_json(m1.state_path)["m1_admission"] == "key_limit_no_safe_empty_slot"
+    old["B-D"]["status"] = "exhausted"
+    write_json(m1.state_path, state)
+    m1.seed(["TEST"], now)
+    saved = read_json(m1.state_path)["symbols"]
+    assert set(saved) == {"TEST-D", "A-D", "C-D", "TEST-M1"}
+    assert saved["TEST-D"] == old["TEST-D"] and saved["C-D"] == old["C-D"]
+
+
+def test_m1_research_bootstraps_off_hours_from_comparable_daily_history(tmp_path):
+    from types import SimpleNamespace
+    from god_help_tradebot.webull_history import WebullHistoryCollector, WebullHistoryResearch
+    from god_help_tradebot.research import read_json
+
+    now = datetime(2026, 12, 5, 12, tzinfo=EASTERN)
+    latest = now - timedelta(days=5)
+    get = lambda *a, **kw: historical_response([latest])
+    daily = WebullHistoryCollector(tmp_path, get, timespan="D")
+    daily.seed(["TEST"], now)
+    daily.tick(now)
+    history = WebullHistoryResearch(tmp_path, lambda *a, **kw: pytest.fail("shared backoff applies to M1 too"))
+    loop = SimpleNamespace(exit_plans={}, _pending_limit={}, _pending_exits={}, _rate_limit_backoff_active=False,
+                           _consecutive_errors=0, performance_store=None, _now=lambda: now, config=BotConfig(),
+                           _discovery_cache=[])
+    assert history.tick(loop)["status"] == "cooldown"
+    item = read_json(daily.state_path)["symbols"]["TEST-M1"]
+    assert item["end_time"] == int(latest.replace(hour=0).timestamp() * 1000 + 24 * 3600 * 1000 - 1)
+    assert item["start_time"] == int((now.astimezone(timezone.utc) - timedelta(days=180)).timestamp() * 1000)

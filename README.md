@@ -21,16 +21,31 @@ calendar, so 15:59 on a normal day).
 - **No fixed share-price band on either tier.** The bot skips unaffordable picks for
   the next eligible candidate, refreshing buying power before scans, selection and
   submission. Sub-dollar and expensive stocks are eligible; valid quotes, whole-share
-  affordability, liquidity and broker restrictions still apply.
+  affordability, liquidity and broker restrictions still apply. A screener price
+  can nominate a candidate but cannot authorize a market order. Before entry or
+  adding a chunk, the bot checks the current two-sided book and the tier's spread
+  limit. Once invested, it waits rather than switching tickers.
+- **Exit reconciliation.** A reversal requests an exit; it does not mean a fill.
+  If a stop cancellation is in progress, the bot polls it, accounts for racing
+  fills and retries the remaining position in the same session. `exit_delayed`
+  is a journal warning after 30 seconds, not a guarantee of execution.
 - **Four loggers, 4 of 5 each:** win rate, peak study, Top Gainer/Loser list and Top 3
   list. A miss makes persistent adjustments and logs why. Each writes its own file
-  beside `bot.log`.
+  beside `bot.log`. After the close, the peak study records the high and low M1
+  bar minutes when available, including for a trade already graded a cutoff
+  miss. A bar high is not proof an order could have filled there.
 - **Strategy lab.** The research worker stress-tests the same strategy on years of
   stored bars every day (market open or closed), logs what it does to `strategy_lab.log`,
   and may adopt one validated, bounded setting (`peak_reversal_percent`).
   Its band-free daily replay starts with $100,000 simulated cash and updates that
-  balance after trades; unaffordable main and fallback picks are skipped. Five-minute
-  peak samples use independent budgets. This is not the actual account's balance.
+  balance after trades; unaffordable main and fallback picks are skipped. The
+  five-minute peak study retains its publication gates. An additional one-minute
+  regular-session study reports finer bar evidence separately; it cannot vote to
+  change the live setting. Neither is an executable order-book backtest.
+- **Execution backtester.** The separate worker needs point-in-time quotes and
+  depth, dated borrow, and evidence of universe and corporate-action coverage.
+  It can audit a local historical bundle; without verified data it reports
+  `blocked_data` rather than claiming that a candle or a screener price was a fill.
 
 Neither a 10% loss ceiling, a profitable trade, nor an exact daily peak is guaranteed
 (the fallback tier has no loss limit at all). See

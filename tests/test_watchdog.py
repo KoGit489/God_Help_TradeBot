@@ -20,8 +20,8 @@ def test_webull_watchdog_does_not_churn_exit_without_bid_depth() -> None:
     broker.get_latest_quote = lambda symbol: Quote(symbol, Decimal("0.24"), Decimal("0.25"), Decimal("0.25"), Decimal("0"), Decimal("100"))
     broker.cancel_order = lambda order_id: (_ for _ in ()).throw(AssertionError("must not cancel without liquidity"))
     loop = MonitorLoop(broker, now_provider=_open_now)
-    loop._track_exit("RMSG", order, OrderSide.SELL, 1000)
     result = LoopSummary()
+    loop._track_exit("RMSG", order, OrderSide.SELL, 1000, result)
     positions = {"RMSG": Position(1000, Decimal("0.28"))}
     for _ in range(5):
         loop._watchdog_pending_exits(result, positions)

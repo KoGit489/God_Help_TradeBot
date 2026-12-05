@@ -40,7 +40,7 @@ REVIEW_LOGS = {
 }
 WIN_RATE_EVENTS = frozenset({"trade_completed", "fallback_trade_completed", "loss_refinement",
                              "trade_performance_review", "fallback_performance_review"})
-PEAK_EVENTS = frozenset({"peak_watch", "peak_window_missed", "peak_review_wait",
+PEAK_EVENTS = frozenset({"peak_watch", "peak_window_missed", "peak_review_wait", "peak_bar_extremes",
                          "main_peak_result", "main_peak_review", "main_peak_investigation"})
 FAST_POLL_SECONDS = 5.0
 
@@ -113,7 +113,7 @@ def _log_events(logger: logging.Logger, summary: LoopSummary, seen: int,
                 review_loggers: dict[str, logging.Logger] | None = None) -> int:
     """Log new events since the last cycle; returns the new count."""
     for event in summary.events[seen:]:
-        log = logger.warning if event.kind == "service_unavailable_backoff" else logger.info
+        log = logger.warning if event.kind in {"service_unavailable_backoff", "exit_delayed"} else logger.info
         log("[%s] %s: %s", event.kind, event.symbol, event.detail)
         if review_loggers:
             channel = review_channel(event.kind, event.detail)

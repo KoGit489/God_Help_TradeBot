@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -546,8 +547,9 @@ def test_late_exit_is_a_miss_against_entry_day_even_at_or_beyond_the_extreme(tmp
     broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
     broker.session = SimpleNamespace()
     requests = []
-    monkeypatch.setattr(flow, "full_day_extremes",
-                        lambda broker, symbol, day, since=None: requests.append((symbol, day, since)) or (Decimal("110"), Decimal("90")))
+    monkeypatch.setattr(flow, "minute_extremes",
+                        lambda broker, symbol, day, since=None: requests.append((symbol, day, since)) or
+                        flow.MinuteExtremes(Decimal("110"), Decimal("90"), opened, opened))
     now = max(exit_at, opened.replace(hour=13, minute=0))
     loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), performance_store=ledger, now_provider=lambda: now)
     summary = LoopSummary()
@@ -1499,7 +1501,8 @@ def _native_position(tmp_path, side=OrderSide.BUY, quantity=10, now=None):
     broker = ResearchBroker(1000, ExecutionStress(slippage_bps=0, fee_per_share=0))
     broker.now = now or datetime(2026, 11, 24, 10, tzinfo=EASTERN)
     broker.positions["TEST"] = Position(quantity if side is OrderSide.BUY else -quantity, Decimal("10"))
-    broker.process_quote(Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10")))
+    broker.process_quote(Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"),
+                               Decimal("100"), Decimal("100"), asof=broker.now))
     store = EquityPerformanceStore(tmp_path / "ledger.json", "account")
     store.start_daily_reviews(broker.now)
     store.record_fill(PaperOrder(100, "TEST", side, quantity, OrderType.MARKET,
@@ -1548,12 +1551,13 @@ def test_native_stop_executes_without_the_bot_only_in_regular_hours(tmp_path, si
     broker, store, loop = _native_position(tmp_path, side, now=datetime(2026, 11, 24, 9, 29, tzinfo=EASTERN))
     summary = loop.run_once()
     stop, = loop._protection_orders()
-    quote = Quote("TEST", Decimal(gap), Decimal(gap), Decimal(gap), bid_volume=Decimal("100"), ask_volume=Decimal("100"))
+    quote = Quote("TEST", Decimal(gap), Decimal(gap), Decimal(gap),
+                  bid_volume=Decimal("100"), ask_volume=Decimal("100"), asof=broker.now)
     broker.outage = True
     broker.process_quote(quote)
     assert stop.status is OrderStatus.OPEN and abs(broker.positions["TEST"].quantity) == 10
     broker.now = broker.now.replace(minute=30)
-    broker.process_quote(quote)
+    broker.process_quote(replace(quote, asof=broker.now))
     assert stop.status is OrderStatus.FILLED and broker.positions["TEST"].quantity == 0
     broker.outage = False
     loop.run_once(summary)
@@ -1572,7 +1576,9 @@ def test_native_stop_reanchors_added_fills_and_partial_stop_cannot_oversell(tmp_
     loop.run_once(summary)
     stop, = loop._protection_orders()
     assert old.status is OrderStatus.CANCELED and stop.quantity == 15 and stop.stop_price == Decimal("9.60")
-    broker.process_quote(Quote("TEST", Decimal("8"), Decimal("8"), Decimal("8"), bid_volume=Decimal("3")))
+    broker.now += timedelta(seconds=1)
+    broker.process_quote(Quote("TEST", Decimal("8"), Decimal("8"), Decimal("8"),
+                               bid_volume=Decimal("3"), ask_volume=Decimal("10"), asof=broker.now))
     assert stop.filled_quantity == 3 and stop.status is OrderStatus.OPEN
     loop.run_once(summary)
     assert stop.status is OrderStatus.CANCELED
@@ -1632,8 +1638,10 @@ def test_native_stop_cancellation_refreshes_emergency_exit_price(tmp_path, monke
 
     def cancel_after_price_move(order_id):
         order = cancel(order_id)
+        broker.now += timedelta(seconds=1)
         price = Decimal(moved_price)
-        broker.process_quote(Quote("TEST", price, price, price, bid_volume=Decimal("100"), ask_volume=Decimal("100")))
+        broker.process_quote(Quote("TEST", price, price, price, bid_volume=Decimal("100"),
+                                   ask_volume=Decimal("100"), asof=broker.now))
         return order
 
     monkeypatch.setattr(broker, "cancel_order", cancel_after_price_move)
@@ -1643,7 +1651,8 @@ def test_native_stop_cancellation_refreshes_emergency_exit_price(tmp_path, monke
         assert exit_order.order_type is OrderType.LIMIT and exit_order.limit_price == expected_limit
     else:
         assert exit_order.order_type is OrderType.MARKET and exit_order.limit_price is None
-    broker.process_quote(broker.last_quotes["TEST"])
+    broker.now += timedelta(seconds=1)
+    broker.process_quote(replace(broker.last_quotes["TEST"], asof=broker.now))
     loop.run_once(summary)
     assert broker.positions["TEST"].quantity == 0 and len(store.data["trades"]) == 1
     assert Decimal(store.data["trades"][0]["realized_pnl_usd"]) == -20  # filled at the refreshed price
@@ -1653,12 +1662,15 @@ def test_exit_cancellation_rechecks_session_before_dispatch(tmp_path, monkeypatc
     broker, store, loop = _native_position(tmp_path)
     summary = loop.run_once()
     broker.now = broker.now.replace(hour=15, minute=59, second=59)
-    broker.process_quote(Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10")))
+    broker.process_quote(Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"),
+                               Decimal("100"), Decimal("100"), asof=broker.now))
     cancel = broker.cancel_order
 
     def cancel_at_close(order_id):
         order = cancel(order_id)
         broker.now += timedelta(seconds=1)
+        broker.process_quote(Quote("TEST", Decimal("10"), Decimal("10"), Decimal("10"),
+                                   Decimal("100"), Decimal("100"), asof=broker.now))
         return order
 
     monkeypatch.setattr(broker, "cancel_order", cancel_at_close)
@@ -1751,8 +1763,116 @@ def test_main_trade_still_open_in_the_closing_minute_is_a_persistent_peak_miss_a
     assert not store.data["trades"]  # nothing is booked until the exit actually fills
 
 
+@pytest.mark.parametrize("confirmed_at", ["09:37:27", "15:59:00"])
+def test_peak_exit_reconciles_ongoing_cancel_in_core_without_duplicate_sell(tmp_path, confirmed_at):
+    from god_help_tradebot.broker import WebullSandboxBroker
+    from god_help_tradebot.config import regular_session_strategy
+
+    start = datetime(2026, 12, 4, 9, 37, 22, tzinfo=EASTERN)
+    paper, store, initial = _native_position(tmp_path, now=start)
+    initial.run_once()
+    stop, = initial._protection_orders()
+    adapter = WebullSandboxBroker.__new__(WebullSandboxBroker)
+    adapter._orders, adapter._next_order_id, adapter.session = {}, 1, None
+    adapter.get_position = paper.get_position
+    adapter.get_positions = paper.get_positions
+    adapter.get_latest_quote = paper.get_latest_quote
+    confirmed = datetime.fromisoformat("2026-12-04T" + confirmed_at).replace(tzinfo=EASTERN)
+    cancels = []
+    def cancel(order_id):
+        cancels.append(order_id)
+        raise RuntimeError("HTTP Status: 417, Code: OPENAPI_SIM_REJECTION, Message: Your order has an ongoing cancellation. Please try again later.")
+    adapter.cancel_order = cancel
+    def status(key):
+        assert key == stop.client_order_id
+        if paper.now < confirmed:
+            return {"status": "SUBMITTED"}
+        return {"status": "CANCELLED", "filled_quantity": 3, "filled_avg_price": "9"}
+    adapter.get_order_status = status
+    adapter.submit_order = paper.submit_order
+    loop = MonitorLoop(adapter, regular_session_strategy(BotConfig()), now_provider=lambda: paper.now,
+                       performance_store=EquityPerformanceStore(store.path, "account"), state_store=initial.state_store)
+    summary = LoopSummary()
+    loop._request_signal_exit("TEST", paper.positions["TEST"], loop.exit_plans["TEST"], "peak_exit_order", "reversal", summary)
+    loop._maybe_flatten(paper.positions, summary)
+    assert not loop._exit_blocked and not summary.exits
+    assert loop.state_store.load()["TEST"].exit_requested_at == start.isoformat()
+    if confirmed_at.startswith("15"):
+        adapter._orders.clear()
+        loop = MonitorLoop(adapter, regular_session_strategy(BotConfig()), now_provider=lambda: paper.now,
+                           performance_store=EquityPerformanceStore(store.path, "account"), state_store=initial.state_store)
+    for clock in ("09:37:27", "09:38:00", "15:58:40", "15:59:00"):
+        paper.now = datetime.fromisoformat("2026-12-04T" + clock).replace(tzinfo=EASTERN)
+        if paper.now < confirmed:
+            loop._maybe_flatten(paper.positions, summary)
+            assert not summary.exits
+        elif not summary.exits:
+            paper.positions["TEST"].quantity = 7
+            loop.run_once(summary)  # sync sees the three-share stop fill; only seven remain
+    exit_order, = summary.exits
+    assert (exit_order.side, exit_order.quantity, exit_order.trading_session) == (OrderSide.SELL, 7, "CORE")
+    assert len(cancels) == 1 and not any(e.kind in {"error", "exit_blocked"} for e in summary.events)
+    if confirmed_at.startswith("15"):
+        assert any(e.kind == "exit_delayed" and "pending 38s" in e.detail for e in summary.events)
+
+
+def test_cutoff_miss_enriched_with_m1_minutes_once_without_changing_grade(tmp_path, monkeypatch):
+    import god_help_tradebot.orderflow as flow
+    from god_help_tradebot.broker import WebullSandboxBroker
+    broker, store, loop = _native_position(tmp_path)
+    broker.now = broker.now.replace(hour=15, minute=59)
+    summary = LoopSummary()
+    loop._review_daily_peaks(summary)
+    prior, = store.data["daily_reviews"]["peak_results"].values()
+    original = dict(prior)
+    hi = broker.now.replace(hour=14, minute=31)
+    lo = broker.now.replace(hour=10, minute=2)
+    bars = iter((None, flow.MinuteExtremes(Decimal("12"), Decimal("8"), hi, lo)))
+    monkeypatch.setattr(flow, "minute_extremes", lambda *a, **kw: next(bars))
+    adapter = WebullSandboxBroker.__new__(WebullSandboxBroker)
+    adapter.session = SimpleNamespace()
+    loop.broker = adapter
+    broker.now += timedelta(minutes=1)
+    for _ in range(3):
+        loop._peak_review_at = None
+        loop._review_daily_peaks(summary)
+    assert [e.kind for e in summary.events].count("peak_bar_extremes") == 1
+    assert [e.kind for e in summary.events].count("main_peak_result") == 1
+    result, = EquityPerformanceStore(store.path, "account").data["daily_reviews"]["peak_results"].values()
+    assert result == dict(original, high="12", low="8", high_at=hi.isoformat(), low_at=lo.isoformat())
+    assert not result["win"] and result["reason"] == "unclosed_at_cutoff" and not store.data["trades"]
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_regular_selection_skips_unexecutable_first_pick_then_addons_stay_on_selected_symbol(tmp_path, fallback):
+    now = [datetime(2026, 12, 4, 11, 0, tzinfo=EASTERN)]
+    rows = ([(s, 5, -1, 4, 6) for s in ("AAA", "BBB", "CCC")] if fallback else
+            [(s, 5, 10, 4.5, 5.1) for s in ("AAA", "BBB", "CCC")])
+    broker, loop = _regular_loop(tmp_path, now, rows, broker=PaperBroker(2_000_000), passed=not fallback)
+    del broker.last_quotes["AAA"]
+    summary = LoopSummary()
+    for _ in range(4):
+        loop.run_once(summary)
+        if summary.entries:
+            break
+        now[0] += timedelta(seconds=5)
+    first, = summary.entries
+    assert first.symbol == "BBB" and first.quantity == 199999
+    assert any(e.kind == "quote_rejected" and e.symbol == "AAA" for e in summary.events)
+    broker.process_quote(broker.last_quotes.pop("BBB"))
+    broker.last_quotes.pop("BBB")
+    for _ in range(3):
+        now[0] += timedelta(seconds=5)
+        loop.run_once(summary)
+    assert summary.entries == [first] and broker.positions["BBB"].quantity == first.quantity
+    assert any(e.kind == "allocation_wait" and "quote_rejected" in e.detail
+               and "starting buying power=$2000000.00" in e.detail and "priced fills=$999995.00" in e.detail
+               and "unused starting budget=$1000005.00" in e.detail for e in summary.events)
+
+
 @pytest.mark.parametrize("date_stamp, close_hour", [("2026-11-30", 16), ("2026-11-27", 13)])
 def test_peak_review_uses_m1_pre_rth_and_excludes_close_minute_and_overnight(date_stamp, close_hour):
+    from god_help_tradebot.orderflow import minute_extremes
     day = datetime.fromisoformat(date_stamp).replace(tzinfo=EASTERN)
     cutoff = day.replace(hour=close_hour) - timedelta(minutes=1)
     start = day.replace(hour=4)
@@ -1773,3 +1893,5 @@ def test_peak_review_uses_m1_pre_rth_and_excludes_close_minute_and_overnight(dat
     assert calls[0][0][2] == "M1"
     assert calls[0][1]["trading_sessions"] == ["PRE", "RTH"]
     assert calls[0][1]["end_time"] == int(cutoff.timestamp() * 1000) - 1
+    observed = minute_extremes(broker, "TEST", day.date())
+    assert observed.high_at == cutoff - timedelta(minutes=1) and observed.low_at == start

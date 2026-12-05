@@ -454,17 +454,20 @@ def review_log_cleanup():
             review_logger.removeHandler(handler)
 
 
-def test_review_loggers_write_four_files_beside_the_main_log_and_leave_the_lab_log_alone(tmp_path, review_log_cleanup):
+def test_review_loggers_write_four_files_beside_the_main_log_and_leave_the_lab_log_alone(tmp_path, review_log_cleanup, caplog):
     loggers = runner._review_loggers(tmp_path / "bot.log")
     assert sorted(path.name for path in tmp_path.iterdir()) == ["peak_study.log", "top3_mover.log", "top_mover.log", "win_rate.log"]
     summary = runner.LoopSummary(events=[
         LoopEvent("trade_completed", "AAA", "P&L $5.00 [win]"), LoopEvent("main_peak_result", "AAA", "peak=hit"),
+        LoopEvent("peak_bar_extremes", "AAA", "validated bar minutes"), LoopEvent("exit_delayed", "AAA", "pending 35s"),
         LoopEvent("top_mover_result", "AAA", "hit"), LoopEvent("top3_mover_result", "AAA", "miss"),
         LoopEvent("strategy_lab_report", "account", "lab ran"), LoopEvent("strategy_lab_applied", "account", "applied")])
     runner._log_events(logging.getLogger("test-review-files"), summary, 0, loggers)
     written = {name: (tmp_path / name).read_text(encoding="utf-8") for name in runner.REVIEW_LOGS.values()}
     assert "[trade_completed] AAA: P&L $5.00 [win]" in written["win_rate.log"]
     assert "[main_peak_result] AAA: peak=hit" in written["peak_study.log"]
+    assert "[peak_bar_extremes] AAA: validated bar minutes" in written["peak_study.log"]
+    assert any(r.levelno == logging.WARNING and r.getMessage() == "[exit_delayed] AAA: pending 35s" for r in caplog.records)
     assert "[top_mover_result] AAA: hit" in written["top_mover.log"]
     assert "[top3_mover_result] AAA: miss" in written["top3_mover.log"]
     # The lab's own process writes strategy_lab.log; the runner only reports its findings in the main log.

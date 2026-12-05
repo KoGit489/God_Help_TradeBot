@@ -25,8 +25,12 @@ working order. Check the sandbox account directly, and never assume it is flat
 or clear its ledger merely because the service is waiting or restarting.
 
 Discovery reads the live regular-session price, change and volume; the pre-open
-scan reads the pre-market lists. Entries require an executable spread; a
-screener estimate alone cannot price a limit.
+scan reads the pre-market lists. A screener estimate may nominate a candidate,
+but cannot authorize an entry, even a CORE market order. Both tiers refresh
+the timestamped Webull book (at most 30 seconds old), require positive bid,
+ask and displayed depth on both sides, and enforce their own spread limit.
+The final sizing check uses current account buying power. A quote isn't a
+promise that the full order will fill at the displayed price.
 
 ## Regular-session strategy: 09:25 scan, main tier, fallback tier
 
@@ -108,6 +112,14 @@ The installed sandbox command, CLI replay and research worker use this strategy
   position and the ledger's remaining shares. An old order update cannot
   disarm its replacement. A stale nonzero position after all exits have filled
   waits for reconciliation rather than submitting another exit.
+  Webull's "ongoing cancellation" means the original order is still being
+  reconciled, not that the entire session is blocked. The bot checks the
+  tracked order again in the **same** session, with 2–15 seconds of backoff
+  between exit attempts, and rereads the broker position before submitting
+  the remainder. `exit_delayed` warns after 30 seconds and at most once per
+  minute thereafter while it observes the pending position. This is a log
+  alert, not a push notification; if it persists, inspect the sandbox orders
+  and fills rather than placing a competing exit or clearing the ledger.
 - Polling is the default. Optional `--events` subscribes to the selected sandbox
   account and wakes the polling loop on order updates. Only that loop reconciles
   orders; an event cannot override outage or rate-limit backoff.
@@ -235,7 +247,11 @@ An unclosed position at its opening day's cutoff is immediately persisted as
 a failed peak outcome (`peak_window_missed`), even without a current quote, and
 participates in the 4/5 peak review. It does not fabricate a closing fill or a
 realized P&L loss. Repeating a poll or restarting cannot turn that miss into a
-later peak hit.
+later peak hit. After the close `peak_bar_extremes` adds the observed M1
+high/low and the first Eastern bar minute at each price, **including for
+cutoff misses**. Missing history stays pending; enrichment neither regrades
+the trade nor creates another review. The entry minute can contain prints
+before the fill. These trade-bar prices are not bids, asks or guaranteed fills.
 
 Each peak review below 4/5 raises the persistent peak level by one, up to four,
 and every missed trade is investigated in `main_peak_investigation` (how far from
@@ -370,6 +386,22 @@ Partial canceled/unpriced fills, exits, deadlines and reconciliation pauses
 stop or suspend further allocation. Each liquidation order is also capped;
 all chunks remain one ledger trade until matched exits and flatness.
 Shorts retain existing borrow/margin eligibility checks.
+`allocation_started`, `allocation_fill`, `allocation_wait`, `allocation_chunk`
+and `allocation_stopped` report starting buying power, priced fill dollars,
+unused starting budget and campaign age. The unused amount is not a second
+broker balance. Missing or wide quotes mean try another eligible candidate
+while flat, or wait on the held symbol. A repeated identical allocation wait
+is reported at most once a minute. To follow these events without printing
+service credentials:
+
+```bash
+journalctl -u tradebot --since today --no-pager -o cat |
+  grep -E '\[(allocation_[a-z_]+|exit_triggered|exit_reconciliation_wait|exit_delayed|exit_filled|peak_bar_extremes)\]'
+```
+
+`recording_gap` is a warning that an observation could not be written. Check
+disk space, write permissions and subsequent recordings; a gap is missing
+research evidence, not proof that the symbol had no trades.
 
 ### Approved Research Policy
 
@@ -428,8 +460,11 @@ test. Research replay also models depth, costs and stress. Both expire DAY
 orders at the end of their supported session before processing later quotes.
 New recordings distinguish screener-only estimates from observed quotes;
 older recordings cannot establish quote provenance retroactively. A research
-quote needs executable whole-share depth on both sides to count toward the data
-audit. Winning trades do not count as losses in the loss-severity metric.
+quote needs a source timestamp, an observed trade reference price (not a
+computed midpoint), and executable whole-share depth on both sides to count
+toward the data audit. A missing reference trade can leave an otherwise useful
+live book ineligible for this research audit. Repeated observations of the same
+book do not replenish liquidity. Winning trades do not count as losses in the loss-severity metric.
 
 Policy, dataset fingerprint, stage checkpoints, reports and candidate settings
 persist under `research/`. A candidate freezes its dataset through holdout and
@@ -451,8 +486,8 @@ The same research worker also runs the **strategy lab** every time it launches (
 the first tick after the bot starts, then hourly). It does not wait for the
 market: weekends, holidays and nights are treated like any other day, because it
 works on bars that are already stored. Its input is the bar archive the history
-collector keeps under `research/webull/bars` (about five years of daily bars and up
-to 180 days of five-minute bars); it never downloads or buys data and has no
+collector keeps under `research/webull/bars` (targets: five years of daily bars and
+up to 180 days of M5/M1 bars, subject to actual coverage); the lab itself never downloads or buys data and has no
 credentials. Each run:
 
 1. Replays the main screens (momentum, pre-pop, fade, loser) with the 10% stop and a
@@ -471,6 +506,11 @@ credentials. Each run:
    The first 70% of the days train and the last 30% validate. These are independent
    samples, each subject to the same initial simulated cash budget, not a shared
    portfolio or the actual account balance.
+   An additional one-minute RTH study reports `m1_precision` in the report and
+   `[lab_m1]` in the lab log. It uses observed M1 bars, never divides a five-minute
+   bar into synthetic minutes. M1 results are advisory: the lab neither pools
+   them with M5 samples nor uses them to publish settings. Sparse or missing M1
+   history does not disable the existing daily or M5 studies.
 3. Applies one **stress scenario per Eastern calendar day**, rotating through
    `baseline`, `wide_slippage` (0.35% per side), `borrow_denied` (30% of shorts
    refused), `late_entry`, `bootstrap` (200 resamples), `recent_regime` (latest 40% of
@@ -483,7 +523,7 @@ credentials. Each run:
 
 `strategy_lab.log` sits beside `bot.log` (the worker writes it; rotating 1 MB, three
 backups) and records every step in plain words with a tag: `lab_start`, `lab_affordability`,
-`lab_data`, `lab_main`, `lab_fallback`, `lab_recent`, `lab_peak`, `lab_peak_table`,
+`lab_data`, `lab_main`, `lab_fallback`, `lab_recent`, `lab_peak`, `lab_peak_table`, `lab_m1`,
 `lab_stress`, `lab_decision` and `lab_limits`. When the archive has too little data
 it says so (`waiting for data`) instead of guessing; an interrupted run is
 logged as a time-budget stop. A repeat run with no new data logs `nothing to redo`.
@@ -547,32 +587,56 @@ works on whatever bars are archived, so it is a calibration aid rather than a
 certification, and it may change only the one bounded `peak_reversal_percent`
 parameter.
 
-The manifest must list dataset-local files and provenance:
+Obtain a licensed export and verify the provider, coverage statements, export
+reference and file digests against trusted originals. A hash detects changes;
+it cannot establish whether a vendor actually covered delistings or actions.
+Do **not** fill in the declarations below just to clear a blocked audit.
+The source directory needs `manifest.json` and dataset-local members:
 
 ```json
 {
   "dataset_id": "unique-immutable-dataset-id",
   "source": "licensed point-in-time vendor/export",
+  "source_ref": "<verifiable export or receipt ID>",
   "point_in_time": true,
   "includes_delisted": true,
   "corporate_actions_complete": true,
   "files": ["history.jsonl"],
-  "universe": [
-    {"symbol": "EXAMPLE", "listed_at": "2010-01-01", "delisted_at": "2025-01-01"}
-  ]
+  "universe_file": "universe.json",
+  "corporate_actions_file": "actions.json",
+  "sha256": {
+    "history.jsonl": "<SHA-256>",
+    "universe.json": "<SHA-256>",
+    "actions.json": "<SHA-256>"
+  }
 }
 ```
 
-Each step has an aware `time`, candidate `snapshots`, executable bid/ask `quotes`
-with `bid_volume` and `ask_volume`, and per-symbol `confirmations` keyed by
+Both reference files must identify `source`, `source_ref`, aware `retrieved_at`,
+inclusive ISO-date `coverage_start` and `coverage_end`, `complete: true`, and
+`records`. Universe evidence also declares `point_in_time` and `includes_delisted`;
+rows give `symbol`, aware `available_at`, `listed_at` and optional `delisted_at`.
+Action rows give `symbol`, aware `available_at` and `effective_at` and either
+`type: "split"` with `ratio` or `type: "dividend"` with `amount`. An empty
+covered actions file asserts verified **no events**, not unknown coverage.
+
+Each step has an aware `time`, candidate `snapshots`, executable `quotes` with
+`symbol`, aware source `asof`, observed positive `bid`, `ask`, `last`,
+`bid_volume` and `ask_volume`, and per-symbol `confirmations` keyed by
 `bullish`/`bearish`. Confirmation records need explicit `asof`, `score`, `passed`,
 `signals_present`, and the observed capital-flow, analyst, news, pattern and
-orderflow fields. Unknown signal groups remain absent. Optional `shortable`
-maps, `halted` symbols and `corporate_actions` describe verified historical
-constraints. Price-only data are insufficient to certify this entire strategy.
+orderflow fields. Unknown signal groups remain absent. A book older than 30
+seconds, future-dated, crossed, synthetic or lacking whole-share depth on
+either side is not executable. Use `borrow: {"TICKER": {"shortable": false,
+"asof": "<aware timestamp>", "source": "<desk/export>"}}`; an optional
+`expires_at` can shorten the 24-hour maximum. `false` means observed denial;
+missing evidence or a bare `shortable` flag cannot authorize a short. A known
+book or borrow observation can carry forward only while fresh, never backward.
+`halted` symbols and verified corporate actions still constrain the replay.
 
-Audit requires five-year coverage, at least 1,000 distinct trading dates, recent
-data, listing intervals including delisted securities, and observed signal and
+Audit normally requires five-year coverage and at least 1,000 distinct trading
+dates (or the documented, verified maximum-available exception, at least 90
+dates), recent data, listing intervals including delisted securities, and observed signal and
 quote-depth data. The bounded in-memory dataset limit is 128 MB; larger datasets
 need a partitioned/streaming provider before use. Forward recorder files alone
 are not a five-year historical universe. On a 1 GB VPS, large research should
@@ -581,7 +645,18 @@ also cap their address space at 384 MB; larger jobs fail closed rather than
 claiming successful validation. A worker killed externally may leave its
 lock file; verify no research process is running before removing that lock.
 
-Read-only audit of supplied data (writes only isolated research reports):
+Check a **local** bundle without installing it. Only after verifying its
+provenance and passing the check, use `--install` to audit a staged copy and
+install it under `research/history`. It refuses to overwrite an existing
+history directory; do not delete existing history just to bypass this check.
+
+```bash
+.venv/bin/python -m god_help_tradebot.history_bundle --source /path/to/licensed-bundle --root research --hashes
+.venv/bin/python -m god_help_tradebot.history_bundle --source /path/to/licensed-bundle --root research
+.venv/bin/python -m god_help_tradebot.history_bundle --source /path/to/licensed-bundle --root research --install
+```
+
+Read-only audit of installed data (writes only isolated research reports):
 
 ```bash
 .venv/bin/python -m god_help_tradebot.research --root research --data data --audit
@@ -653,11 +728,11 @@ and universe evidence still cannot be inferred merely from a price chart.
 With research enabled, the bot collects Webull historical bars for observed
 tickers. Every five minutes it seeds the 20 most explosive discovered movers
 (the bot's likely picks) plus the symbols of its 20 most recent trades, keeps at
-most 400 symbol/interval series (200 symbols with both daily and five-minute
-history), and fetches one page per minute only when no position or pending
-order needs management. Daily series are collected first, because five years of
-daily bars take only about two requests per symbol; the larger five-minute
-backfill follows. A series that fails four times is parked for 24 hours so it
+most 400 symbol/interval series and observes the same shared request cooldown
+only when no position or pending order needs management. New admissions reserve
+12 series slots for M1, leaving 388 for daily/M5 without evicting populated
+legacy series. With all queues pending, bar slots rotate **3 daily : 2 M5 : 1 M1**;
+adding M1 does not increase the total request rate. A series that fails four times is parked for 24 hours so it
 cannot starve the others, and a malformed bar is dropped, never repaired. The
 archive therefore fills over days at that one-page-per-minute pace; the strategy
 lab reads whatever has been collected. Each series is a backfill that starts when
@@ -675,10 +750,11 @@ older page, or a no-progress/permission boundary. The coverage report records
 the oldest data actually returned. Each request is capped at 1,200 bars. The
 configured sandbox rejected explicit start/end ranges with `ILLEGAL_PARAMETER`
 but accepted end-only paging; that verified request shape is used. Daily
-requests omit intraday session filters; intraday requests use PRE/RTH/ATH/OVN.
+requests omit intraday session filters; M5 uses PRE/RTH/ATH/OVN and M1 requests
+delayed RTH bars only.
 
 Daily bars are forward-adjusted and remain broad price context; they are never
-substituted for intraday executable bid/ask data. Collected M5 bars are likewise
+substituted for intraday executable bid/ask data. Collected M5/M1 bars are likewise
 price history, not historical orderflow, borrow availability or a delisted
 universe. `research/webull/price-context.json` provides observed close-price
 drawdown and bar-range diagnostics, explicitly NOT a full strategy backtest.
@@ -686,14 +762,16 @@ drawdown and bar-range diagnostics, explicitly NOT a full strategy backtest.
 State, cursors and deterministic pages persist under `research/webull/`.
 `coverage.json` reports gaps and per-series status. Permission errors stop a
 series without buying a subscription; 429 errors wait at least five minutes.
-A 512 MB raw-bar storage cap stops further collection rather than filling
-the VPS disk. Current-ticker coverage has survivorship bias and cannot certify
+A 512 MiB raw-bar storage cap stops further collection rather than filling
+the VPS disk. M1 is capped at 64 MiB and cannot consume the last 8 MiB of the
+shared budget. Current-ticker coverage has survivorship bias and cannot certify
 historical universe completeness.
 
 Bounded read-only collection with an explicit symbol:
 
 ```bash
 .venv/bin/python -m god_help_tradebot.webull_history --symbols AAPL --timespan M5
+.venv/bin/python -m god_help_tradebot.webull_history --symbols AAPL --timespan M1
 .venv/bin/python -m god_help_tradebot.webull_history --symbols AAPL --timespan D
 ```
 

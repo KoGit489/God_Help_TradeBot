@@ -3,6 +3,8 @@ from __future__ import annotations
 import math
 import calendar
 import argparse
+import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -13,7 +15,11 @@ from .patterns import bars_from_response
 from .research import read_json, write_json
 from .screen import explosive_score
 
-MAX_COLLECTION_KEYS = 400  # symbol/timespan pairs, so 200 symbols with both daily and 5-minute history
+MAX_COLLECTION_KEYS = 400  # all symbol/timespan pairs, including M1
+MAX_M1_KEYS = 12
+BAR_BUDGET = 512 * 1024 * 1024
+M1_BUDGET = 64 * 1024 * 1024  # part of, not in addition to, BAR_BUDGET
+BASE_BAR_HEADROOM = 8 * 1024 * 1024  # do not give the last shared pages to M1
 MAX_RETRIES = 4
 SEED_RANKED = 20
 SEED_RECENT_TRADES = 20
@@ -54,6 +60,8 @@ class WebullHistoryCollector:
         """
         state = read_json(self.state_path, {"version": 1, "symbols": {}, "offset": 0})
         skipped = 0
+        keys = state["symbols"]
+        m1_count = sum(item["timespan"] == "M1" for item in keys.values())
         for symbol in symbols:
             ticker = normalize_symbol(symbol)
             if ticker is None:
@@ -62,16 +70,40 @@ class WebullHistoryCollector:
                 skipped += 1
                 continue
             key = f"{ticker}-{self.timespan}"
-            if key not in state["symbols"] and len(state["symbols"]) >= MAX_COLLECTION_KEYS:
+            if key in keys:
                 continue
-            state["symbols"].setdefault(key, {"symbol": ticker, "timespan": self.timespan,
-                                               "end_time": int((now - timedelta(minutes=20)).timestamp() * 1000),
-                                               "start_time": _history_start(now, self.timespan),
-                                               "status": "pending", "pages": 0, "bars": 0})
+            if self.timespan == "M1":
+                if m1_count >= MAX_M1_KEYS:
+                    state["m1_admission"] = "m1_key_limit"
+                    continue
+                if len(keys) >= MAX_COLLECTION_KEYS:
+                    # Older deployments reserved no M1 keys. Reuse only a permanently finished
+                    # empty slot: never evict a page, active cursor, or retryable permission failure.
+                    empty = next((k for k, v in keys.items() if v["timespan"] != "M1"
+                                  and v["status"] in ("exhausted", "retention_limit_reached", "five_year_target_reached")
+                                  and v["pages"] == v["bars"] == 0 and not (self.root / "bars" / k).exists()), None)
+                    if empty is None:
+                        state["m1_admission"] = "key_limit_no_safe_empty_slot"
+                        continue
+                    del keys[empty]
+                m1_count += 1
+                state["m1_admission"] = "admitted"
+            elif len(keys) >= MAX_COLLECTION_KEYS or len(keys) - m1_count >= MAX_COLLECTION_KEYS - MAX_M1_KEYS:
+                continue
+            end_time = int((now - timedelta(minutes=20)).timestamp() * 1000)
+            if self.timespan == "M1":
+                latest_daily = market_time(keys.get(f"{ticker}-D", {}).get("newest"))
+                if latest_daily is not None:
+                    after_daily = (latest_daily + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+                    end_time = min(end_time, int(after_daily.timestamp() * 1000) - 1)
+            keys[key] = {"symbol": ticker, "timespan": self.timespan,
+                         "end_time": end_time,
+                         "start_time": _history_start(now, self.timespan),
+                         "status": "pending", "pages": 0, "bars": 0}
         write_json(self.state_path, state)
         return skipped
 
-    def tick(self, now: datetime) -> dict[str, Any]:
+    def tick(self, now: datetime, *, only_keys: set[str] | None = None) -> dict[str, Any]:
         state = read_json(self.state_path, {"version": 1, "symbols": {}, "offset": 0})
         next_attempt = state.get("next_attempt")
         if next_attempt and now < datetime.fromisoformat(next_attempt):
@@ -83,15 +115,28 @@ class WebullHistoryCollector:
         pending: list[tuple[str, dict[str, Any]]] = [
             (key, item) for key, item in state["symbols"].items()
             if item["status"] in ("pending", "collecting", "rate_limited", "retry")
+            and (only_keys is None or key in only_keys)
         ]
         if not pending:
-            return {"status": "idle", "symbols": len(state["symbols"])}
-        # Five years of daily bars (about two requests per symbol) are the cheapest, most valuable
-        # history, so they finish before the much larger 5-minute backfill starts.
-        pool = [pair for pair in pending if pair[1]["timespan"] == "D"] or pending
-        index: int = state["offset"] % len(pool)
-        key, item = pool[index]
-        state["offset"] = index + 1
+            return {"status": "idle", "symbols": len(state["symbols"]), "m1_admission": state.get("m1_admission")}
+        if any(pair[1]["timespan"] == "M1" for pair in pending):
+            groups = {name: [] for name in ("D", "other", "M1")}
+            for pair in pending:
+                span = pair[1]["timespan"]
+                groups[span if span in ("D", "M1") else "other"].append(pair)
+            slots = [name for name in ("D", "D", "D", "other", "other", "M1") if groups[name]]
+            turn = state.get("bar_turn", 0)
+            name = slots[turn % len(slots)]
+            state["bar_turn"] = turn + 1
+            offsets = state.setdefault("bar_offsets", {})
+            index = offsets.get(name, 0)
+            pool = groups[name]
+            offsets[name] = index + 1
+        else:
+            pool = [pair for pair in pending if pair[1]["timespan"] == "D"] or pending
+            index = state["offset"]
+            state["offset"] = index % len(pool) + 1
+        key, item = pool[index % len(pool)]
         state["next_attempt"] = (now + timedelta(seconds=60)).isoformat()
         end_time = item["end_time"]
         if item["timespan"] != "D":
@@ -103,14 +148,27 @@ class WebullHistoryCollector:
                 self.report(state, now)
                 return {"symbol": item["symbol"], "timespan": item["timespan"], "status": item["status"],
                         "oldest": item.get("oldest"), "bars": item["bars"]}
-        if sum(path.stat().st_size for path in (self.root / "bars").glob("**/*.json")) >= 512 * 1024 * 1024:
+        total = m1_bytes = 0
+        for path in (self.root / "bars").glob("*/*.json"):
+            size = path.stat().st_size
+            total += size
+            if path.parent.name.endswith("-M1"):
+                m1_bytes += size
+        remaining = BAR_BUDGET - total
+        if item["timespan"] == "M1":
+            remaining = min(remaining - BASE_BAR_HEADROOM, M1_BUDGET - m1_bytes)
+        if remaining <= 0:
             item["status"] = "storage_budget_reached"
+            item["reason"] = ("M1 sub-budget or reserved D/M5 headroom reached" if item["timespan"] == "M1"
+                              else "Raw-bar storage budget reached")
             write_json(self.state_path, state)
             self.report(state, now)
             return {"status": "storage_budget_reached", "symbol": item["symbol"]}
         try:
             options = {"end_time": end_time}
-            if item["timespan"] != "D":
+            if item["timespan"] == "M1":
+                options.update(trading_sessions=["RTH"])
+            elif item["timespan"] != "D":
                 options.update(trading_sessions=["PRE", "RTH", "ATH", "OVN"])
             response = self.get_bars([item["symbol"]], US_STOCK_CATEGORY, item["timespan"], count=1200,
                                      real_time_required=False, **options)
@@ -118,6 +176,9 @@ class WebullHistoryCollector:
             if status in (401, 403):
                 item["status"] = "permission_blocked"
                 item["reason"] = "Webull API permission/subscription required; no subscription purchased"
+            elif status == 417:
+                item["status"] = "symbol_or_query_unavailable"
+                item["reason"] = "Webull rejected the symbol or historical query; no guessed data used"
             elif status == 429:
                 item["status"] = "rate_limited"
                 state["next_attempt"] = (now + timedelta(minutes=5)).isoformat()
@@ -126,7 +187,7 @@ class WebullHistoryCollector:
                 item["reason"] = f"HTTP {status}"
                 state["next_attempt"] = (now + timedelta(minutes=5)).isoformat()
             else:
-                self._accept_page(key, item, response.json(), end_time, now)
+                self._accept_page(key, item, response.json(), end_time, now, remaining)
         except Exception as error:
             status = str(getattr(error, "http_status", getattr(error, "status_code", "")))
             if item["timespan"] != "D" and "end_time cannot be earlier than 180 days ago for minute-level timespan" in str(error).lower():
@@ -164,8 +225,43 @@ class WebullHistoryCollector:
         except (KeyError, TypeError, ValueError):
             return timedelta.max
 
-    def _accept_page(self, key: str, item: dict[str, Any], payload: Any, end_time: int, now: datetime) -> None:
+    def _accept_page(self, key: str, item: dict[str, Any], payload: Any, end_time: int, now: datetime, remaining: int) -> None:
         target_status = "five_year_target_reached" if item["timespan"] == "D" else "retention_limit_reached"
+        if item["timespan"] == "M1":
+            # This is a single-symbol request. Do not relabel another series, silently
+            # invent missing volume, or progress an incomplete provider response.
+            series = payload.get("result", payload.get("data")) if isinstance(payload, dict) else payload
+            def matches(row: dict) -> bool:
+                return (("symbol" not in row or normalize_symbol(row["symbol"]) == item["symbol"])
+                        and ("timespan" not in row or str(row["timespan"]).upper() == "M1")
+                        and row.get("partial") is not True and row.get("complete") is not False)
+            if (not isinstance(series, list) or (isinstance(payload, dict) and not matches(payload))
+                    or any(not isinstance(group, dict) or not matches(group)
+                           or not isinstance(group.get("result", group.get("data")), list) for group in series)):
+                item.update(status="retry", reason="M1 response incomplete or series identity inconsistent")
+                return
+            rows = [row for group in series for row in group.get("result", group.get("data")) if isinstance(row, dict)]
+            if any(not matches(row) for row in rows):
+                item.update(status="retry", reason="M1 bar identity inconsistent with requested series")
+                return
+            if len(rows) > 1200:
+                item.update(status="retry", reason="M1 provider page exceeds requested count")
+                return
+            # bars_from_response normally defaults a blank/invalid volume to zero.
+            valid = []
+            for row in rows:
+                try:
+                    if any(isinstance(row[k], bool) or not math.isfinite(float(row[k]))
+                           for k in ("open", "high", "low", "close", "volume")):
+                        raise ValueError
+                except (KeyError, ValueError, TypeError, OverflowError):
+                    item["skipped_bars"] = item.get("skipped_bars", 0) + 1
+                else:
+                    valid.append(row)
+            if rows and not valid:
+                item.update(status="no_progress", reason="No usable M1 provider rows")
+                return
+            payload = [{"result": valid}]
         bars = bars_from_response(payload)
         if not bars:
             item["status"] = "exhausted"
@@ -175,7 +271,8 @@ class WebullHistoryCollector:
         skipped = 0
         for bar in bars:
             timestamp = market_time(bar.time)
-            if (timestamp is None or any(not math.isfinite(value) or value <= 0 for value in (bar.open, bar.high, bar.low, bar.close))
+            if (timestamp is None or (item["timespan"] == "M1" and (timestamp.second or timestamp.microsecond))
+                    or any(not math.isfinite(value) or value <= 0 for value in (bar.open, bar.high, bar.low, bar.close))
                     or not math.isfinite(bar.volume) or bar.volume < 0
                     or not bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high):
                 # One malformed bar is dropped (never repaired); rejecting the page would re-request it forever.
@@ -183,8 +280,12 @@ class WebullHistoryCollector:
                 continue
             milliseconds = int(timestamp.timestamp() * 1000)
             if item["start_time"] <= milliseconds <= end_time and timestamp <= now:
-                unique[milliseconds] = {"symbol": item["symbol"], "timespan": item["timespan"], "time": timestamp.isoformat(),
-                                        "open": bar.open, "high": bar.high, "low": bar.low, "close": bar.close, "volume": bar.volume}
+                row = {"symbol": item["symbol"], "timespan": item["timespan"], "time": timestamp.isoformat(),
+                       "open": bar.open, "high": bar.high, "low": bar.low, "close": bar.close, "volume": bar.volume}
+                if item["timespan"] == "M1" and milliseconds in unique and row != unique[milliseconds]:
+                    item.update(status="retry", reason="Conflicting OHLCV at the same M1 provider timestamp")
+                    return
+                unique[milliseconds] = row
         if skipped:
             item["skipped_bars"] = item.get("skipped_bars", 0) + skipped
         if not unique:
@@ -210,9 +311,16 @@ class WebullHistoryCollector:
         directory = self.root / "bars" / key
         path = directory / f"{end_time}.json"
         existed = path.exists()
-        write_json(path, {"source": "Webull OpenAPI", "retrieved_at": now.isoformat(), "end_time": end_time, "bars": page,
-                          "adjustment": "forward-adjusted" if item["timespan"] == "D" else "unadjusted",
-                          "has_historical_bid_ask": False, "has_historical_orderflow": False}, compact=True)
+        payload = {"source": "Webull OpenAPI", "retrieved_at": now.isoformat(), "end_time": end_time, "bars": page,
+                   "adjustment": "forward-adjusted" if item["timespan"] == "D" else "unadjusted",
+                   "has_historical_bid_ask": False, "has_historical_orderflow": False}
+        if item["timespan"] == "M1":
+            payload.update(symbol=item["symbol"], timespan="M1", trading_sessions=["RTH"])
+        page_size = len(json.dumps(payload, separators=(",", ":"), allow_nan=False).encode()) + len(os.linesep)
+        if page_size > remaining + (path.stat().st_size if existed else 0):
+            item.update(status="storage_budget_reached", reason="Entire real page would exceed the raw-bar budget")
+            return
+        write_json(path, payload, compact=True)
         if not existed:
             item["pages"] += 1
             item["bars"] += len(page)
@@ -227,6 +335,8 @@ class WebullHistoryCollector:
     def report(self, state: dict[str, Any], now: datetime) -> None:
         write_json(self.root / "coverage.json", {
             "source": "Webull OpenAPI", "checked_at": now.isoformat(), "collection": state["symbols"],
+            "m1_admission": state.get("m1_admission"), "max_keys": MAX_COLLECTION_KEYS, "max_m1_keys": MAX_M1_KEYS,
+            "raw_bar_budget_bytes": BAR_BUDGET, "m1_sub_budget_bytes": M1_BUDGET, "base_bar_headroom_bytes": BASE_BAR_HEADROOM,
             "historical_prices_only": True, "promotion_eligible": False,
             "missing": ["historical bid/ask and depth", "point-in-time confirmations and news", "historical orderflow",
                         "point-in-time delisted universe", "historical short borrow", "verified corporate actions"],
@@ -253,6 +363,7 @@ class WebullHistoryResearch:
     def __init__(self, root: Path, get_bars: Callable, data_client: Any = None) -> None:
         self.minute = WebullHistoryCollector(root, get_bars, timespan="M5")
         self.daily = WebullHistoryCollector(root, get_bars, timespan="D")
+        self.m1 = WebullHistoryCollector(root, get_bars, timespan="M1")
         self.seeded_at: datetime | None = None
         self.input_collector = None
         if data_client is not None:
@@ -285,8 +396,22 @@ class WebullHistoryResearch:
         now = loop._now()
         if self.seeded_at is None or now - self.seeded_at >= timedelta(minutes=5):
             symbols = self.research_symbols(loop)
-            self.minute.seed(symbols, now, strict=False)
-            self.daily.seed(symbols, now, strict=False)
+            known = read_json(self.daily.state_path, {"symbols": {}})["symbols"]
+            slots = MAX_COLLECTION_KEYS - MAX_M1_KEYS - sum(v["timespan"] != "M1" for v in known.values())
+            paired = []
+            for symbol in symbols:
+                cost = sum(f"{symbol}-{span}" not in known for span in ("D", "M5"))
+                if cost <= slots:
+                    paired.append(symbol)
+                    slots -= cost
+            self.minute.seed(paired, now, strict=False)
+            self.daily.seed(paired, now, strict=False)
+            # Also bootstrap from an existing daily archive when the market is closed and
+            # discovery is empty. A symbol without daily rows cannot enter the lab's roster.
+            daily = [v["symbol"] for v in known.values() if v["timespan"] == "D" and v["bars"]
+                     and (latest := market_time(v.get("newest"))) is not None
+                     and latest.timestamp() * 1000 >= _history_start(now, "M1")]
+            self.m1.seed(list(dict.fromkeys([s for s in symbols if s in daily] + daily)), now, strict=False)
             if self.input_collector is not None:
                 self.input_collector.seed(symbols)
             self.seeded_at = now
@@ -310,7 +435,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Read-only Webull historical bar collection; no trading or data purchases")
     parser.add_argument("--root", default="research/webull")
     parser.add_argument("--symbols", required=True, help="Comma-separated explicit tickers")
-    parser.add_argument("--timespan", choices=("M5", "D"), default="M5")
+    parser.add_argument("--timespan", choices=("M1", "M5", "D"), default="M5")
     parser.add_argument("--requests", type=int, default=1)
     parser.add_argument("--retry-blocked", action="store_true")
     args = parser.parse_args()
@@ -326,7 +451,8 @@ def main() -> None:
     if args.retry_blocked:
         collector.retry_blocked()
     for _ in range(args.requests):
-        result = collector.tick(datetime.now(timezone.utc))
+        result = collector.tick(datetime.now(timezone.utc), only_keys={f"{s.strip().upper()}-{args.timespan}"
+                                                                      for s in args.symbols.split(",")})
         print(result)
         if result["status"] in ("cooldown", "idle", "permission_blocked", "rate_limited", "retry", "symbol_or_query_unavailable", "storage_budget_reached"):
             break

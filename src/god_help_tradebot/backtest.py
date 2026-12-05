@@ -11,8 +11,9 @@ Timeline input is JSON:
       "time": "2026-10-07T04:45:00-04:00",
       "snapshots": [ {MarketSnapshot fields...} ],
       "quotes": [ {"symbol": "ABC", "bid": 1.0, "ask": 1.01, "last": 1.0,
-                   "bid_volume": 50, "ask_volume": 100} ],
-      "confirmations": {"ABC": {"bullish": {"passed": true, "score": 0.8, "signals_present": 3}}}
+                   "bid_volume": 50, "ask_volume": 100, "asof": "2026-10-07T04:45:00-04:00"} ],
+      "confirmations": {"ABC": {"bullish": {"passed": true, "score": 0.8, "signals_present": 3,
+                                           "asof": "2026-10-07T04:45:00-04:00"}}}
     }
   ]
 }
@@ -31,6 +32,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Iterable
 
 from .config import BotConfig, regular_session_strategy
+from .execution_evidence import align_observations, executable, fresh, observed_borrow, observed_quote, source_time
 from .monitor import LoopSummary, MonitorLoop
 from .paper import OrderSide, OrderStatus, OrderType, PaperOrder, PaperBroker, Position, Quote
 from .screen import MarketSnapshot, ProfiledCandidate
@@ -96,6 +98,7 @@ def _quote_from(data: dict[str, Any]) -> Quote:
         Decimal(str(data["last"])),
         Decimal(str(data["bid_volume"])) if data.get("bid_volume") is not None else None,
         Decimal(str(data["ask_volume"])) if data.get("ask_volume") is not None else None,
+        asof=source_time(data.get("asof")),
     )
     if not all(value.is_finite() and value > 0 for value in (quote.bid, quote.ask, quote.last)) or quote.ask < quote.bid:
         raise ValueError(f"invalid observed quote for {quote.symbol}")
@@ -122,28 +125,48 @@ def load_timeline(path: str | Path) -> list[dict[str, Any]]:
 
 
 def merge_observations(steps: Iterable[dict[str, Any]], *, now: datetime | None = None) -> list[dict[str, Any]]:
-    """Unite simultaneous book, discovery and confirmation records; never forward-fill."""
+    """Unite simultaneous records and align still-fresh observed depth/borrow to later polls."""
     grouped: dict[datetime, dict[str, Any]] = {}
     for step in steps:
         stamp = datetime.fromisoformat(str(step["time"]))
         if stamp.tzinfo is None or (now is not None and stamp > now):
             raise ValueError("naive or future historical timestamp")
         merged = grouped.setdefault(stamp, {"time": stamp.isoformat(), "snapshots": [], "quotes": [],
-                                            "confirmations": {}, "shortable": {}, "overnight": {},
+                                            "confirmations": {}, "shortable": {}, "borrow": {}, "overnight": {},
                                             "corporate_actions": [], "halted": []})
         for name in ("snapshots", "quotes"):
             by_symbol = {item["symbol"]: item for item in merged[name]}
-            by_symbol.update({item["symbol"]: item for item in step.get(name, [])})
+            for item in step.get(name, []):
+                symbol = item["symbol"]
+                previous = by_symbol.get(symbol)
+                if previous is not None and previous != item:
+                    if name != "quotes":
+                        raise ValueError(f"conflicting snapshots for {symbol} at {stamp}")
+                    old, new = observed_quote(previous, stamp), observed_quote(item, stamp)
+                    if old is not None and new is not None:
+                        if old.asof == new.asof and old != new:
+                            raise ValueError(f"conflicting observed depth for {symbol} at {stamp}")
+                        if old.asof > new.asof:
+                            continue
+                    elif old is not None:
+                        continue
+                by_symbol[symbol] = item
             merged[name] = list(by_symbol.values())
         for symbol, reports in step.get("confirmations", {}).items():
             merged["confirmations"].setdefault(symbol, {}).update(reports)
         merged["shortable"].update(step.get("shortable", {}))
+        for symbol, row in step.get("borrow", {}).items():
+            if symbol in merged["borrow"] and merged["borrow"][symbol] != row:
+                raise ValueError(f"conflicting borrow observations for {symbol} at {stamp}")
+            merged["borrow"][symbol] = row
         merged["overnight"].update(step.get("overnight", {}))
         merged["halted"] = sorted(set(merged["halted"]) | set(step.get("halted", [])))
         for action in step.get("corporate_actions", []):
             if action not in merged["corporate_actions"]:
                 merged["corporate_actions"].append(action)
-    return [grouped[stamp] for stamp in sorted(grouped)]
+    ordered = [grouped[stamp] for stamp in sorted(grouped)]
+    align_observations(ordered)
+    return ordered
 
 
 def _tally(trades: Iterable[dict[str, Any]], result: BacktestResult) -> BacktestResult:
@@ -241,6 +264,7 @@ class _ReplayBroker(PaperBroker):
         super().__init__(starting_cash)
         self._now: datetime | None = None
         self._expirations: dict[int, datetime] = {}
+        self.quote_times: dict[str, datetime] = {}
 
     @property
     def now(self) -> datetime:
@@ -289,6 +313,17 @@ class _ReplayBroker(PaperBroker):
             return None
         return super()._fill_price(order, quote)
 
+    def get_latest_quote(self, symbol: str) -> Quote | None:
+        return super().get_latest_quote(symbol) if fresh(self.quote_times.get(symbol.upper()), self.now, 30) else None
+
+    def process_quote(self, quote: Quote) -> list[PaperOrder]:
+        # In the legacy paper study the timeline clock is the observation clock.
+        when = quote.asof if quote.asof is not None else self.now
+        if not fresh(source_time(when), self.now, 30):
+            return []
+        self.quote_times[quote.symbol.upper()] = when
+        return super().process_quote(quote)
+
     def get_buying_power(self) -> Decimal:
         short_commitment = sum((abs(position.quantity) * position.average_price * 2
                                 for position in self.positions.values() if position.quantity < 0), Decimal("0"))
@@ -301,16 +336,16 @@ class ResearchBroker(_ReplayBroker):
         self.stress = stress
         self.shortable: set[str] = set()
         self.halted: set[str] = set()
-        self.quote_times: dict[str, datetime] = {}
+        self._processed_books: dict[str, datetime] = {}
         self.costs = Decimal("0")
         self.order_attempts = 0
         self.fill_events = 0
         self.outage = False
         self._entry_cutoffs: dict[int, datetime] = {}
+        self._submitted_at: dict[int, datetime] = {}
 
     def get_latest_quote(self, symbol: str) -> Quote | None:
-        when = self.quote_times.get(symbol)
-        if self.outage or when is None or (self.now - when).total_seconds() > 30:
+        if self.outage or symbol in self.halted:
             return None
         return super().get_latest_quote(symbol)
 
@@ -334,6 +369,7 @@ class ResearchBroker(_ReplayBroker):
         if self.stress.reject_every and self.order_attempts % self.stress.reject_every == 0:
             raise RuntimeError("OPENAPI_SIM_REJECTION: modeled rejection")
         order = super().submit_order(symbol, side, quantity, order_type, trading_session=trading_session, **kwargs)
+        self._submitted_at[order.order_id] = self.now
         position = self.get_position(symbol)
         entry = side is OrderSide.SHORT or (side is OrderSide.BUY and (not position or position.quantity >= 0))
         if entry and order_window_open(self.now):
@@ -350,8 +386,15 @@ class ResearchBroker(_ReplayBroker):
                 if self.now >= cutoff:
                     self.cancel_order(order_id)
                     del self._entry_cutoffs[order_id]
+        if not executable(quote, self.now):
+            self.quote_times.pop(quote.symbol, None)
+            return []
+        assert quote.asof is not None
+        previous = self._processed_books.get(quote.symbol)
+        if previous is not None and quote.asof <= previous:
+            return []  # a cached book isn't another opportunity to fill at the same depth
         self.last_quotes[quote.symbol] = quote
-        self.quote_times[quote.symbol] = self.now
+        self._processed_books[quote.symbol] = self.quote_times[quote.symbol] = quote.asof
         session = equity_order_session(self.now)
         if quote.symbol in self.halted or session == "CLOSED":
             return []
@@ -361,8 +404,15 @@ class ResearchBroker(_ReplayBroker):
         if order_window_open(self.now):
             partial *= self.stress.entry_partial_fraction
         filled = []
+        assert quote.ask_volume is not None and quote.bid_volume is not None
+        depth_left = {True: int(quote.ask_volume), False: int(quote.bid_volume)}
         for order in list(self.orders.values()):
             if order.status is not OrderStatus.OPEN or order.symbol != quote.symbol:
+                continue
+            if quote.asof < self._submitted_at[order.order_id]:
+                continue
+            if order.side is OrderSide.SHORT and (order.symbol not in self.shortable or self.stress.disable_borrow):
+                self.cancel_order(order.order_id)
                 continue
             price = self._fill_price(order, quote)
             if price is None:
@@ -372,10 +422,10 @@ class ResearchBroker(_ReplayBroker):
             if order.limit_price is not None and ((order.side is OrderSide.BUY and price > order.limit_price) or (order.side is not OrderSide.BUY and price < order.limit_price)):
                 continue
             remaining = order.quantity - order.filled_quantity
-            depth = quote.ask_volume if order.side is OrderSide.BUY else quote.bid_volume
-            if depth is None or not depth.is_finite() or depth < 1:
+            buy = order.side is OrderSide.BUY
+            if not depth_left[buy]:
                 continue
-            quantity = min(remaining, max(1, int(remaining * partial)), int(depth))
+            quantity = min(remaining, max(1, int(remaining * partial)), depth_left[buy])
             fee_per_share = Decimal(str(self.stress.fee_per_share))
             position = self.get_position(quote.symbol)
             if order.side is OrderSide.SHORT or (order.side is OrderSide.BUY and (not position or position.quantity >= 0)):
@@ -385,6 +435,7 @@ class ResearchBroker(_ReplayBroker):
                     self.cancel_order(order.order_id)
             if quantity < 1:
                 continue
+            depth_left[buy] -= quantity
             clone = replace(order, quantity=quantity, filled_quantity=0, status=OrderStatus.OPEN)
             self._apply_fill(clone, price)
             notional = (order.fill_price or Decimal("0")) * order.filled_quantity + price * quantity
@@ -459,9 +510,9 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
         valid = (isinstance(record, dict) and type(record.get("passed")) is bool
                  and type(record.get("signals_present")) is int and record["signals_present"] >= 0
                  and type(record.get("score")) in (float, int) and math.isfinite(record["score"]))
-        if valid and "asof" in record:
-            stamp = datetime.fromisoformat(record["asof"])
-            valid = stamp.tzinfo is not None and stamp <= broker.now
+        if valid:
+            stamp = source_time(record.get("asof"))
+            valid = stamp is not None and stamp <= broker.now
         if not valid:
             missing += 1
             if loop._tape_check:
@@ -490,7 +541,7 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
             broker.costs += cost
             previous_day = when.date()
         current_signals = step.get("confirmations", {})
-        broker.shortable = {symbol for symbol, allowed in step.get("shortable", {}).items() if allowed is True}
+        broker.shortable = {symbol for symbol, row in step.get("borrow", {}).items() if observed_borrow(row, when) is True}
         # Eligibility is an instrument attribute: keep it across steps that only carry held-position quotes.
         overnight_known.update({str(symbol).upper(): allowed is True for symbol, allowed in step.get("overnight", {}).items()})
         broker.overnight_symbols = {symbol for symbol, allowed in overnight_known.items() if allowed}
@@ -532,12 +583,16 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
         if order_window_open(when):
             spread_multiplier *= Decimal(str(stress.entry_spread_multiplier))
         for raw in step.get("quotes", []):
-            quote = _quote_from(raw)
+            quote = observed_quote(raw, when)
+            if quote is None:
+                broker.quote_times.pop(raw.get("symbol"), None)
+                continue
             midpoint = (quote.bid + quote.ask) / 2
             width = (quote.ask - quote.bid) * spread_multiplier / 2
             quote = replace(quote, bid=max(Decimal("0.0001"), midpoint - width), ask=midpoint + width)
-            quotes.append(quote)
             broker.process_quote(quote)
+            if (latest := broker.get_latest_quote(quote.symbol)) is not None:
+                quotes.append(latest)
         quote_map = {quote.symbol: quote for quote in quotes}
         snapshots = [replace(snapshot, bid=float(quote_map[snapshot.symbol].bid), ask=float(quote_map[snapshot.symbol].ask))
                      for snapshot in (_snapshot_from(raw) for raw in step.get("snapshots", []))

@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from enum import Enum
 
@@ -35,6 +36,8 @@ class Quote:
     extended_price: Decimal | None = None
     extended_change_ratio: Decimal | None = None
     extended_volume: Decimal | None = None
+    asof: datetime | None = None
+    reference_price_basis: str = "observed_trade"
 
 
 @dataclass

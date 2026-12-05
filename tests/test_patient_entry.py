@@ -12,21 +12,21 @@ from god_help_tradebot.broker import WebullSandboxBroker, _quote_from_snapshot
 from god_help_tradebot.monitor import LoopSummary
 
 
-def test_webull_entry_allows_missing_depth_but_keeps_price_validation() -> None:
+def test_webull_entry_requires_positive_depth_and_valid_prices() -> None:
     record = {"symbol": "TEST_SYMBOL", "price": "0.25", "bid": "0.249", "ask": "0.25"}
     broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
-    broker.get_latest_quote = lambda symbol: _quote_from_snapshot(record)
+    broker.get_execution_quote = lambda symbol: _quote_from_snapshot(record)
     loop = MonitorLoop(broker, now_provider=_open_now)
     summary = LoopSummary()
 
-    assert loop._spread_ok_at_entry("TEST_SYMBOL", summary)
-    assert loop._entry_quote.bid_volume is None
+    assert not loop._spread_ok_at_entry("TEST_SYMBOL", summary)
+    assert loop._entry_quote is None
 
     record.update(bid_volume="100", ask_volume="200")
     assert loop._spread_ok_at_entry("TEST_SYMBOL", summary)
     assert loop._entry_quote.bid_volume == Decimal("100")
     record["bid_volume"] = "0"
-    assert loop._spread_ok_at_entry("TEST_SYMBOL", summary)
+    assert not loop._spread_ok_at_entry("TEST_SYMBOL", summary)
 
     record["bid"] = "0"
     assert not loop._spread_ok_at_entry("TEST_SYMBOL", summary)
