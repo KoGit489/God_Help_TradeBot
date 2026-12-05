@@ -2,7 +2,7 @@
 
 `run_bot` wires the sandbox adapter to the monitoring loop with all research
 layers on by default, persists exit plans to disk, and logs to a rotating file.
-The daily strategy also keeps four review logs beside it (win rate, peak study,
+The daily strategy also keeps three review logs beside it (win rate,
 Top Gainer/Loser list, Top 3 list); the research worker adds `strategy_lab.log`.
 Ctrl+C stops the loop gracefully. Live mode remains locked off.
 """
@@ -34,23 +34,18 @@ LOG_FILE = Path("bot.log")
 # `strategy_lab.log` lives in the same directory but is written only by the worker process.
 REVIEW_LOGS = {
     "win": "win_rate.log",
-    "peak": "peak_study.log",
     "top_mover": "top_mover.log",
     "top3": "top3_mover.log",
 }
 WIN_RATE_EVENTS = frozenset({"trade_completed", "fallback_trade_completed", "loss_refinement",
                              "trade_performance_review", "fallback_performance_review"})
-PEAK_EVENTS = frozenset({"peak_watch", "peak_window_missed", "peak_review_wait", "peak_bar_extremes",
-                         "main_peak_result", "main_peak_review", "main_peak_investigation"})
 FAST_POLL_SECONDS = 5.0
 
 
 def review_channel(kind: str, detail: str = "") -> str | None:
     """The review log an event belongs to, or None when it belongs to the main log only."""
-    if kind in WIN_RATE_EVENTS:
+    if kind in WIN_RATE_EVENTS or kind == "historical_trade_carried":
         return "win"
-    if kind in PEAK_EVENTS or (kind == "exit_triggered" and detail.startswith("peak_exit_order")):
-        return "peak"
     if kind.startswith("top3_mover_"):
         return "top3"
     if kind.startswith("top_mover_"):
@@ -205,16 +200,16 @@ def run_bot(
         logger.info("stopping during startup account verification")
         return LoopSummary()
     if config.daily_peak_mode and performance_store is None:
-        raise RuntimeError("daily peak mode requires the persistent execution and review ledger")
+        raise RuntimeError("regular-session mode requires the persistent execution and review ledger")
     review_loggers = {}
     if config.daily_peak_mode:
         review_loggers = _review_loggers(log_file)
         logger.warning(
-            "[daily_peak_mode] sandbox only; the pre-open scan starts %s minutes before the open; orders run from the open until "
+            "[regular_session_mode] sandbox only; the pre-open scan starts %s minutes before the open; orders run from the open until "
             "the closing minute (holidays and early closes come from the exchange calendar); main = strongest read, bullish buys / "
-            "bearish shorts, full available buying power, broker-held CORE 10%% stop, signal-driven peak exit, closing-minute exit "
-            "if neither fires; fallback = loosest weakest read traded inverse %s minutes after the open when main found nothing, "
-            "no stop, no target, closing-minute exit; peaks and fills are not guaranteed",
+            "bearish shorts, full available buying power; fallback = loosest weakest read traded inverse %s minutes after the open "
+            "when main found nothing; BOTH tiers have a broker-held CORE 10%% stop, no profit target, and a closing-minute exit "
+            "(normally 15:59 ET); execution time and stop fill prices are not guaranteed",
             config.scan_lead_minutes, config.fallback_after_minutes)
         logger.info("[review_logs] %s in %s; the research worker writes strategy_lab.log there",
                     ", ".join(REVIEW_LOGS.values()), Path(log_file).resolve().parent)
@@ -235,21 +230,35 @@ def run_bot(
     )
     if config.daily_peak_mode:
         daily = performance_store.data["daily_reviews"]
-        logger.info("[fallback_policy] enabled=%s inverse=%s starts=%sm after the open; no stop, no target; closing-minute exit; "
+        logger.info("[fallback_policy] enabled=%s inverse=%s starts=%sm after the open; broker-held 10%% stop, no target; closing-minute exit; "
                     "floors volume>=%s spread<=%.1f%% (persistent tightening %s/4); shorts_enabled=%s main_checks_per_poll=%s",
                     loop.config.allow_fallback, loop.config.paradox_fallback, loop.config.fallback_after_minutes,
                     FALLBACK_MIN_VOLUME, loop.config.fallback_max_spread_percent, performance_store.fallback_tightening_level,
                     loop.allow_shorts, loop.config.max_confirmations_per_cycle)
-        logger.info("[daily_reviews_ready] strategy=%s epoch=%s new_completed=%s main_graded=%s peak_level=%s/4",
+        logger.info("[daily_reviews_ready] strategy=%s epoch=%s new_completed=%s historical_carried=%s",
                     daily["strategy"],
                     daily["started_at"], len(performance_store.data["trades"]) - daily["trade_offset"],
-                    sum(result["strategy"] == "main" for result in daily["peak_results"].values()),
-                    performance_store.peak_tightening_level("main"))
+                    len(daily["carried_trade_ids"]))
         movers = performance_store.ensure_top_movers(loop._now())
         logger.info("[top_mover_ready] list_level=%s/4 top3_level=%s/4 graded=%s pending=%s research_floor=%s target=4/5 (persistent)",
                     performance_store.top_mover_level("list"), performance_store.top_mover_level("top3"),
                     sum(result["status"] == "graded" for result in movers["results"].values()),
                     len(performance_store.top_mover_pending()), movers["research_floor"])
+        carried = set(daily["carried_trade_ids"])
+        for trade in performance_store.review_trades():
+            if trade["trade_id"] in carried:
+                events = [
+                    LoopEvent("historical_trade_carried", trade["symbol"],
+                              f"P&L ${trade['realized_pnl_usd']} [{trade['outcome']}]; actual exit "
+                              f"{trade.get('last_exit_fill_at', trade['closed_at'])}; historical carry, not a new-policy replay"),
+                    LoopEvent("top_mover_historical_carried", trade["symbol"], "historical list hit #22; actual record retained"),
+                    LoopEvent("top3_mover_historical_carried", trade["symbol"], "historical Top-3 miss (#22); actual record retained"),
+                ]
+                _log_events(logger, LoopSummary(events=events), 0, review_loggers)
+        if not carried and any(archive.get("daily_reviews", {}).get("strategy") == "regular-v1"
+                               for archive in performance_store.data["review_archives"] if archive.get("daily_reviews")):
+            logger.warning("[historical_carry_unavailable] no matching recorded HIHO win with verified #22 placement; "
+                           "all history archived unchanged, no result invented")
 
     stop_requested = {"flag": False}
     research_worker = None

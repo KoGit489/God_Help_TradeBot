@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .backtest import ExecutionStress, _snapshot_from, load_timeline, merge_observations, run_research_backtest
-from .config import LAB_BOUNDS, LAB_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
+from .config import LEGACY_PEAK_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .execution_evidence import observed_borrow, observed_quote, source_time
 from .schedule import EASTERN, order_window_open
 
@@ -20,7 +20,7 @@ from .schedule import EASTERN, order_window_open
 BOUNDS = {"max_limit_slippage_percent": (0.1, 0.5), "entry_chase_polls": (1, 4), "exit_chase_polls": (1, 4)}
 LAB_FINDINGS_VERSION = 1
 MINIMUMS = {"training": 100, "validation": 50, "holdout": 30, "shadow": 30}
-EXECUTION_RULES = "regular-0925-scan-0930-open-main-fallback-core-native-stop10-peak-close-flatten-verified-book-v7"
+EXECUTION_RULES = "regular-close-v2-both-core-native-stop10-close-minus-one-minute-verified-book-v8"
 # Every promotion must survive each scenario, including thin books while entries are open.
 STRESS_SCENARIOS = (
     ExecutionStress(spread_multiplier=2, slippage_bps=10),
@@ -56,7 +56,7 @@ def valid_parameters(parameters: Any) -> bool:
 
 
 def fixed_fingerprint(config: BotConfig) -> str:
-    fixed = {key: value for key, value in asdict(config).items() if key not in BOUNDS and key not in LAB_PARAMETERS}
+    fixed = {key: value for key, value in asdict(config).items() if key not in BOUNDS and key not in LEGACY_PEAK_PARAMETERS}
     fixed["execution_rules"] = EXECUTION_RULES
     return hashlib.sha256(json.dumps(fixed, sort_keys=True).encode()).hexdigest()
 
@@ -472,17 +472,12 @@ class ResearchWorker:
 
 
 def lab_parameters(findings: Any) -> dict[str, float] | None:
-    """The strategy lab's published parameters, or None unless the whole file is current and well formed."""
+    """The fixed-strategy bar lab is advisory; reject every attempted parameter publication."""
     if not (isinstance(findings, dict) and findings.get("version") == LAB_FINDINGS_VERSION
             and findings.get("strategy_epoch") == STRATEGY_EPOCH and isinstance(findings.get("parameters"), dict)):
         return None
     parameters = findings["parameters"]
-    if not set(parameters) <= set(LAB_PARAMETERS):
-        return None
-    for key, value in parameters.items():
-        if type(value) not in (int, float) or not math.isfinite(value) or not LAB_BOUNDS[key][0] <= value <= LAB_BOUNDS[key][1]:
-            return None
-    return {key: float(value) for key, value in parameters.items()}
+    return {} if not parameters else None
 
 
 class ExecutionController:
@@ -493,11 +488,7 @@ class ExecutionController:
         self._lab_report_at: str | None = None
 
     def sync_lab_findings(self, loop: Any, summary: Any = None, *, force: bool = False) -> None:
-        """Adopt parameters the strategy lab published (its own gates already passed), only while flat.
-
-        `force` (startup) skips the throttle and the flat check, because nothing has traded yet. A missing,
-        stale or malformed findings file changes nothing, so the configured value always remains the fallback.
-        """
+        """Report a current advisory lab run without changing the live strategy."""
         import time
 
         from .monitor import LoopEvent
@@ -518,19 +509,6 @@ class ExecutionController:
         if summary is not None and generated != self._lab_report_at:
             self._lab_report_at = generated
             events.append(LoopEvent("strategy_lab_report", "account", str(findings.get("summary") or f"strategy lab ran at {generated}")))
-        changed = {key: value for key, value in parameters.items() if getattr(loop._base_config, key) != value}
-        flat = not (loop.exit_plans or loop._pending_limit or loop._pending_exits or ledger.data.get("active")
-                    or ledger.data.get("orders") or ledger.data.get("allocation"))
-        if changed and (force or flat):
-            before = {key: getattr(loop._base_config, key) for key in changed}
-            loop._base_config = replace(loop._base_config, **changed)
-            loop.config = ledger.effective_config(loop._base_config)
-            evidence = findings.get("evidence") if isinstance(findings.get("evidence"), dict) else {}
-            events.append(LoopEvent(
-                "strategy_lab_applied", "account",
-                "applied while flat: " + ", ".join(f"{key} {before[key]:.2f}% -> {value:.2f}%" for key, value in changed.items())
-                + f"; validation hit rate {evidence.get('previous_valid_hit_rate')}% -> {evidence.get('valid_hit_rate')}% "
-                  f"over {evidence.get('samples')} samples on {evidence.get('days')} days"))
         if summary is not None:
             summary.events.extend(events)
 
@@ -573,8 +551,9 @@ class ExecutionController:
         self._restore_refinements(loop)
         try:
             self.sync_lab_findings(loop, force=True)
-        except (OSError, ValueError):
-            pass  # advisory file; an unreadable one leaves the configured values in force
+        except (OSError, ValueError) as error:
+            import logging
+            logging.getLogger(__name__).warning("[strategy_lab_unavailable] %s", type(error).__name__)
 
     def _restore_refinements(self, loop: Any) -> None:
         refinements = loop.performance_store.data["execution_refinements"]

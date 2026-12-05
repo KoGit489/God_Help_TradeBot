@@ -623,16 +623,16 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
         closed_equity *= 1 + net / float(trade["entry_notional"])
         closed_peak = max(closed_peak, closed_equity)
         closed_drawdown = max(closed_drawdown, (closed_peak - closed_equity) / closed_peak)
-    # A fallback trade is designed to ride to the closing minute, so only main trades have a peak/stop window to miss.
-    attempts = [trade for trade in ledger.data["trades"] + list(ledger.data["active"].values()) if not trade.get("fallback")]
+    # Both tiers may stop early or fill during the closing minute; the bell is the deadline.
+    attempts = ledger.data["trades"] + list(ledger.data["active"].values())
     on_time = 0
     missed = 0
     for trade in attempts:
         session = get_trading_session(datetime.fromisoformat(trade["opened_at"]).astimezone(EASTERN).date())
         completed_at = trade.get("last_exit_fill_at") if trade["exit_quantity"] == trade["entry_quantity"] else None
-        timely = session is not None and completed_at is not None and datetime.fromisoformat(completed_at) < session.exit_time
+        timely = session is not None and completed_at is not None and datetime.fromisoformat(completed_at) < session.market_close
         on_time += int(timely)
-        missed += int(not timely and session is not None and broker.now >= session.exit_time)
+        missed += int(not timely and session is not None and broker.now >= session.market_close)
     return {"trades": len(ledger.data["trades"]), "net_pnl": float(gross - broker.costs + income), "drawdown": float(drawdown),
             "on_time_exit_rate": on_time / len(attempts) if attempts else 0.0, "missed_exit_windows": missed,
             "closed_drawdown": closed_drawdown,

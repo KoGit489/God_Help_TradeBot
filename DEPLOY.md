@@ -35,7 +35,7 @@ promise that the full order will fill at the displayed price.
 ## Regular-session strategy: 09:25 scan, main tier, fallback tier
 
 The installed sandbox command, CLI replay and research worker use this strategy
-(ledger epoch `regular-v1`). Direct library callers can still select legacy bracket mode.
+(ledger epoch `regular-close-v2`). Direct library callers can still select legacy bracket mode.
 
 - **The trading window is read from the exchange calendar every day.** The scan
   starts five minutes before that day's open (09:25 normally), orders are permitted
@@ -46,7 +46,7 @@ The installed sandbox command, CLI replay and research worker use this strategy
   handling below); no clock time is hard-coded. No order is placed before the open and
   there are no after-hours or night entries. At startup inside the window the first
   poll can scan.
-- **Main tier: confirmed read, broker-held stop, peak exit.** The 09:25 pre-pop scan
+- **Main tier: confirmed read, broker-held stop, timed exit.** The 09:25 pre-pop scan
   ranks four profiles from the live Webull lists, highest score first: pre-pop (most
   active), momentum (gainers), fade and loser (bearish reads). A candidate must clear
   the screening gates (relative volume, spread, a valid positive price,
@@ -58,15 +58,15 @@ The installed sandbox command, CLI replay and research worker use this strategy
   read shorts. Before 09:30 the pick is only armed (`prepop_armed`); the CORE market
   order goes out at the open. The gates are strict but bounded: losses and missed 4/5
   targets tighten them one bounded step at a time (see the review loggers).
-- **Fallback tier: weakest read, other direction, no stop, no target.** When the main
+- **Fallback tier: weakest read, other direction, 10% broker stop, no target.** When the main
   tier has nothing after the first hour of the session (10:30 on a normal day), the
   bot takes the day's WEAKEST read and trades it the other way: a weak bullish read is
   shorted and a weak bearish read is bought. The quality check is deliberately loose
   so that a trade happens every day: any affordable stock with a valid bid/ask, a price
   move in either direction, at least 50,000 shares of volume and a spread under 5%
-  qualifies, and the tape only breaks ties. There is no stop and no take-profit; the
-  position leaves in the closing minute, so it is unprotected until then and can lose
-  far more than 10%. Repeated fallback misses nudge its volume floor, relative-volume
+  qualifies, and the tape only breaks ties. The same broker-held 10% stop protects
+  filled shares; otherwise the position leaves in the closing minute. There is no
+  profit target. Gaps can still lose more than 10%. Repeated fallback misses nudge its volume floor, relative-volume
   floor and spread cap tighter, one persistent level at a time (up to four).
 - **No fixed price band on either tier.** Sub-dollar and above-$20 shares are eligible;
   an older `min_symbol_price` / `max_symbol_price` setting does not restrict this strategy.
@@ -90,7 +90,7 @@ The installed sandbox command, CLI replay and research worker use this strategy
   persist across restarts and never loosen; fallback losses do not teach the main
   gates. At the tightening limits the bot keeps trading and `loss_refinement` notes
   that the main gates are at their limits; it does not pause entries.
-- Regular-hours orders prefer market orders (entries, peak exits and the closing-minute
+- Regular-hours orders prefer market orders (entries, emergency exits and the closing-minute
   flatten). A definite rejection stating that the order type is unsupported, or market
   buying power insufficient, falls back to a freshly priced limit. Other rejections are
   not blindly retried. Orders outside the regular session (only the exit of a position
@@ -123,7 +123,7 @@ The installed sandbox command, CLI replay and research worker use this strategy
 - Polling is the default. Optional `--events` subscribes to the selected sandbox
   account and wakes the polling loop on order updates. Only that loop reconciles
   orders; an event cannot override outage or rate-limit backoff.
-- **10% protective stop (main tier):** confirmed priced fills are covered at once by
+- **10% protective stop (BOTH tiers):** confirmed priced fills are covered at once by
   standalone Webull `STOP_LOSS` orders, `CORE`, `GTC`, so the broker API handles the
   stop rather than the bot: sell at 90% of the aggregate entry
   average for a long; buy-to-cover at 110% for a short. Tick rounding is toward
@@ -136,34 +136,26 @@ The installed sandbox command, CLI replay and research worker use this strategy
   window is regular hours, so an accepted CORE stop keeps working on Webull's servers
   even if the bot disconnects. The limitation matters for a position carried outside
   the regular session, which only the bot's emergency bid/ask monitor and marketable
-  LIMIT exits can protect. The fallback tier has no stop at all. GTC
+  LIMIT exits can protect. GTC
   expiry/cancellation is reconciled on later polls, not assumed permanent. Gaps,
   halts, outages and execution constraints can cause losses greater than 10%. See the
   [official API FAQ](https://developer.webull.com/apis/docs/trade-api/faq/).
-- Protective orders have their own persistent ledger role; the peak-exit
-  watchdog never chases them. A peak/emergency exit first confirms cancellation
+- Protective orders have their own persistent ledger role; the exit
+  watchdog never chases them. A timed/emergency exit first confirms cancellation
   and reconciles racing stop fills before submitting the remaining quantity.
   The execution quote and trading session are checked again after reconciliation,
   so a price move or session change during cancellation cannot reuse stale terms.
   Recovery restores stop prices, CORE/GTC settings and client order IDs.
-- **Peak exits (main tier)** look for the long's high or short's low from executable
-  quotes (the bid for a long, the ask for a short) sampled at least five seconds
-  apart; flat quotes are not adverse samples. The exit needs a retracement from the
-  extreme of at least the threshold (1% by default; each persistent peak-study review
-  below 4/5 lowers it by 0.15 points, to a 0.25% floor, and the strategy lab may
-  publish a validated 0.4%-2.5% value) and two adverse samples with opposing signal
-  confirmation. Three adverse samples and a retracement at least 1.5 times the
-  threshold from an extreme beyond the entry price confirm the turn from price alone.
-  `[peak_watch]` (at most once per five minutes per symbol) shows the observed
-  extreme, threshold, stop and retracement. No fixed take-profit or future bars are
-  used. Exact daily extrema are knowable only afterward; a reversal can also produce
-  a losing exit. A peak exit never fires in the closing minute, where the flatten
-  below takes over.
-- **Closing-minute flatten.** If neither the peak exit nor the stop has closed the
+- **No peak exits or profit targets.** Intraday highs, pullbacks and opposing signals
+  do not close an invested position. Legacy peak settings remain readable for saved
+  configuration compatibility but have no effect, and lab findings cannot restore them.
+- **Closing-minute flatten.** If the stop has not closed the
   position, at the last minute of that day's regular session (15:59, or one minute
   before an early close such as 12:59 on a 13:00 close) the bot cancels any working
   entry chunk and the broker stop first, then sells or covers the filled shares with a
-  MARKET/CORE order. The fallback tier leaves only this way. A triggered exit persists
+  MARKET/CORE order. This applies to main AND fallback. The request starts at 15:59,
+  but broker cancellation latency, outages or fills can delay completion; it is not
+  a promise of an exact timestamp. A triggered exit persists
   through restarts until fills reconcile, and a position carried from an earlier day
   (an outage or a restart that missed the close) is flattened at the first tradable
   minute instead of being managed as a new trade.
@@ -175,8 +167,7 @@ The installed sandbox command, CLI replay and research worker use this strategy
 - Quote polling while a position or entry is pending is at most five
   seconds apart, or the user's faster interval; the loop also polls every five
   seconds around the open (one minute before to three after) and the closing
-  window, even when flat. Opposing confirmation
-  is cached for 30 seconds; discovery remains bounded at 60 seconds.
+  window, even when flat. Discovery remains bounded at 60 seconds.
   API errors and rate-limit backoff override these intervals.
 - **Full allocation and affordability:** no share of old or future profits is
   withheld. Buying power is read dynamically before each scan, at selection and
@@ -185,12 +176,21 @@ The installed sandbox command, CLI replay and research worker use this strategy
   shares. Whole shares, liquidity and broker constraints still limit actual
   deployment.
 
-### Four review loggers (4 of 5, persistent adjustments)
+### Three review loggers (4 of 5, persistent adjustments)
 
-On the first `regular-v1` startup, old review decisions, loss-based gates, the old
+On the first `regular-close-v2` startup, old review decisions, loss-based gates, the old
 Top Gainer/Loser reviews, take-profit sessions, reserve balance and superseded
 execution refinement are archived INSIDE the account ledger (`review_archives`),
-and every logger starts clean from the migration offset. Execution history,
+and reviews restart from the migration offset, with one explicit historical exception:
+the existing `regular-v1` HIHO main-trade **win**, verified **#22 list hit** and
+**Top-3 miss** are carried by trade ID into the new win/list/Top-3 batches once.
+The first new batch can therefore contain HIHO plus four new trades. Its actual
+fill time (even if 16:00), price and realized P&L remain unchanged; this is a
+historical carry, NOT a claim that the new strategy was executed or backtested.
+Startup writes `historical_trade_carried`, `top_mover_historical_carried` and
+`top3_mover_historical_carried` to the corresponding logs. If the matching
+record is missing, `historical_carry_unavailable` warns rather than inventing it.
+Execution history,
 fills, active positions, tracked orders and reconciliation pauses are never
 deleted; only the old strategy's limit-type pauses are cleared. Subsequent starts
 do not reset the reviews. Back up `equity_performance.json` and `bot_state.json`
@@ -203,7 +203,6 @@ every line also still reaches `bot.log` and the journal. Startup logs
 | File | Question | Review |
 | --- | --- | --- |
 | `win_rate.log` | Did the completed trade (main or fallback) win? | every 5 trades, 4 winners minimum |
-| `peak_study.log` | Did a main trade leave at the day's high (long) or low (short)? | every 5 graded main trades, 4 peak exits minimum |
 | `top_mover.log` | Did the main pick finish on its direction's Top Gainer/Loser list? | every 5 graded main trades, 4 minimum |
 | `top3_mover.log` | Did it finish in the top 3 of that list? | every 5 graded main trades, 4 minimum |
 
@@ -225,47 +224,13 @@ entries (the line says `main gates already at their tightening limits`), and
 management of existing positions is never paused. Batch and cumulative P&L are
 logged separately; a 4/5 win rate can still lose money.
 
-`peak_study.log` records `peak_watch`, `peak_window_missed`, `peak_review_wait`,
-`main_peak_result`, `main_peak_review` and `main_peak_investigation` lines and the
-`peak_exit_order` exits themselves. Only main trades are graded; the fallback tier
-never looks for a peak and is excluded by design. A hit means the position left
-BEFORE the closing-minute flatten and its average exit fill is within the allowed
-distance of the extreme reached after entry: the low for a short, the high for a
-long. The allowed distance is the larger of 1% (`peak_review_tolerance_percent`)
-and 20% of the post-entry high-low range (`peak_review_range_fraction`), because a
-fixed 1% band cannot be met by an exit that waits for a 1% reversal. A flatten in
-the closing minute misses even at the exact extreme.
-After the regular close, grading pages the entry day's M1 PRE/RTH bars from the
-entry minute to the minute before the closing-minute exit. It grades traded bars
-rather than requiring activity in every one-minute slot. Zero-volume slots do not
-create extrema. Empty/non-progressing, malformed or demonstrably truncated
-responses cannot invent a peak, and an exit fill outside the reported range is
-left ungraded (`peak_review_wait`); unavailable day ranges stay pending. Full-session
-permissions still need verification. Review requests remain bounded hourly, four
-trades per pass.
-An unclosed position at its opening day's cutoff is immediately persisted as
-a failed peak outcome (`peak_window_missed`), even without a current quote, and
-participates in the 4/5 peak review. It does not fabricate a closing fill or a
-realized P&L loss. Repeating a poll or restarting cannot turn that miss into a
-later peak hit. After the close `peak_bar_extremes` adds the observed M1
-high/low and the first Eastern bar minute at each price, **including for
-cutoff misses**. Missing history stays pending; enrichment neither regrades
-the trade nor creates another review. The entry minute can contain prints
-before the fill. These trade-bar prices are not bids, asks or guaranteed fills.
-
-Each peak review below 4/5 raises the persistent peak level by one, up to four,
-and every missed trade is investigated in `main_peak_investigation` (how far from
-the extreme it left, or that the closing-minute flatten took it). Each level
-lowers the reversal threshold by 0.15 percentage points (0.25% floor) to react
-sooner and reduces the late-momentum change ceiling (20% by default, 2% minimum)
-by two percentage points. Passing reviews retain prior levels. Durable histories
-have no time-based expiry; these are bounded heuristics, not proven accuracy
-improvements or promises of finding tomorrow's exact extrema. Keep backups
-through upgrades.
+The peak detector, peak grader, peak-driven tightening and `peak_study.log` are
+retired. Old peak records survive only in the archive. New timed exits are not
+graded against a retrospectively observed high or low.
 
 ### Top Gainer / Top Loser reviews
 
-Two of the four loggers grade where each main pick finished among the day's
+Two of the three loggers grade where each main pick finished among the day's
 movers. After each market day's extended close (+5 minutes, until 03:55 the
 next trading morning), the bot captures Webull's final Top Gainer and Top Loser
 lists once (DAY_1, PRE_MARKET, AFTER_MARKET; up to 200 rows each) into
@@ -335,13 +300,14 @@ either list.
 
 The legacy review sections near the end of this file (the actual and fallback
 five-trade reviews and the five-session take-profit review) describe direct
-callers with peak mode disabled. The server command replaces their bracket,
-fallback win-review and 30%-session behaviors with the four loggers above.
+callers with regular-session mode disabled. The server command replaces their bracket,
+fallback win-review and 30%-session behaviors with the three loggers above.
 
 ## Score-First Allocation and Research
 
 The installed command enables `highest_score_priority`, `full_account_allocation`,
-`allow_fallback`, `paradox_fallback` and `research_enabled` alongside peak mode.
+`allow_fallback`, `paradox_fallback` and `research_enabled` alongside regular-session mode
+(the compatibility field is still named `daily_peak_mode`; it no longer enables peak finding).
 Main candidates are sorted by their screening scores rather than price or profile
 priority. Affordability, quote, confirmation, and tape checks still apply. The
 fallback tier is the only relaxed tier and it opens after the first hour of the
@@ -356,7 +322,7 @@ needing double confirmation must pass on **two consecutive polls**. A pending
 second check is not a rejection and cannot trigger the fallback. When the pass
 finishes without a pick, the bot waits for another scan and, once the first hour has
 passed, hands over to the fallback tier. Startup `fallback_policy` reports
-`enabled=True inverse=True starts=60m after the open; no stop, no target;
+`enabled=True inverse=True starts=60m after the open; broker-held 10% stop, no target;
 closing-minute exit` with the current volume and spread floors and the persistent
 fallback level. Legacy fallback code and historical attribution are retained for
 direct-library compatibility and recovery.
@@ -396,7 +362,7 @@ service credentials:
 
 ```bash
 journalctl -u tradebot --since today --no-pager -o cat |
-  grep -E '\[(allocation_[a-z_]+|exit_triggered|exit_reconciliation_wait|exit_delayed|exit_filled|peak_bar_extremes)\]'
+  grep -E '\[(allocation_[a-z_]+|exit_triggered|exit_reconciliation_wait|exit_delayed|exit_filled|protective_stop_submitted)\]'
 ```
 
 `recording_gap` is a warning that an observation could not be written. Check
@@ -422,13 +388,16 @@ periods. New promotions require evidence under the new rules; existing account
 reviews, loss refinements and execution histories remain.
 
 The research replay uses the same regular-session entry gates, full buying power,
-10% stop, reversal exit, fallback tier and closing-minute flatten. A CORE/GTC stop
+10% broker stop on BOTH tiers and closing-minute flatten, without reversal exits. A CORE/GTC stop
 can fill whenever the market is open. Broker execution continues during a modeled
 client outage; it does not continue through a symbol halt. Stop rejection, partial
 fills, trigger gaps and cancellation races have dedicated regression tests. Open
 exposure is not turned into a fictitious closing fill at the end of a replay.
-On-time exit rates and missed exit windows count main trades only, because the
-fallback tier has no peak to catch. Stress tests remain required for promotion.
+On-time exit rates and missed exit windows count BOTH tiers. A completed exit
+before the opening session's closing bell is on time (including a 15:59 fill);
+an unclosed trade is a miss once that bell is observed. Ending the data before
+the bell cannot invent a fill: exposure stays open and cannot qualify a promotion.
+Stress tests remain required for promotion.
 
 The approved, fixed policy permits ONLY:
 
@@ -442,7 +411,7 @@ then an untouched holdout with at least 30, then at least 30 paired forward
 shadow trades from observations AFTER candidate selection. Net P&L must be
 positive and improve after modeled costs; drawdown and loss severity must not
 worsen. Win rate and the fraction of attempts fully exited before the opening
-day's peak cutoff must not worsen either. Missing metrics cannot qualify a
+day's closing bell must not worsen either. Missing metrics cannot qualify a
 promotion. The holdout also faces wider spreads/slippage, partial/rejected fills,
 native-stop rejection, outages and unavailable borrow. Missing data/depth and unfinished exposure are
 not treated as successful fills or forced completed trades.
@@ -490,8 +459,8 @@ collector keeps under `research/webull/bars` (targets: five years of daily bars 
 up to 180 days of M5/M1 bars, subject to actual coverage); the lab itself never downloads or buys data and has no
 credentials. Each run:
 
-1. Replays the main screens (momentum, pre-pop, fade, loser) with the 10% stop and a
-   hold to the close, and the loose fallback (weakest read, inverse side, no stop),
+1. Replays the main screens (momentum, pre-pop, fade, loser) and the loose fallback
+   (weakest read, inverse side), BOTH with a 10% stop and a hold to the close,
    on every stored trading day. The open stands in for the 09:25 read. Win rate,
    mean and median return, stop rate, a perfect-peak ceiling and the split by
    side, profile and year are logged.
@@ -501,70 +470,67 @@ credentials. Each run:
    closed trade, and uses the updated balance for the next selection. The standalone
    fallback-on-every-day comparison has its own balance, separate from main plus fallback.
    Modeled entry slippage and delayed-entry prices also affect affordability.
-2. Replays the signal-driven peak exit on five-minute bars for reversal sizes from
-   0.4% to 2.5%, and grades each exit with the same rule as the live peak logger.
-   The first 70% of the days train and the last 30% validate. These are independent
-   samples, each subject to the same initial simulated cash budget, not a shared
-   portfolio or the actual account balance.
-   An additional one-minute RTH study reports `m1_precision` in the report and
-   `[lab_m1]` in the lab log. It uses observed M1 bars, never divides a five-minute
-   bar into synthetic minutes. M1 results are advisory: the lab neither pools
-   them with M5 samples nor uses them to publish settings. Sparse or missing M1
-   history does not disable the existing daily or M5 studies.
+2. Replays ranked candidate samples with the fixed 10% stop and timed exit on M5,
+   and separately on actual M1 RTH bars (`m1_precision`, `[lab_m1]`). Each sample
+   uses the initial simulated cash budget, not a shared portfolio or live balance.
+   Main/fallback directions come from their respective rosters; fallback samples
+   start at the configured delay (normally 10:30), not at the opening bell.
+   Missing entry minutes are skipped, never synthesized.
+   **Precision matters:** daily close is only a daily proxy. M5 cannot resolve
+   15:59, so it exits at the final M5 bar's OPEN (normally 15:55), excluding the
+   future range of that bar. M1 exits at the observed closing-minute OPEN
+   (normally 15:59, 12:59 on a 13:00 early close), not that minute's eventual
+   high/low/close. Bar prices are not executable quotes.
+   Sparse or missing M1 history does not disable the daily or M5 studies.
 3. Applies one **stress scenario per Eastern calendar day**, rotating through
    `baseline`, `wide_slippage` (0.35% per side), `borrow_denied` (30% of shorts
    refused), `late_entry`, `bootstrap` (200 resamples), `recent_regime` (latest 40% of
-   days) and `gap_through` (peak exits fill at the bar's worst price).
-4. Publishes **one** parameter, `peak_reversal_percent` (bounded 0.4-2.5), to
-   `research/lab-findings.json`, and only when a candidate beats the current value on
-   both halves of the data and then passes the baseline plus two other scenarios
-   on separate days (within 14 days). A candidate that fails a scenario waits seven days.
-   Entry-side results are advisory and are never applied.
+   days) and `gap_through` (stops fill at the touched bar's worst price; losses
+   can exceed 10%).
+4. Writes **advisory results only** to `research/lab-findings.json` with empty
+   `parameters`. Peak tuning/publication is removed. Neither the stop nor exit
+   time can be changed by lab findings; old peak publications are rejected.
 
 `strategy_lab.log` sits beside `bot.log` (the worker writes it; rotating 1 MB, three
 backups) and records every step in plain words with a tag: `lab_start`, `lab_affordability`,
-`lab_data`, `lab_main`, `lab_fallback`, `lab_recent`, `lab_peak`, `lab_peak_table`, `lab_m1`,
+`lab_data`, `lab_main`, `lab_fallback`, `lab_recent`, `lab_m5`, `lab_m1`,
 `lab_stress`, `lab_decision` and `lab_limits`. When the archive has too little data
 it says so (`waiting for data`) instead of guessing; an interrupted run is
 logged as a time-budget stop. A repeat run with no new data logs `nothing to redo`.
 Machine-readable results are in `research/strategy-lab.json` (report),
-`research/strategy-lab-state.json` (candidates, cooldowns, history) and
+`research/strategy-lab-state.json` (advisory run history) and
 `research/lab-findings.json` (what the bot reads); a failure is written to
 `research/strategy-lab-error.json` and `research/worker.log` and never touches the bot.
 
-The bot reads `lab-findings.json` at startup and every 10 minutes, and adopts the
-published value only while it is flat (no position, order or allocation). It
-logs `strategy_lab_report` and `strategy_lab_applied` to `bot.log` and the journal (not
-to `strategy_lab.log`). The review-driven peak levels still apply on top of the
-adopted value. Once published, the lab owns the value and re-applies it at every
-restart; to pin your own `peak_reversal_percent`, delete
-`research/lab-findings.json` and `research/strategy-lab-state.json` (the lab can
-publish again after it passes its gates anew).
+The bot reads `lab-findings.json` at startup and every 10 minutes and logs
+`strategy_lab_report` without applying any strategy parameter. Lab v3 archives
+old state/report/findings under `research/reports/` and starts new advisory
+history. Execution fingerprints and top-mover study fingerprints change as well,
+so old candidates or cached recommendations cannot be applied. Raw bars,
+recorded observations, final mover lists and licensed historical data are kept.
+Do not clear them: the new policy can replay existing evidence without pretending
+the old policy's grades belong to the new one.
 
 Known limits (also logged on every run): signals are rebuilt from bars only (no
 historical news, analytics, order book or quotes); daily prices are
 forward-adjusted (historical affordability is approximate) and the symbols were
-collected because they recently moved, which favors survivors; five-minute history
-covers only about 180 days; the live bot
-confirms a peak over several 5-second samples while the replay exits the instant a
-level trades; and the fallback replay enters at the open while the live fallback
+collected because they recently moved, which favors survivors; intraday history
+covers only about 180 days; the daily fallback proxy enters at the open while the live fallback
 waits about an hour. The archive is also a backfill that is never refreshed: a
 symbol's newest bar is the day the collector first saw it (`lab_data` prints the
 archive's first and last dates), so the latest market days, and over months the
 180-day five-minute window, age until new symbols are collected. Treat it as
-calibration evidence, not a promise of profit.
+advisory evidence, not a promise of profit.
 The cash model assumes full allocation including limit tails, and omits historical
 margin requirements, fees and partial fills. The credential-free worker never reads
-or trades the live account. Lab v2 restarts its promotion evidence for this new
-affordability model; live trade history, review levels and position state are not reset.
-Five-minute coverage keeps growing after a deploy, so expect `waiting for data` or
-`kept` decisions before the first publication.
+or trades the live account. Coverage keeps growing after deployment;
+`waiting_for_data` and `insufficient_data` are honest outcomes, not successful backtests.
 
 Watch it with:
 
 ```bash
 tail -n 40 /root/God_Help_TradeBot/strategy_lab.log
-journalctl -u tradebot --no-pager --since "1 hour ago" | grep -E "strategy_lab_(report|applied)|research_wait"
+journalctl -u tradebot --no-pager --since "1 hour ago" | grep -E "strategy_lab_report|research_wait"
 tail -n 20 /root/God_Help_TradeBot/research/worker.log
 ```
 
@@ -584,8 +550,7 @@ complete executable strategy dataset; more frequent runs cannot replace
 missing historical quotes, signals, universe, or borrow evidence. The strategy
 lab described above is deliberately separate from this promotion pipeline: it
 works on whatever bars are archived, so it is a calibration aid rather than a
-certification, and it may change only the one bounded `peak_reversal_percent`
-parameter.
+certification, and it cannot change live strategy parameters.
 
 Obtain a licensed export and verify the provider, coverage statements, export
 reference and file digests against trusted originals. A hash detects changes;
@@ -864,7 +829,7 @@ god-help-tradebot
 # or: python -m god_help_tradebot
 ```
 
-Logs go to `bot.log`; the four review loggers (`win_rate.log`, `peak_study.log`,
+Logs go to `bot.log`; the three review loggers (`win_rate.log`,
 `top_mover.log`, `top3_mover.log`) and the strategy lab (`strategy_lab.log`) write
 beside it. Stop with `Ctrl+C`.
 
@@ -922,13 +887,16 @@ Replace `FULL_COMMIT` with the full tested hash from local `main`:
 The [updater](./scripts/deploy-vps.sh) builds the pinned wheel before stopping
 the service, checks for active or unresolved ledger state, backs up the ledger
 and configuration, fast-forwards local `main`, and installs that exact wheel.
-It preserves recordings, accounting and research. Set `TRADEBOT_ARCHIVE_LOGS=1`
-on the first deployment of the new strategy to move only the nine named application
-logs (`bot.log`, the four review logs, `strategy_lab.log` and the superseded
+It preserves recordings and accounting and backs up the small research state/report
+files. By default, an epoch change automatically archives the named application
+logs (`bot.log`, the three review logs, `strategy_lab.log`, retired `peak_study.log` and the superseded
 `trade_accuracy.log`, `main_peak.log` and `fallback_peak.log`) and their numbered
 rotations to the release backup's `logs/` directory
-while the service is stopped. New active log files start empty; the system
-journal, `research/` and order/fill records are never cleared. Startup is checked against
+while the service is stopped; `research/worker.log` is archived too. Use
+`TRADEBOT_ARCHIVE_LOGS=1` to force a fresh operational log set or `=0` to retain
+the current files. New active logs include the historical HIHO carry described
+above. The system journal, raw research data and order/fill records are never
+cleared. Startup is checked against
 the new systemd invocation, not old logs. If a step after stopping fails, inspect
 the service and the printed backup path before restarting; readiness is not
 assumed. This is not a first-time installer or a broker flatness check.
@@ -947,10 +915,10 @@ To inspect just the new service invocation after the updater reports success:
 systemctl show tradebot --no-pager -p ActiveState -p MainPID -p NRestarts
 invocation="$(systemctl show tradebot --no-pager -p InvocationID --value)"
 journalctl --no-pager "_SYSTEMD_INVOCATION_ID=$invocation" |
-  grep -E '\[(account_ready|daily_peak_mode|account_buying_power|daily_reviews_ready|fallback_policy|review_logs|top_mover_ready)\]'
+  grep -E '\[(account_ready|regular_session_mode|account_buying_power|daily_reviews_ready|fallback_policy|review_logs|top_mover_ready|historical_trade_carried|historical_carry_unavailable)\]'
 ```
 
-Review the fresh startup lines for `account_ready`, `daily_peak_mode`,
+Review the fresh startup lines for `account_ready`, `regular_session_mode`,
 `account_buying_power`, `fallback_policy`, `review_logs`, `top_mover_ready` and any
 errors. Do not print the service environment:
 it contains credentials. Systemd's journal is shared with other services;
@@ -965,8 +933,8 @@ Read the loggers any time (the files sit in the service's working directory):
 
 ```bash
 cd /root/God_Help_TradeBot
-ls -l bot.log win_rate.log peak_study.log top_mover.log top3_mover.log strategy_lab.log
-tail -n 20 win_rate.log peak_study.log top_mover.log top3_mover.log
+ls -l bot.log win_rate.log top_mover.log top3_mover.log strategy_lab.log
+tail -n 20 win_rate.log top_mover.log top3_mover.log
 tail -n 40 strategy_lab.log
 ```
 
@@ -1046,8 +1014,8 @@ a heuristic, not evidence that future trades will be more accurate.
 ### Five-session take-profit review (legacy library mode)
 
 The installed daily strategy has no take-profit target and does not use this
-review: the first start of the `regular-v1` strategy archives any old session
-history, and the main tier exits on a peak, the 10% stop or the closing minute.
+review: the first start of the `regular-close-v2` strategy archives old session
+history, and both tiers exit on the 10% stop or the closing minute.
 The notes below apply to direct library callers with peak mode off.
 
 The equity ledger also records one result per observed regular U.S. trading
@@ -1205,9 +1173,9 @@ Live order submission remains disabled.
   not count as rejected signals and cannot trigger the paradox fallback.
 - The weakest screen score is a heuristic, not a calibrated probability of
   failure. Neither paradox selection nor historical winning days prove an edge.
-- The installed strategy has no take-profit. The main tier's 10% stop is a
-  broker-held order anchored to the confirmed entry fill and the signal-driven peak
-  exit is its intended way out; the fallback tier has neither. The closing-minute
+- The installed strategy has no take-profit. Both tiers' 10% stop is a
+  broker-held order anchored to the confirmed entry fill and the timed closing-minute
+  exit is the other intended way out. The closing-minute
   flatten starts one minute before the day's close (earlier on a shortened day);
   this is a submission time, not a guarantee of liquidation before the bell. The
   30% take-profit default applies only to direct library callers with peak mode off.

@@ -111,6 +111,10 @@ def test_full_allocation_backtest_counts_chunks_as_one_trade(tmp_path, monkeypat
                          "snapshots": [_snap("GOW", 3, 2.8, 3.2)] if index < 8 else []})
         timeline.append({"time": stamp, "confirmations": {"GOW": {side: {"passed": True, "score": .9, "signals_present": 3, "asof": stamp}
                                                                  for side in ("bullish", "bearish")}}})
+    for second in (0, 5):
+        stamp = f"2026-10-07T15:59:{second:02d}-04:00"
+        timeline.append({"time": stamp, "quotes": [{**_quote("GOW", 3.90, 3.90, 3.90),
+                                                    "ask_volume": 1000, "bid_volume": 1000, "asof": stamp}]})
     result = run_backtest(timeline, starting_cash=300)
     assert result.total_trades == result.wins == 1
     # A 98-share CORE market chunk (2% headroom on $300 at $3.00) plus a 1-share tail count as one trade.

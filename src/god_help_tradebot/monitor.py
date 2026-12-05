@@ -55,10 +55,6 @@ class ExitPlan:
     stop_price: Decimal
     direction: str = "long"
     liquidation_requested: bool = False
-    favorable_extreme: Decimal | None = None
-    last_sample_price: Decimal | None = None
-    last_sample_time: str | None = None
-    reversal_samples: int = 0
     opened_day: str | None = None
     # Readable for recovery of earlier ledger/state versions.
     overnight_hold: bool = False
@@ -243,12 +239,8 @@ class MonitorLoop:
         self._discovery_cache: list[MarketSnapshot] = []
         self._discovery_at: float | None = None
         self._discovery_offset = 0
-        self._peak_review_at: float | None = None
         self._next_recording_warning = 0.0
-        self._peak_review_offset = 0
         self._fallback_quote_offset = 0
-        self._peak_confirmation_cache: dict[str, tuple[float, Any]] = {}
-        self._peak_watch_reported: tuple[str, int] | None = None
         self._limit_only: set[tuple[str, str, date]] = set()
         # The pre-open pick armed for the 9:30 open, so the log shows it once.
         self._armed_pick: tuple[date, str, str] | None = None
@@ -527,7 +519,6 @@ class MonitorLoop:
 
         self._persist_plans()
         if self.config.daily_peak_mode and self.performance_store is not None:
-            self._review_daily_peaks(summary)
             self._review_top_movers(summary)
         if self.performance_store is not None and not self.config.daily_peak_mode:
             for day, hit, hits, count in self.performance_store.review_take_profit(
@@ -616,8 +607,6 @@ class MonitorLoop:
             return
         if symbol in self._pending_exits:
             return  # an exit order is already working; the watchdog chases it
-        if self.config.daily_peak_mode and self._is_fallback_symbol(symbol):
-            return  # fallback trades have no stop and no take-profit; only the closing-minute flatten exits them
         quote = self.broker.get_latest_quote(symbol)
         if quote is None:
             return
@@ -632,7 +621,7 @@ class MonitorLoop:
 
         try:
             if self.config.daily_peak_mode:
-                self._maybe_peak_exit(symbol, position, plan, quote, session, summary)
+                self._maybe_stop_exit(symbol, position, plan, quote, session, summary)
                 return
             if plan.direction == "short":
                 self._maybe_exit_short(symbol, position, plan, quote, session, summary)
@@ -822,9 +811,8 @@ class MonitorLoop:
                     "market order explicitly rejected; retrying as a freshly priced limit",
                 ))
 
-    def _maybe_peak_exit(self, symbol: str, position: Position, plan: ExitPlan,
+    def _maybe_stop_exit(self, symbol: str, position: Position, plan: ExitPlan,
                          quote: Quote, session: str, summary: LoopSummary) -> None:
-        now = self._now().astimezone(EASTERN)
         short = position.quantity < 0
         price = quote.ask if short else quote.bid
         if not all(p.is_finite() and p > 0 for p in (quote.bid, quote.ask)) or quote.ask < quote.bid:
@@ -841,52 +829,6 @@ class MonitorLoop:
         ):
             self._request_signal_exit(symbol, position, plan, "stop_loss_order",
                                       f"touch={price}; protective stop={plan.stop_price}", summary)
-            return
-        market = get_trading_session(now.date())
-        if market is None or now >= market.exit_time:
-            return
-        if plan.last_sample_time and (now - datetime.fromisoformat(plan.last_sample_time)).total_seconds() < 5:
-            return
-        previous = plan.last_sample_price or price
-        extreme = plan.favorable_extreme or price
-        extreme = min(extreme, price) if short else max(extreme, price)
-        adverse = price > previous if short else price < previous
-        samples = plan.reversal_samples + 1 if adverse else plan.reversal_samples if price == previous else 0
-        plan = dataclasses.replace(plan, favorable_extreme=extreme, last_sample_price=price,
-                                   last_sample_time=now.isoformat(), reversal_samples=samples,
-                                   opened_day=plan.opened_day or trading_period_day(now).isoformat())
-        self.exit_plans[symbol] = plan
-        self._persist_plans()
-        retracement = (price - extreme if short else extreme - price) / extreme * 100
-        trade = self.performance_store.data["active"].get(symbol, {}) if self.performance_store else {}
-        strategy = "fallback" if trade.get("fallback") else "main"
-        level = self.performance_store.peak_tightening_level(strategy) if self.performance_store else 0
-        reversal_threshold = max(0.25, self.config.peak_reversal_percent - 0.15 * level)
-        watch = (symbol, int(now.timestamp()) // 300)
-        if self._peak_watch_reported != watch:
-            self._peak_watch_reported = watch
-            summary.events.append(LoopEvent("peak_watch", symbol,
-                                            f"touch={price}; extreme={extreme}; retracement={retracement:.2f}%; "
-                                            f"threshold={reversal_threshold:.2f}%; adverse samples={samples}; stop={plan.stop_price}"))
-        if retracement < reversal_threshold or samples < 2:
-            return
-        clock = now.timestamp()
-        cached = self._peak_confirmation_cache.get(symbol)
-        tape_reversal = samples >= 3 and retracement >= reversal_threshold * 1.5 and (
-            extreme < entry if short else extreme > entry)
-        if not tape_reversal and (cached is None or clock - cached[0] >= 30):
-            report = self._confirm(symbol, "bullish" if short else "bearish") if self.confirmation is not None else None
-            self._peak_confirmation_cache[symbol] = (clock, report)
-        else:
-            report = cached[1] if cached else None
-        if not tape_reversal and not (getattr(report, "passed", False)
-                                      and (getattr(report, "signals_present", 0) or 0) >= self.config.min_signals_present):
-            return
-        if self._now().astimezone(EASTERN) >= market.exit_time:
-            return
-        self._request_signal_exit(symbol, position, plan, "peak_exit_order",
-                                  f"extreme={extreme}; retracement={retracement:.2f}%; adverse samples={samples}; "
-                                  f"confirmation={'price reversal' if tape_reversal else 'opposing signals'}", summary)
 
     def _request_signal_exit(self, symbol: str, position: Position, plan: ExitPlan,
                              trigger: str, detail: str, summary: LoopSummary) -> None:
@@ -896,22 +838,6 @@ class MonitorLoop:
         self._stop_allocation(summary, trigger)
         summary.events.append(LoopEvent("exit_triggered", symbol, f"{trigger}: {detail}"))
         self._maybe_flatten({symbol: position}, summary)
-
-    def _is_fallback_symbol(self, symbol: str) -> bool:
-        """True when this symbol's exposure (open, filling, or about to be sized) belongs to the no-stop fallback tier."""
-        store = self.performance_store
-        if store is None:
-            return False
-        trade = store.data["active"].get(symbol)
-        if trade is not None:
-            return trade.get("fallback") is True
-        allocation = store.data.get("allocation")
-        if allocation and allocation.get("symbol") == symbol:
-            return allocation.get("fallback") is True
-        return any(
-            record.get("symbol") == symbol and record.get("role") == "ENTRY" and record.get("fallback") is True
-            for record in store.data["orders"].values()
-        )
 
     def _protection_orders(self, symbol: str | None = None) -> list[PaperOrder]:
         return [order for order in self._tracked_orders() if order.order_id in self._protection_order_ids
@@ -933,8 +859,6 @@ class MonitorLoop:
             return False
         if self.performance_store is None:
             raise RuntimeError("native stop protection requires the persistent ledger")
-        if self.config.daily_peak_mode and self._is_fallback_symbol(symbol):
-            return False  # the fallback tier deliberately carries no broker stop
         trade = self.performance_store.data["active"].get(symbol)
         if trade is None:
             summary.events.append(LoopEvent("protection_wait", symbol, "priced entry not reconciled; no additional exposure"))
@@ -1264,99 +1188,6 @@ class MonitorLoop:
         if self.state_store is not None:
             self.state_store.save(self.exit_plans)
 
-    def _peak_review_events(self, summary: LoopSummary, reviews: list[dict[str, Any]]) -> None:
-        """Peak-study reviews; every miss is investigated against the extreme it was meant to catch."""
-        for review in reviews:
-            summary.events.append(LoopEvent(
-                f"{review['strategy']}_peak_review", "account",
-                f"{review['wins']}/5 peak exits; target=4/5; tightening={review['tightening_level']}/4 (persistent)",
-            ))
-            if review["wins"] >= 4:
-                continue
-            for miss in review.get("misses", ()):
-                extreme = "low" if miss["direction"] == "short" else "high"
-                if miss.get("reason") == "unclosed_at_cutoff":
-                    detail = "still open at the cutoff; left to the closing-minute flatten"
-                elif miss.get("on_time") is False:
-                    detail = "left in the closing minute without a confirmed peak"
-                else:
-                    detail = (f"exited {float(miss['distance_percent']):.2f}% from the {extreme} "
-                              f"(peak band {miss['allowed_percent']}%)")
-                summary.events.append(LoopEvent(
-                    f"{review['strategy']}_peak_investigation", miss["symbol"],
-                    f"{miss['direction']}: {detail}. Persistent level now {review['tightening_level']}/4: "
-                    f"the reversal trigger is {max(0.25, self.config.peak_reversal_percent - 0.15 * review['tightening_level']):.2f}%",
-                ))
-
-    def _review_daily_peaks(self, summary: LoopSummary) -> None:
-        from .orderflow import minute_extremes
-        from datetime import datetime
-
-        now = self._now().astimezone(EASTERN)
-        store = self.performance_store
-        if store is None:
-            return
-        daily = store.data["daily_reviews"]
-        if daily is None:
-            return
-        for trade in store.data["active"].values():
-            if trade["trade_id"] in daily["peak_results"]:
-                continue
-            reviews = store.record_missed_peak(trade, now, self.config.peak_review_tolerance_percent)
-            if trade["trade_id"] in daily["peak_results"]:
-                summary.events.append(LoopEvent("peak_window_missed", trade["symbol"],
-                                                "still open at the exit cutoff: peak miss recorded; the closing-minute flatten exits it"))
-                result = daily["peak_results"][trade["trade_id"]]
-                summary.events.append(LoopEvent(f"{result['strategy']}_peak_result", trade["symbol"],
-                                                "peak=miss; on_time=False; unclosed_at_cutoff; realized P&L unchanged"))
-                self._peak_review_events(summary, reviews)
-        if not isinstance(self.broker, WebullSandboxBroker) or self.broker.session is None:
-            return
-        clock = time.monotonic()
-        if self._peak_review_at is not None and clock - self._peak_review_at < 3600:
-            return
-        self._peak_review_at = clock
-        pending = []
-        for trade in [*store.data["trades"][daily["trade_offset"]:], *store.data["active"].values()]:
-            result = daily["peak_results"].get(trade["trade_id"], {})
-            if (trade.get("daily_peak") and not trade.get("fallback")
-                    and ((not result and trade.get("closed_at"))
-                         or (result.get("reason") == "unclosed_at_cutoff" and not result.get("high_at")))):
-                day = datetime.fromisoformat(trade["opened_at"]).astimezone(EASTERN).date()
-                session = get_trading_session(day)
-                if session and now >= session.market_close:
-                    pending.append((trade, day))
-        if not pending:
-            return
-        offset = self._peak_review_offset % len(pending)
-        rotated = pending[offset:] + pending[:offset]
-        self._peak_review_offset = (offset + min(4, len(pending))) % len(pending)
-        for trade, day in rotated[:4]:
-            extrema = minute_extremes(self.broker, trade["symbol"], day, since=datetime.fromisoformat(trade["opened_at"]))
-            if extrema is None:
-                summary.events.append(LoopEvent("peak_review_wait", trade["symbol"], "validated post-entry M1 bars unavailable; grade unchanged"))
-                continue
-            prior = trade["trade_id"] in daily["peak_results"]
-            reviews = [] if prior else store.grade_peak(trade, now, extrema.high, extrema.low,
-                                                        self.config.peak_review_tolerance_percent,
-                                                        self.config.peak_review_range_fraction)
-            if trade["trade_id"] not in daily["peak_results"]:
-                summary.events.append(LoopEvent("peak_review_wait", trade["symbol"], "exit fill outside reported post-entry range; left ungraded"))
-                continue
-            result = daily["peak_results"][trade["trade_id"]]
-            result.update(high=str(extrema.high), low=str(extrema.low), high_at=extrema.high_at.isoformat(),
-                          low_at=extrema.low_at.isoformat())
-            store.save()
-            summary.events.append(LoopEvent("peak_bar_extremes", trade["symbol"],
-                                           f"M1 high={extrema.high} at {result['high_at']}; low={extrema.low} at "
-                                           f"{result['low_at']}; trade bars, not executable quotes"))
-            if prior:
-                continue
-            summary.events.append(LoopEvent(f"{result['strategy']}_peak_result", trade["symbol"],
-                                           f"peak={'hit' if result['win'] else 'miss'}; on_time={result['on_time']}; distance={result['distance_percent']}%; "
-                                           f"band={result['allowed_percent']}%; high={result['high']}; low={result['low']}"))
-            self._peak_review_events(summary, reviews)
-
     def _review_top_movers(self, summary: LoopSummary) -> None:
         """Archive each day's final Top Gainer/Loser lists, then grade main trades against them."""
         if self.mover_archive is None or not isinstance(self.broker, WebullSandboxBroker) or self.broker.session is None:
@@ -1469,7 +1300,7 @@ class MonitorLoop:
             self._stop_allocation(summary, "liquidation requested")
             return
         fallback = allocation["fallback"] is True
-        if self.config.native_stop_orders and symbol not in self._protected_symbols and not fallback:
+        if self.config.native_stop_orders and symbol not in self._protected_symbols:
             self._allocation_event(allocation, summary, "allocation_wait", "awaiting confirmed native stop coverage")
             return
         if any(order["role"] != "PROTECTION" for order in self.performance_store.data["orders"].values()) or self._pending_limit is not None:
@@ -1845,11 +1676,6 @@ class MonitorLoop:
         # Pre-pop leads: a coiling stock is worth more than an already-exploded
         # one. Within each profile, the best score wins.
         priority = {"prepop": 0, "momentum": 1, "fade": 2, "loser": 3, "fallback": 9}
-        if self.config.daily_peak_mode and self.performance_store is not None:
-            level = self.performance_store.peak_tightening_level("main")
-            if level:
-                combined = [item for item in combined if item.profile != "momentum"
-                            or abs(item.candidate.snapshot.change_percent) <= max(2, self.config.momentum_max_change_percent - 2 * level)]
         if self.config.highest_score_priority:
             combined.sort(key=lambda item: (-item.candidate.score, priority.get(item.profile, 9), item.candidate.snapshot.symbol))
             return self._apply_mover_levels(combined)
@@ -2299,10 +2125,6 @@ class MonitorLoop:
                 liquidation_requested=plan.liquidation_requested,
                 exit_trigger=plan.exit_trigger,
                 exit_requested_at=plan.exit_requested_at,
-                favorable_extreme=plan.favorable_extreme,
-                last_sample_price=plan.last_sample_price,
-                last_sample_time=plan.last_sample_time,
-                reversal_samples=plan.reversal_samples,
                 opened_day=plan.opened_day or (trading_period_day(self._now()).isoformat() if self.config.daily_peak_mode else None),
                 overnight_hold=plan.overnight_hold or (plan.direction == "long" and trade is not None
                                                        and trade.get("overnight_hold") is True),
@@ -2417,8 +2239,7 @@ class MonitorLoop:
                 LoopEvent("entry_canceled", symbol, "new entries disabled, paused or outside the entry window; partial position remains managed")
             )
             return
-        if (self.config.native_stop_orders and order.filled_quantity and symbol not in self._protected_symbols
-                and not self._is_fallback_symbol(symbol)):
+        if self.config.native_stop_orders and order.filled_quantity and symbol not in self._protected_symbols:
             if self._cancel_confirmed(pending["order_id"], symbol, summary):
                 self._log_fills(summary)
                 self._pending_limit = None
@@ -2612,7 +2433,7 @@ class MonitorLoop:
             summary.events.append(self._fallback_entry_event(snapshot.symbol))
 
     def _fallback_entry_event(self, symbol: str) -> LoopEvent:
-        detail = ("loose fallback: no stop, no target; exits in the closing minute" if self.config.daily_peak_mode
+        detail = ("loose fallback: broker-held 10% stop, no target; exits in the closing minute" if self.config.daily_peak_mode
                   else "entered on relaxed best-odds gates")
         return LoopEvent("fallback_entry", symbol, detail)
 

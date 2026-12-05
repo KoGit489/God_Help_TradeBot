@@ -9,7 +9,7 @@ from god_help_tradebot.config import STRATEGY_EPOCH, regular_session_strategy
 from god_help_tradebot.backtest import ExecutionStress, ResearchBroker, run_research_backtest
 from god_help_tradebot.paper import OrderSide, OrderType, Quote, OrderStatus
 from god_help_tradebot.schedule import EASTERN
-from god_help_tradebot.research import BOUNDS, POLICY, EXECUTION_RULES, STRESS_SCENARIOS, ResearchPipeline, ExecutionController, acceptable, fixed_fingerprint, valid_promotion, write_json
+from god_help_tradebot.research import BOUNDS, POLICY, EXECUTION_RULES, STRESS_SCENARIOS, ResearchPipeline, ExecutionController, acceptable, fixed_fingerprint, valid_promotion, write_json, read_json
 from god_help_tradebot import MonitorLoop, PaperBroker
 from god_help_tradebot.monitor import LoopSummary
 from god_help_tradebot.state import EquityPerformanceStore
@@ -61,9 +61,11 @@ def test_research_replays_real_monitor_without_account_calls(tmp_path):
     assert result["profit_reserve"] == 0
     assert not result["open_exposure"]
     assert not (tmp_path / "equity_performance.json").exists()
-    # The 09:25 scan only arms the pick; the order is placed at the 09:30 open and the peak exit beats the closing minute.
+    # The 09:25 scan arms the pick; reversals are ignored and the timed exit fills in the closing minute.
     assert result["trade_keys"] == ["TEST:long:2026-11-24T09:30:00-05:00"]
     assert (result["on_time_exit_rate"], result["missed_exit_windows"]) == (1.0, 0)
+    trade, = read_json(tmp_path / "isolated" / "execution.json")["trades"]
+    assert trade["last_exit_fill_at"] == "2026-11-24T15:59:10-05:00"
 
 
 def test_missing_historical_signals_are_not_invented(tmp_path):
@@ -234,10 +236,13 @@ def test_replay_does_not_invent_a_liquidation_after_the_last_observed_quote(tmp_
     held = run_research_backtest(steps[:-1], config, tmp_path / "held", starting_cash=1000)
     # the closing-minute flatten is submitted at 15:59:00, but no later quote exists to fill it
     assert held["trades"] == 0 and held["open_exposure"] and held["fill_events"] > 0
-    assert held["missed_exit_windows"] == 1 and held["on_time_exit_rate"] == 0
+    assert held["missed_exit_windows"] == 0 and held["on_time_exit_rate"] == 0  # the bell has not occurred yet
     closed = run_research_backtest(steps, config, tmp_path / "closed", starting_cash=1000)
     assert closed["trades"] == 1 and not closed["open_exposure"]
-    assert closed["missed_exit_windows"] == 1 and closed["on_time_exit_rate"] == 0  # flattened, not a peak exit
+    assert closed["missed_exit_windows"] == 0 and closed["on_time_exit_rate"] == 1
+    through_bell = steps[:-1] + [dict(time="2026-11-24T16:00:00-05:00", quotes=[], snapshots=[])]
+    missed = run_research_backtest(through_bell, config, tmp_path / "missed", starting_cash=1000)
+    assert missed["missed_exit_windows"] == 1 and missed["open_exposure"]
 
 
 def test_replay_cancels_a_resting_entry_at_the_closing_minute_instead_of_filling_it_late():
@@ -268,18 +273,18 @@ def fallback_day(collapse_price):
     return timestamp_fixture(steps)
 
 
-def test_fallback_trade_opens_after_the_delay_has_no_stop_and_rides_to_the_closing_minute(tmp_path):
+@pytest.mark.parametrize("price, exit_time, loss", [(5, "11:00:00", .5), (9, "11:00:00", .1), (9.5, "15:59:10", .05)])
+def test_fallback_replay_has_a_broker_stop_and_otherwise_exits_in_closing_minute(tmp_path, price, exit_time, loss):
     from god_help_tradebot.research import read_json
 
     stress = ExecutionStress(slippage_bps=0, fee_per_share=0)
-    result = run_research_backtest(fallback_day(5), BotConfig(), tmp_path / "fallback", stress, starting_cash=1000)
+    result = run_research_backtest(fallback_day(price), BotConfig(), tmp_path / "fallback", stress, starting_cash=1000)
     trade, = read_json(tmp_path / "fallback" / "execution.json")["trades"]
     assert (trade["direction"], trade["fallback"], trade["strategy"]) == ("long", True, STRATEGY_EPOCH)  # a weak bearish read is bought
     assert result["trade_keys"] == ["TEST:long:2026-11-24T10:30:00-05:00"]  # 60 minutes after the open, not at 09:30
-    assert result["loss_severity"] == pytest.approx(0.5)  # no stop: the whole 50% collapse is taken
-    assert trade["last_exit_fill_at"].startswith("2026-11-24T15:59")  # held to the closing minute
-    # a fallback has no peak or stop window, so it is neither a missed peak nor a timely exit
-    assert (result["missed_exit_windows"], result["on_time_exit_rate"]) == (0, 0.0)
+    assert result["loss_severity"] == pytest.approx(loss)  # a gap through the stop can lose more than 10%
+    assert trade["last_exit_fill_at"] == f"2026-11-24T{exit_time}-05:00"
+    assert (result["missed_exit_windows"], result["on_time_exit_rate"]) == (0, 1.0)
     assert result["errors"] == 0 and not result["open_exposure"]
 
 
@@ -480,8 +485,8 @@ def publish_lab_findings(root, value=1.75, checked_at="2026-11-24T22:00:00+00:00
 
 
 @pytest.mark.parametrize("findings, expected", [
-    (dict(parameters={"peak_reversal_percent": 1.25}), {"peak_reversal_percent": 1.25}),
-    (dict(parameters={"peak_reversal_percent": 1}), {"peak_reversal_percent": 1.0}),
+    (dict(parameters={"peak_reversal_percent": 1.25}), None),
+    (dict(parameters={"peak_reversal_percent": 1}), None),
     (dict(parameters={}), {}),
     (dict(version=2), None),
     (dict(strategy_epoch="premarket-v1"), None),
@@ -511,10 +516,10 @@ def monotonic_clock(monkeypatch):
     return now
 
 
-def test_lab_findings_are_adopted_only_while_flat_and_reported_once(tmp_path, monotonic_clock):
+def test_advisory_lab_findings_are_reported_once_without_changing_strategy(tmp_path, monotonic_clock):
     loop, ledger = lab_loop(tmp_path)
     root = tmp_path / "research"
-    publish_lab_findings(root)
+    publish_lab_findings(root, parameters={})
     controller = ExecutionController(root)
     summary = LoopSummary()
     assert loop.config.peak_reversal_percent == 1.0
@@ -528,18 +533,15 @@ def test_lab_findings_are_adopted_only_while_flat_and_reported_once(tmp_path, mo
     assert loop.config.peak_reversal_percent == 1.0 and len(summary.events) == 1
     monotonic_clock[0] += 2
     controller.sync_lab_findings(loop, summary)
-    assert loop.config.peak_reversal_percent == loop._base_config.peak_reversal_percent == 1.75
-    report, applied = summary.events
-    assert (report.kind, applied.kind) == ("strategy_lab_report", "strategy_lab_applied")
-    assert "applied while flat: peak_reversal_percent 1.00% -> 1.75%" in applied.detail
-    assert "validation hit rate 60.0% -> 70.0% over 300 samples on 120 days" in applied.detail
+    assert loop.config.peak_reversal_percent == loop._base_config.peak_reversal_percent == 1.0
+    assert [event.kind for event in summary.events] == ["strategy_lab_report"]
     monotonic_clock[0] += 601
-    publish_lab_findings(root, checked_at="2026-11-25T22:00:00+00:00")  # a new run with an unchanged value
+    publish_lab_findings(root, checked_at="2026-11-25T22:00:00+00:00", parameters={})
     controller.sync_lab_findings(loop, summary)
-    assert [event.kind for event in summary.events] == ["strategy_lab_report", "strategy_lab_applied", "strategy_lab_report"]
+    assert [event.kind for event in summary.events] == ["strategy_lab_report", "strategy_lab_report"]
     monotonic_clock[0] += 601
     controller.sync_lab_findings(loop, summary)  # the same run is never reported twice
-    assert len(summary.events) == 3
+    assert len(summary.events) == 2
 
 
 @pytest.mark.parametrize("findings", [
@@ -569,16 +571,17 @@ def test_lab_findings_are_ignored_outside_the_daily_strategy_and_without_a_ledge
     assert ledgerless.config.peak_reversal_percent == 1.0 and summary.events == []
 
 
-def test_restore_adopts_lab_findings_immediately_and_survives_an_unreadable_file(tmp_path):
+def test_restore_rejects_peak_findings_and_reports_an_unreadable_file(tmp_path, caplog):
     loop, ledger = lab_loop(tmp_path)
     root = tmp_path / "research"
     publish_lab_findings(root, 2.25)
     ledger.data["active"]["TEST"] = {}  # the restart config starts from the default, so the lab value must return at once
     ExecutionController(root).restore(loop)
-    assert loop._base_config.peak_reversal_percent == loop.config.peak_reversal_percent == 2.25
+    assert loop._base_config.peak_reversal_percent == loop.config.peak_reversal_percent == 1.0
     (root / "lab-findings.json").write_text("{not json", encoding="utf-8")
     ExecutionController(root).restore(loop)  # advisory file: an unreadable one keeps the last value
-    assert loop.config.peak_reversal_percent == 2.25
+    assert loop.config.peak_reversal_percent == 1.0
+    assert "[strategy_lab_unavailable]" in caplog.text
 
 
 def test_audit_blocks_missing_history_and_never_calls_evaluator(tmp_path):

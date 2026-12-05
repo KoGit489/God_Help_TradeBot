@@ -3,12 +3,12 @@ from math import isfinite
 
 # Ledger epoch for the regular-session main + fallback strategy. A ledger carrying any other
 # label is archived and its reviews restarted once, so every logger starts from a clean slate.
-STRATEGY_EPOCH = "regular-v1"
+STRATEGY_EPOCH = "regular-close-v2"
 
-# The only parameters the strategy lab may tune, with inclusive bounds. They stay out of the
-# fixed-strategy fingerprints, so a lab change never invalidates execution research or the top-mover study.
-LAB_BOUNDS = {"peak_reversal_percent": (0.4, 2.5)}
+# Bar research is advisory; it cannot publish strategy settings.
+LAB_BOUNDS: dict[str, tuple[float, float]] = {}
 LAB_PARAMETERS = tuple(LAB_BOUNDS)
+LEGACY_PEAK_PARAMETERS = ("peak_reversal_percent", "peak_review_tolerance_percent", "peak_review_range_fraction")
 
 
 @dataclass(frozen=True)
@@ -78,14 +78,13 @@ class BotConfig:
     study_target_winning_days: int = 4
     study_auto_improve: bool = True
     trade_review_enabled: bool = True
-    daily_peak_mode: bool = False
+    daily_peak_mode: bool = False  # Compatibility name for the regular-session strategy.
     native_stop_orders: bool = False
     # Regular-session cap per Eastern market day, main and fallback combined; 0 disables the cap.
     max_trades_per_day: int = 1
+    # Read old saved configurations; these retired settings no longer affect trading or research.
     peak_reversal_percent: float = 1.0
     peak_review_tolerance_percent: float = 1.0
-    # A peak exit also counts when it lands inside this share of the post-entry high-low
-    # range of the extreme; a fixed 1% band cannot be met by any exit that waits for a 1% reversal.
     peak_review_range_fraction: float = 0.20
     max_limit_slippage_percent: float = 0.5
     # The pre-open scan starts this many minutes before the 9:30 open; orders wait for the open.
@@ -162,9 +161,10 @@ class BotConfig:
 def regular_session_strategy(config: BotConfig) -> BotConfig:
     """Pin the regular-session contract, even when upgrading an older VPS configuration.
 
-    Main: 9:25 pre-pop scan, orders from the 9:30 open, a broker-held 10% stop and a
-    signal-driven peak exit. Fallback: the weakest read traded the other way with no
-    stop and no target. Both tiers ignore the legacy price band and use current
+    Main: 9:25 pre-pop scan, orders from the 9:30 open. Fallback: the weakest read
+    traded the other way. Both have a broker-held 10% stop, no profit target, and
+    exit one minute before the exchange close (normally 15:59 Eastern).
+    Both tiers ignore the legacy price band and use current
     buying power; quality, not share price, determines ranking. Anything still open
     leaves in the closing minute.
     """

@@ -53,7 +53,28 @@ cp -p equity_performance.json "$release/"
 for file in bot_state.json bot_config.json study_state.json exchange_calendar.json; do
   if [[ -f $file ]]; then cp -p "$file" "$release/"; fi
 done
-if [[ ${TRADEBOT_ARCHIVE_LOGS:-0} == 1 ]]; then
+mkdir "$release/research"
+for file in baseline.json policy.json report.json state.json promotion.json shadow.json \
+    strategy-lab.json strategy-lab-state.json lab-findings.json top-mover-study.json top-mover-study-cache.json; do
+  if [[ -f research/$file ]]; then cp -p "research/$file" "$release/research/"; fi
+done
+archive_logs=${TRADEBOT_ARCHIVE_LOGS:-auto}
+if [[ $archive_logs == auto ]]; then
+  archive_logs=$("$py" - "$release/source" <<'PY'
+import json
+import runpy
+import sys
+from pathlib import Path
+
+epoch = runpy.run_path(str(Path(sys.argv[1]) / "src/god_help_tradebot/config.py"))["STRATEGY_EPOCH"]
+daily = json.loads(Path("equity_performance.json").read_text()).get("daily_reviews") or {}
+print(int(daily.get("strategy") != epoch))
+PY
+)
+fi
+[[ $archive_logs == 0 || $archive_logs == 1 ]] ||
+  { echo "TRADEBOT_ARCHIVE_LOGS must be auto, 0 or 1." >&2; exit 1; }
+if [[ $archive_logs == 1 ]]; then
   mkdir "$release/logs"
   for log in bot.log win_rate.log peak_study.log top_mover.log top3_mover.log strategy_lab.log \
       trade_accuracy.log main_peak.log fallback_peak.log; do
@@ -61,6 +82,9 @@ if [[ ${TRADEBOT_ARCHIVE_LOGS:-0} == 1 ]]; then
       if [[ -f $file && ! -L $file ]]; then mv -- "$file" "$release/logs/"; fi
     done
   done
+  if [[ -f research/worker.log && ! -L research/worker.log ]]; then
+    mv -- research/worker.log "$release/logs/research-worker.log"
+  fi
 fi
 git merge --ff-only "$rev"
 "$py" -m pip install --no-deps --force-reinstall "${wheels[0]}"
@@ -73,7 +97,8 @@ for attempt in {1..30}; do
   [[ $(systemctl show tradebot --no-pager -p InvocationID --value) == "$invocation" ]]
   logs=$(journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation" |
     sed -nE '/\[(account_ready|account_buying_power|fallback_policy|daily_reviews_ready|trade_review_ready)\]/p')
-  if [[ $logs == *"[account_ready]"* && $logs == *"[fallback_policy]"* && $logs == *"paused=False"* ]] &&
+  if [[ $logs == *"[account_ready]"* && $logs == *"[fallback_policy]"* &&
+        $logs == *"[daily_reviews_ready] strategy=regular-close-v2"* && $logs == *"paused=False"* ]] &&
       grep -Eq 'startup buying power \$[0-9,.]*[1-9][0-9,.]* ' <<<"$logs"; then
     printf '%s\n' "$logs"
     printf 'Running commit %s\n' "$(git rev-parse HEAD)"

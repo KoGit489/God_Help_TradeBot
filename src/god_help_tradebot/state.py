@@ -29,15 +29,6 @@ LIMIT_PAUSE_REASONS = (
 )
 
 
-def peak_allowed_percent(extreme: Decimal, high: Decimal, low: Decimal, tolerance: float, range_fraction: float) -> Decimal:
-    """How far (percent of the extreme) an exit may sit from the day's high/low and still count as the peak.
-
-    The wider of a fixed band and a share of the post-entry high-low range. The live grader and the
-    strategy lab both call this, so the lab tunes against exactly the rule the bot is judged by.
-    """
-    return max(Decimal(str(tolerance)), Decimal(str(range_fraction)) * (high - low) / extreme * 100)
-
-
 class StateStore:
     """Load and save ExitPlans to a JSON file with atomic writes."""
 
@@ -65,10 +56,6 @@ class StateStore:
                 liquidation_requested=bool(record.get("liquidation_requested", False)),
                 exit_trigger=record.get("exit_trigger"),
                 exit_requested_at=record.get("exit_requested_at"),
-                favorable_extreme=Decimal(record["favorable_extreme"]) if record.get("favorable_extreme") else None,
-                last_sample_price=Decimal(record["last_sample_price"]) if record.get("last_sample_price") else None,
-                last_sample_time=record.get("last_sample_time"),
-                reversal_samples=int(record.get("reversal_samples", 0)),
                 opened_day=record.get("opened_day"),
                 overnight_hold=record.get("overnight_hold") is True,
             )
@@ -87,10 +74,6 @@ class StateStore:
                     "liquidation_requested": plan.liquidation_requested,
                     "exit_trigger": plan.exit_trigger,
                     "exit_requested_at": plan.exit_requested_at,
-                    "favorable_extreme": str(plan.favorable_extreme) if plan.favorable_extreme else None,
-                    "last_sample_price": str(plan.last_sample_price) if plan.last_sample_price else None,
-                    "last_sample_time": plan.last_sample_time,
-                    "reversal_samples": plan.reversal_samples,
                     "opened_day": plan.opened_day,
                     "overnight_hold": plan.overnight_hold,
                 }
@@ -107,6 +90,20 @@ class StateStore:
         self.save(plans)
 
 
+def _epoch_trades(trades: list[dict[str, Any]], section: dict[str, Any]) -> list[dict[str, Any]]:
+    offset = section["trade_offset"]
+    carried = set(section.get("carried_trade_ids", []))
+    return [trade for trade in trades[:offset] if trade["trade_id"] in carried] + trades[offset:]
+
+
+def _validate_carried_trades(section: dict[str, Any], trades: list[dict[str, Any]]) -> None:
+    carried = section.get("carried_trade_ids", [])
+    if (not isinstance(carried, list) or any(not isinstance(key, str) for key in carried)
+            or len(set(carried)) != len(carried)
+            or not set(carried) <= {trade["trade_id"] for trade in trades[:section["trade_offset"]]}):
+        raise ValueError("invalid carried review trade IDs")
+
+
 def _validate_top_movers(section: Any, trades: list[dict[str, Any]]) -> None:
     """Strictly check the persistent Top Gainer/Loser review section."""
     if not isinstance(section, dict) or type(section.get("trade_offset")) is not int \
@@ -115,7 +112,8 @@ def _validate_top_movers(section: Any, trades: list[dict[str, Any]]) -> None:
     results = section.get("results")
     if not isinstance(results, dict):
         raise ValueError("invalid top mover results")
-    eligible = {trade["trade_id"] for trade in trades[section["trade_offset"]:]
+    _validate_carried_trades(section, trades)
+    eligible = {trade["trade_id"] for trade in _epoch_trades(trades, section)
                 if trade.get("daily_peak") and not trade.get("fallback")}
     if not set(results) <= eligible:
         raise ValueError("invalid top mover trade IDs")
@@ -248,15 +246,16 @@ class EquityPerformanceStore:
                 if daily is not None:
                     if not isinstance(daily, dict) or type(daily.get("trade_offset")) is not int or not 0 <= daily["trade_offset"] <= len(loaded["trades"]):
                         raise ValueError("invalid daily review epoch")
-                    if not isinstance(daily.get("peak_results"), dict):
+                    _validate_carried_trades(daily, loaded["trades"])
+                    if "peak_results" in daily and not isinstance(daily["peak_results"], dict):
                         raise ValueError("invalid peak results")
                     eligible_ids = {trade["trade_id"] for trade in loaded["trades"][daily["trade_offset"]:] + list(loaded["active"].values()) if trade.get("daily_peak")}
-                    if not set(daily["peak_results"]) <= eligible_ids:
+                    if not set(daily.get("peak_results", {})) <= eligible_ids:
                         raise ValueError("invalid graded trade IDs")
-                    for result in daily["peak_results"].values():
+                    for result in daily.get("peak_results", {}).values():
                         if not isinstance(result, dict) or type(result.get("win")) is not bool or result.get("strategy") not in ("main", "fallback"):
                             raise ValueError("invalid peak result")
-                    for strategy in ("main", "fallback"):
+                    for strategy in (("main", "fallback") if "peak_results" in daily else ()):
                         history = daily.get(strategy)
                         if not isinstance(history, list) or any(
                             not isinstance(review, dict) or type(review.get("wins")) is not int
@@ -289,10 +288,20 @@ class EquityPerformanceStore:
         return order.client_order_id or str(order.order_id)
 
     def start_daily_reviews(self, now: datetime) -> None:
-        """Start the current strategy epoch once: archive every older review and begin the loggers clean."""
+        """Archive obsolete reviews once, retaining the verified historical HIHO result by reference."""
         previous = self.data["daily_reviews"]
         if previous is not None and previous.get("strategy") == STRATEGY_EPOCH:
             return
+        old_movers = self.data["top_movers"]
+        carried = []
+        if previous is not None and previous.get("strategy") == "regular-v1" and old_movers is not None:
+            for trade in reversed(_epoch_trades(self.data["trades"], previous)):
+                result = old_movers["results"].get(trade["trade_id"], {})
+                if (trade["symbol"] == "HIHO" and self._is_main_trade(trade) and trade["outcome"] == "win"
+                        and result.get("status") == "graded" and result.get("best_rank") == 22
+                        and result.get("on_list") is True and result.get("top3") is False):
+                    carried = [trade["trade_id"]]
+                    break
         self.data["review_archives"].append({
             "archived_at": now.isoformat(), "reviews": self.data["reviews"],
             "fallback_reviews": self.data["fallback_reviews"], "adaptive": self.data["adaptive"],
@@ -307,7 +316,8 @@ class EquityPerformanceStore:
         self.data["daily_reviews"] = {
             "strategy": STRATEGY_EPOCH,
             "started_at": now.isoformat(), "trade_offset": len(self.data["trades"]),
-            "main": [], "fallback": [], "peak_results": {},
+            "carried_trade_ids": carried,
+            "carry_note": "Historical actual HIHO win and #22 list hit / Top-3 miss; not a replay of the new strategy.",
         }
         self.data["reviews"] = []
         self.data["fallback_reviews"] = []
@@ -316,6 +326,13 @@ class EquityPerformanceStore:
         self.data["loss_adaptive"] = {}
         self.data["loss_refinement_history"] = []
         self.data["top_movers"] = None
+        if carried:
+            self.data["top_movers"] = {
+                "started_at": now.isoformat(), "trade_offset": len(self.data["trades"]),
+                "carried_trade_ids": carried,
+                "results": {key: dict(old_movers["results"][key]) for key in carried},
+                "list": [], "top3": [], "research_floor": {"list": 0, "top3": 0}, "floor_history": [],
+            }
         self.data["profit_reserve_usd"] = "0.00"
         self.data["execution_refinements"]["active"] = None
         self.data["take_profit_sessions"] = {}
@@ -324,6 +341,10 @@ class EquityPerformanceStore:
             self.data["paused"] = False
             self.data.pop("pause_reason", None)
         self.save()
+
+    def review_trades(self) -> list[dict[str, Any]]:
+        daily = self.data["daily_reviews"]
+        return _epoch_trades(self.data["trades"], daily) if daily is not None else self.data["trades"]
 
     @property
     def recovery_ids(self) -> frozenset[str]:
@@ -441,7 +462,7 @@ class EquityPerformanceStore:
                       "exit_average_price": str(Decimal(trade["exit_notional"]) / trade["exit_quantity"]),
                       "outcome": "win" if pnl > 0 else "loss" if pnl < 0 else "flat"}
             self.data["trades"].append(record)
-            # A fallback trade holds to the close with no stop, so its losses never teach the main gates.
+            # Each tier's losses teach only its own entry gates.
             if pnl < 0 and (self.data["daily_reviews"] is None or trade.get("fallback") is not True):
                 record["loss_refinement"] = self._refine_after_loss(record, now, config, min_confirmation)
             completed.append(record)
@@ -457,9 +478,10 @@ class EquityPerformanceStore:
             self.data.pop("pause_reason", None)
         reviews = []
         daily = self.data["daily_reviews"] is not None
-        while len(self.data["trades"]) - self.data["reviewed_count"] >= 5:
-            start = self.data["reviewed_count"]
-            window = self.data["trades"][start:start + 5]
+        eligible = self.review_trades()
+        start = len(self.data["reviews"]) * 5 if daily else self.data["reviewed_count"]
+        while len(eligible) - start >= 5:
+            window = eligible[start:start + 5]
             wins = sum(trade["outcome"] == "win" for trade in window)
             main = [trade for trade in window if trade.get("fallback") is not True]
             fallback = [trade for trade in window if trade.get("fallback") is True]
@@ -483,9 +505,8 @@ class EquityPerformanceStore:
                       "wins": wins, "trades": 5, "target_wins": 4, "changes": changes,
                       "paused": self.data["paused"]}
             if daily:
-                offset = self.data["daily_reviews"]["trade_offset"]
                 review["realized_pnl_usd"] = str(sum((Decimal(trade["realized_pnl_usd"]) for trade in window), Decimal("0.00")))
-                review["cumulative_pnl_usd"] = str(sum((Decimal(trade["realized_pnl_usd"]) for trade in self.data["trades"][offset:start + 5]), Decimal("0.00")))
+                review["cumulative_pnl_usd"] = str(sum((Decimal(trade["realized_pnl_usd"]) for trade in eligible[:start + 5]), Decimal("0.00")))
                 review.update({
                     "main_trades": len(main), "main_wins": sum(trade["outcome"] == "win" for trade in main),
                     "fallback_trades": len(fallback), "fallback_wins": sum(trade["outcome"] == "win" for trade in fallback),
@@ -495,7 +516,11 @@ class EquityPerformanceStore:
             self.data["reviews"].append(review)
             if daily:
                 review["fallback_level"] = self.fallback_tightening_level
-            self.data["reviewed_count"] += 5
+            start += 5
+            self.data["reviewed_count"] = (
+                self.data["daily_reviews"]["trade_offset"] + start
+                - len(self.data["daily_reviews"].get("carried_trade_ids", [])) if daily else start
+            )
             reviews.append(review)
         if completed and not daily:
             reviews.extend(self._review_fallback(now))
@@ -510,91 +535,10 @@ class EquityPerformanceStore:
             return min(4, sum(review.get("fallback_miss") is True for review in self.data["reviews"]))
         return min(4, sum(review["wins"] < 4 for review in self.data["fallback_reviews"]))
 
-    def peak_tightening_level(self, strategy: str) -> int:
-        daily = self.data["daily_reviews"]
-        return min(4, sum(review["wins"] < 4 for review in daily[strategy])) if daily else 0
-
-    def grade_peak(self, trade: dict[str, Any], now: datetime, high: Decimal,
-                   low: Decimal, tolerance: float, range_fraction: float = 0.0) -> list[dict[str, Any]]:
-        """Grade one main trade's exit against the extreme reached after entry.
-
-        A win is an on-time exit within `tolerance` percent of the high (long) or low (short), or inside
-        `range_fraction` of the post-entry high-low range of it, whichever band is wider. A fallback
-        trade holds to the closing minute by design and is not a peak study.
-        """
-        daily = self.data["daily_reviews"]
-        if daily is None or not self._is_main_peak_trade(trade) or trade["trade_id"] in daily["peak_results"]:
-            return []
-        opened = datetime.fromisoformat(trade["opened_at"]).astimezone(EASTERN)
-        closed = datetime.fromisoformat(trade.get("last_exit_fill_at", trade["closed_at"])).astimezone(EASTERN)
-        session = get_trading_session(opened.date())
-        if session is None or now.astimezone(EASTERN) < session.market_close:
-            return []
-        if any(not value.is_finite() or value <= 0 for value in (high, low)) or low > high:
-            return []
-        exit_price = Decimal(trade["exit_average_price"])
-        on_time = closed < session.exit_time
-        if on_time and not low <= exit_price <= high:
-            return []
-        extreme = low if trade["direction"] == "short" else high
-        distance = abs(exit_price - extreme) / extreme * 100
-        allowed = peak_allowed_percent(extreme, high, low, tolerance, range_fraction)
-        daily["peak_results"][trade["trade_id"]] = {
-            "strategy": "main", "win": on_time and distance <= allowed, "on_time": on_time,
-            "high": str(high), "low": str(low), "exit_price": str(exit_price),
-            "distance_percent": str(distance), "allowed_percent": str(allowed.quantize(Decimal("0.0001"))),
-            "graded_at": now.isoformat(),
-        }
-        return self._peak_reviews("main", now, tolerance)
-
-    def record_missed_peak(self, trade: dict[str, Any], now: datetime, tolerance: float) -> list[dict[str, Any]]:
-        daily = self.data["daily_reviews"]
-        if daily is None or not self._is_main_peak_trade(trade) or trade["trade_id"] in daily["peak_results"]:
-            return []
-        session = get_trading_session(datetime.fromisoformat(trade["opened_at"]).astimezone(EASTERN).date())
-        if session is None or now < session.exit_time or trade["exit_quantity"] >= trade["entry_quantity"]:
-            return []
-        trade["peak_window_missed"] = True
-        daily["peak_results"][trade["trade_id"]] = {
-            "strategy": "main", "win": False, "on_time": False, "reason": "unclosed_at_cutoff",
-            "graded_at": now.isoformat(),
-        }
-        return self._peak_reviews("main", now, tolerance)
-
-    def _peak_reviews(self, strategy: str, now: datetime, tolerance: float) -> list[dict[str, Any]]:
-        daily = self.data["daily_reviews"]
-        reviews = []
-        eligible = sorted(
-            (item for item in self.data["trades"][daily["trade_offset"]:] + list(self.data["active"].values())
-             if item.get("daily_peak") and ("fallback" if item.get("fallback") else "main") == strategy),
-            key=lambda item: (item["opened_at"], item["trade_id"]),
-        )
-        start = len(daily[strategy]) * 5
-        while len(eligible) - start >= 5:
-            window = eligible[start:start + 5]
-            if any(item["trade_id"] not in daily["peak_results"] for item in window):
-                break
-            wins = sum(daily["peak_results"][item["trade_id"]]["win"] for item in window)
-            review = {"strategy": strategy, "wins": wins, "trades": 5, "target_wins": 4,
-                      "through_trade": start + 5, "reviewed_at": now.isoformat(),
-                      "tightening_level": min(4, self.peak_tightening_level(strategy) + (wins < 4)),
-                      "tolerance_percent": tolerance,
-                      "misses": [
-                          {"symbol": item["symbol"], "direction": item["direction"],
-                           **{key: daily["peak_results"][item["trade_id"]].get(key)
-                              for key in ("distance_percent", "allowed_percent", "on_time", "reason")}}
-                          for item in window if not daily["peak_results"][item["trade_id"]]["win"]
-                      ]}
-            daily[strategy].append(review)
-            reviews.append(review)
-            start += 5
-        self.save()
-        return reviews
-
     # --- Top Gainer / Top Loser reviews (main strategy only) -----------------------
 
     @staticmethod
-    def _is_main_peak_trade(trade: dict[str, Any]) -> bool:
+    def _is_main_trade(trade: dict[str, Any]) -> bool:
         return bool(trade.get("daily_peak")) and not trade.get("fallback")
 
     def ensure_top_movers(self, now: datetime) -> dict[str, Any]:
@@ -619,7 +563,7 @@ class EquityPerformanceStore:
         section = self.data.get("top_movers")
         if section is None:
             return []
-        return [trade for trade in self.data["trades"][section["trade_offset"]:] if self._is_main_peak_trade(trade)]
+        return [trade for trade in _epoch_trades(self.data["trades"], section) if self._is_main_trade(trade)]
 
     def top_mover_pending(self) -> list[dict[str, Any]]:
         section = self.data.get("top_movers")
@@ -639,7 +583,7 @@ class EquityPerformanceStore:
     def record_top_mover(self, trade: dict[str, Any], result: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
         """Store one trade's list placement (or unavailability) and run any due 5-trade reviews."""
         section = self.data["top_movers"]
-        if trade["trade_id"] in section["results"] or not self._is_main_peak_trade(trade):
+        if trade["trade_id"] in section["results"] or not self._is_main_trade(trade):
             return []
         from .topmovers import trade_day
 

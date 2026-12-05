@@ -1,4 +1,4 @@
-"""The strategy lab: replay math, five-minute peak simulation, publication gates and the files the bot reads."""
+"""Fixed stop/close replays, observed intraday precision and advisory research outputs."""
 
 import json
 import shutil
@@ -204,7 +204,7 @@ def test_borrow_refusals_are_deterministic_and_only_skip_shorts():
     assert lab._first_allowed(ranked[:1], 1, scenario) is None
 
 
-def test_replay_sends_the_fallback_only_when_main_found_nothing_and_never_gives_it_a_stop():
+def test_replay_sends_the_fallback_only_when_main_found_nothing_and_gives_it_a_stop():
     short_day = pick(long=False, high=10.2, low=9.0, close=9.5)
     days = [lab.DayPicks(1, 20, (pick(),), (short_day,), ()), lab.DayPicks(2, 20, (), (short_day,), ())]
     trades = lab.replay_trades(days, FLAT, BotConfig())
@@ -213,7 +213,7 @@ def test_replay_sends_the_fallback_only_when_main_found_nothing_and_never_gives_
     assert [trade.ordinal for trade in trades["fallback_all"]] == [1, 2]
     assert {trade.kind for trade in trades["fallback_all"]} == {"close"}
     deep = lab.DayPicks(3, 20, (), (pick(long=False, high=12.0, low=9.0, close=9.5),), ())  # +20% against a short
-    assert lab.replay_trades([deep], FLAT, BotConfig())["fallback_all"][0].kind == "close"
+    assert lab.replay_trades([deep], FLAT, BotConfig())["fallback_all"][0].kind == "stop"
 
 
 @pytest.mark.parametrize("fallback", [False, True])
@@ -233,7 +233,7 @@ def test_replay_skips_unaffordable_picks_and_uses_cash_left_after_losses(fallbac
     assert trades[0].ret == pytest.approx(-10)
     if fallback:
         assert [trade.symbol for trade in replay["fallback_all"]] == ["LOSS", "CHEAP"]
-        assert {trade.kind for trade in trades} == {"close"}
+        assert [trade.kind for trade in trades] == ["stop", "close"]
 
 
 def test_replay_uses_affordable_fallback_when_every_main_pick_is_too_expensive():
@@ -387,219 +387,86 @@ def bars(*rows: tuple) -> list[tuple[float, float, float, float]]:
     return [tuple(float(value) for value in row) for row in rows]
 
 
-def test_peak_exit_fires_when_price_gives_back_the_reversal_from_the_best_price():
-    path = bars((100, 101, 100, 101), (101, 103, 101, 103), (103, 103, 101.5, 102), (102, 102, 100, 100))
-    entry, exit_price, kind = lab.simulate_exit(path, True, 1.0, stop_fraction=0.10, slippage=0.0)
-    assert (entry, kind, exit_price) == (100, "peak", pytest.approx(103 * 0.99))
-    entry, exit_price, _ = lab.simulate_exit(path, True, 1.0, stop_fraction=0.10, slippage=0.10)
-    assert entry == pytest.approx(100.1) and exit_price == pytest.approx(103 * 0.99 * 0.999)
+@pytest.mark.parametrize("long", [False, True])
+def test_intraday_reversals_never_exit_before_stop_or_timed_close(long):
+    path = bars((100, 120, 95, 100), (100, 108, 95, 100)) if long else bars((100, 105, 70, 100), (100, 105, 95, 100))
+    entry, exit_price, kind = lab.simulate_exit(path, long, stop_fraction=.1, slippage=0, flatten_open=102)
+    assert (entry, exit_price, kind) == (100, 102, "close")
 
 
-def test_a_bar_that_sets_the_high_and_closes_off_it_exits_at_the_level_not_the_close():
-    path = bars((100, 105, 100, 103.5), (103.5, 104, 103, 103))
-    _, exit_price, kind = lab.simulate_exit(path, True, 1.0, stop_fraction=0.10, slippage=0.0)
-    assert (kind, exit_price) == ("peak", pytest.approx(105 * 0.99))
+@pytest.mark.parametrize("long, second, expected", [
+    (True, (80, 85, 75, 82), 80), (False, (120, 125, 115, 121), 120)])
+def test_intraday_stop_gaps_can_lose_more_than_ten_percent(long, second, expected):
+    path = bars((100, 100, 100, 100), second)
+    _, price, kind = lab.simulate_exit(path, long, stop_fraction=.1, slippage=0, flatten_open=100)
+    assert (price, kind) == (expected, "stop")
+    _, stressed, _ = lab.simulate_exit(path, long, stop_fraction=.1, slippage=0, flatten_open=100, gap_through=True)
+    assert stressed == (75 if long else 125)
 
 
-def test_gap_through_exits_at_the_bars_worst_price_but_never_beyond_the_broker_stop():
-    path = bars((100, 104, 100, 104), (101, 101.5, 95, 96))
-    _, plain, _ = lab.simulate_exit(path, True, 1.0, stop_fraction=0.10, slippage=0.0)
-    assert plain == 101  # the bar opened below the 102.96 level, so that is the fill
-    _, worst, kind = lab.simulate_exit(path, True, 1.0, stop_fraction=0.10, slippage=0.0, gap_through=True)
-    assert (kind, worst) == ("peak", 95)
-    path = bars((100, 100.5, 100, 100.2), (100.2, 100.3, 80, 85))
-    _, floored, _ = lab.simulate_exit(path, True, 1.0, stop_fraction=0.10, slippage=0.0, gap_through=True)
-    assert floored == pytest.approx(90.0)
+@pytest.mark.parametrize("timespan", ["M1", "M5"])
+@pytest.mark.parametrize("long", [False, True])
+def test_fallback_intraday_waits_an_hour_then_uses_the_same_stop(timespan, long):
+    step = 1 if timespan == "M1" else 5
+    minutes = tuple(range(lab.OPEN_MINUTE, lab.OPEN_MINUTE + 120, step))
+    path = [(100., 100., 50. if long else 100., 100.) if minute < lab.OPEN_MINUTE + 60 else (100.,) * 4 for minute in minutes]
+    path[minutes.index(lab.OPEN_MINUTE + 65)] = (100, 111 if not long else 100, 89 if long else 100, 100)
+    sample = (lab.M1Day(1, "TEST", long, path, list(minutes), 100, "fallback") if timespan == "M1"
+              else lab.M5Day(1, "TEST", long, path, "fallback", minutes))
+    trade, = lab.simulate_samples([sample], FLAT, BotConfig())
+    assert trade.profile == "fallback" and trade.kind == "stop"
+    assert trade.ret == pytest.approx(-10)
+    missing = minutes.index(lab.OPEN_MINUTE + 60)
+    shortened = tuple(minute for minute in minutes if minute != lab.OPEN_MINUTE + 60)
+    altered = sample._replace(bars=path[:missing] + path[missing + 1:], minutes=shortened)
+    assert lab.simulate_samples([altered], FLAT, BotConfig()) == []
 
 
-def test_short_exit_mirrors_the_long_rules_and_the_stop_sits_above_entry():
-    path = bars((100, 100, 97, 98), (98, 99.5, 98, 99.5))
-    entry, exit_price, kind = lab.simulate_exit(path, False, 1.0, stop_fraction=0.10, slippage=0.0)
-    assert (entry, kind, exit_price) == (100, "peak", pytest.approx(97 * 1.01))
-    _, stopped, kind = lab.simulate_exit(bars((100, 111, 100, 110)), False, 5.0, stop_fraction=0.02, slippage=0.0)
-    assert (kind, stopped) == ("stop", pytest.approx(102.0))
-
-
-def test_a_trade_that_never_reverses_leaves_at_the_last_close_and_is_not_a_peak():
-    path = bars((100, 101, 100, 101), (101, 102, 101, 102), (102, 103, 102, 103))
-    _, exit_price, kind = lab.simulate_exit(path, True, 2.5, stop_fraction=0.10, slippage=0.10)
-    assert (kind, exit_price) == ("close", pytest.approx(103 * 0.999))
-
-
-def test_samples_are_graded_with_the_live_peak_rule_including_the_range_tolerance():
-    config = BotConfig()
-    sample = lab.M5Day(1, "TEST", True, bars_from(staircase()))
-    tape = lab.simulate_samples([sample], (1.0, 1.25, 2.5), FLAT, config)
-    early, rides, wide = (tape.table[value][0] for value in (1.0, 1.25, 2.5))
-    assert (early.hit, early.triggered) == (False, True)  # gives up at the first 1.1% pullback, far below the day's high
-    assert (rides.hit, rides.triggered) == (True, True)
-    assert rides.ret > early.ret
-    assert wide.hit  # 2.5% off the high is inside the allowance: 20% of a 14% day range is 2.8%
-    strict = lab.simulate_samples([sample], (2.5,), FLAT, replace(config, peak_review_range_fraction=0.0))
-    assert not strict.table[2.5][0].hit  # with a flat 1% tolerance the same exit is a miss
+def test_old_lab_state_is_archived_and_cannot_publish_peak_parameters(research):
+    root, first = research
+    old = {"version": 1, "lab_version": 2, "strategy_epoch": "regular-v1",
+           "published": {"peak_reversal_percent": .4}, "history": [{"action": "published"}]}
+    (root / lab.STATE_FILE).write_text(json.dumps(old), encoding="utf-8")
+    report = run(root, first)
+    assert report["published"] is None and "peak" not in report and "current_peak_reversal_percent" not in report
+    assert report["m5"]["samples"] > 0 and report["main"]["baseline"]["trades"] > 0
+    findings = json.loads((root / lab.FINDINGS_FILE).read_text())
+    assert findings["parameters"] == {} and lab_parameters(findings) == {}
+    archived, = (root / "reports").glob("strategy-lab-*-previous-rules.json")
+    assert json.loads(archived.read_text())["state"] == old
+    before = report["run_key"]
+    assert run(root, first, config=BotConfig(peak_reversal_percent=2.5))["run_key"] == before
+    assert "[lab_peak]" not in log_text(root)
 
 
 def test_samples_honor_the_borrow_desk_and_the_late_entry_scenarios():
     config = BotConfig()
     long_day = lab.M5Day(1, "TEST", True, bars_from(staircase()))
     short_day = lab.M5Day(1, "TEST", False, long_day.bars)
-    refused = lab.simulate_samples([short_day, long_day], (1.0,), lab.Scenario("r", "", borrow_denied=1.0), config)
-    assert refused.days == [1] and len(refused.table[1.0]) == 1  # only the long was tried
-    delayed = lab.simulate_samples([lab.M5Day(1, "TEST", True, long_day.bars[:7])], (1.0,), lab.Scenario("d", "", entry_delay_bars=3), config)
-    assert delayed.days == []  # fewer than the minimum bars remain after the delay
+    refused = lab.simulate_samples([short_day, long_day], lab.Scenario("r", "", borrow_denied=1.0), config)
+    assert len(refused) == 1 and refused[0].long
+    delayed = lab.simulate_samples([lab.M5Day(1, "TEST", True, long_day.bars[:3])], lab.Scenario("d", "", entry_delay_bars=3), config)
+    assert delayed == []
 
 
-def test_peak_samples_skip_unaffordable_entries_including_slippage_and_late_entries():
+def test_intraday_samples_skip_unaffordable_entries_including_slippage_and_late_entries():
     path = bars_from(staircase())
     cheap = lab.M5Day(1, "AFFORDABLE", True, path)
     costly = lab.M5Day(1, "TOO_MUCH", True, [tuple(value * 3 for value in row) for row in path])
     config = regular_session_strategy(BotConfig())
-    assert lab.simulate_samples([costly, cheap], (1.0,), FLAT, config, starting_cash=150).symbols == ["AFFORDABLE"]
-    assert not lab.simulate_samples([cheap], (1.0,), SCENARIO["wide_slippage"], config, starting_cash=100).symbols
+    assert [trade.symbol for trade in lab.simulate_samples([costly, cheap], FLAT, config, starting_cash=150)] == ["AFFORDABLE"]
+    assert not lab.simulate_samples([cheap], SCENARIO["wide_slippage"], config, starting_cash=100)
     late = lab.Scenario("late", "", entry_delay_bars=10)
-    assert not lab.simulate_samples([cheap], (1.0,), late, config, starting_cash=100).symbols  # fewer than the minimum bars remain after the delay
+    assert not lab.simulate_samples([cheap], late, config, starting_cash=100)
 
 
 # --- Calibration and promotion gates -----------------------------------------------------------------
-
-
-def tape_with(rates: dict[float, tuple[float, float]], samples: int = 400, days: int = 80, returns: dict | None = None) -> lab.Tape:
-    """A tape where value v hits (training %, validation %) of the time; the first samples of each half are the hits."""
-    day_of = sorted(100 + index * days // samples for index in range(samples))
-    train, valid = lab._split(day_of)
-    table = {}
-    for value, (train_rate, valid_rate) in rates.items():
-        ret = (returns or {}).get(value, 0.0)
-        outcomes = [lab.Outcome(False, ret, True)] * samples
-        for indices, rate in ((train, train_rate), (valid, valid_rate)):
-            for position, index in enumerate(indices):
-                outcomes[index] = lab.Outcome(position < len(indices) * rate / 100, ret, True)
-        table[value] = outcomes
-    return lab.Tape(day_of, ["T"] * samples, table)
-
-
-def test_tuning_waits_until_there_are_enough_samples_and_days():
-    result = lab.tune(tape_with({1.0: (50, 50), 1.5: (90, 90)}, samples=100, days=30), 1.0)
-    assert result["status"] == "insufficient_data" and not result["candidate"]
-    assert "training samples" in result["reason"]
-
-
-def test_a_candidate_must_beat_the_current_value_by_two_points_on_both_halves():
-    both = lab.tune(tape_with({1.0: (50, 50), 1.5: (60, 60)}), 1.0)
-    assert both["candidate"] and both["best"] == 1.5
-    only_training = lab.tune(tape_with({1.0: (50, 60), 1.5: (60, 61)}), 1.0)
-    assert not only_training["candidate"] and "required on both" in only_training["reason"]
-    assert not lab.tune(tape_with({1.0: (50, 50), 1.5: (51, 51)}), 1.0)["candidate"]
-    leader = lab.tune(tape_with({1.0: (70, 70), 1.5: (60, 60)}), 1.0)
-    assert not leader["candidate"] and "already leads" in leader["reason"]
-
-
-def test_more_peak_hits_do_not_justify_a_clearly_worse_return():
-    result = lab.tune(tape_with({1.0: (50, 50), 1.5: (60, 60)}, returns={1.0: 1.0, 1.5: 0.2}), 1.0)
-    assert not result["candidate"] and "return" in result["reason"]
-
-
-def test_ties_on_hit_rate_prefer_the_better_return_then_the_value_nearest_the_current():
-    tape = tape_with({1.0: (50, 50), 1.25: (70, 70), 1.5: (70, 70), 2.0: (70, 70)}, returns={1.25: 0.5, 1.5: 0.9, 2.0: 0.9})
-    assert lab.tune(tape, 1.0)["best"] == 1.5
-
-
-def test_stress_scenarios_use_their_own_rules():
-    base = tape_with({1.0: (50, 50), 1.5: (60, 60)})
-    boot = lab.stress_check(SCENARIO["bootstrap"], base, None, 1.0, 1.5, seed=1)
-    assert boot["passed"] and boot["better_share"] >= lab.BOOTSTRAP_PASS
-    worse = tape_with({1.0: (60, 60), 1.5: (50, 50)})
-    assert not lab.stress_check(SCENARIO["bootstrap"], worse, None, 1.0, 1.5, seed=1)["passed"]
-    recent = lab.stress_check(SCENARIO["recent_regime"], base, None, 1.0, 1.5, seed=1)
-    assert recent["passed"] and recent["samples"] < len(base.days)
-    wide = SCENARIO["wide_slippage"]
-    assert not lab.stress_check(wide, base, tape_with({1.0: (50, 50), 1.5: (45, 45)}), 1.0, 1.5, seed=1)["passed"]
-    assert lab.stress_check(wide, base, tape_with({1.0: (50, 50), 1.5: (49.1, 49.1)}), 1.0, 1.5, seed=1)["passed"]  # within one point
-    assert not lab.stress_check(wide, base, tape_with({1.0: (50, 50), 1.5: (48, 48)}), 1.0, 1.5, seed=1)["passed"]
-
-
-def candidate_tuning(best: float = 1.25, current: float = 1.0) -> dict:
-    return {"status": "ok", "candidate": True, "best": best, "reason": "better", "samples": 400, "days": 80,
-            "rows": {best: {"train": {"hit": 80.0}, "valid": {"hit": 78.0}}, current: {"train": {"hit": 20.0}, "valid": {"hit": 19.0}}}}
-
-
-def test_a_value_is_published_only_after_the_baseline_and_two_other_scenarios_pass():
-    state, passing, day = lab._fresh_state(), {"passed": True}, date(2026, 12, 7)
-    first = lab.advance(state, day, SCENARIO["baseline"], 1.0, candidate_tuning(), None)
-    assert first["action"] == "candidate" and "(1/3 scenarios)" in first["note"] and state["published"] is None
-    second = lab.advance(state, day + timedelta(days=1), SCENARIO["wide_slippage"], 1.0, candidate_tuning(), passing)
-    assert second["action"] == "candidate" and "(2/3 scenarios)" in second["note"]
-    repeat = lab.advance(state, day + timedelta(days=8), SCENARIO["wide_slippage"], 1.0, candidate_tuning(), passing)
-    assert repeat["action"] == "candidate" and "(2/3 scenarios)" in repeat["note"]  # the same scenario twice is still one pass
-    third = lab.advance(state, day + timedelta(days=9), SCENARIO["borrow_denied"], 1.0, candidate_tuning(), passing)
-    assert third["action"] == "published"
-    assert state["published"]["peak_reversal_percent"] == 1.25
-    assert state["published"]["evidence"]["previous_value"] == 1.0
-    assert state["candidates"] == {}
-    again = lab.advance(state, day + timedelta(days=10), SCENARIO["baseline"], 1.0, candidate_tuning(), None)
-    assert again["action"] == "already_published"
-
-
-def test_a_failed_stress_scenario_rejects_the_candidate_and_holds_it_for_a_week():
-    state, day = lab._fresh_state(), date(2026, 12, 7)
-    lab.advance(state, day, SCENARIO["baseline"], 1.0, candidate_tuning(), None)
-    rejected = lab.advance(state, day + timedelta(days=1), SCENARIO["wide_slippage"], 1.0, candidate_tuning(), {"passed": False})
-    assert rejected["action"] == "rejected" and state["candidates"] == {}
-    held = lab.advance(state, day + timedelta(days=2), SCENARIO["baseline"], 1.0, candidate_tuning(), None)
-    assert held["action"] == "cooling_down"
-    after = lab.advance(state, day + timedelta(days=1 + lab.COOLDOWN_DAYS + 1), SCENARIO["baseline"], 1.0, candidate_tuning(), None)
-    assert after["action"] == "candidate"
-
-
-def test_old_scenario_passes_expire_and_missing_data_or_no_candidate_change_nothing():
-    state, day = lab._fresh_state(), date(2026, 12, 7)
-    lab.advance(state, day, SCENARIO["baseline"], 1.0, candidate_tuning(), None)
-    lab.advance(state, day + timedelta(days=1), SCENARIO["wide_slippage"], 1.0, candidate_tuning(), {"passed": True})
-    later = day + timedelta(days=lab.PASS_TTL_DAYS + 2)
-    outcome = lab.advance(state, later, SCENARIO["borrow_denied"], 1.0, candidate_tuning(), {"passed": True})
-    assert outcome["action"] == "candidate" and "(2/3 scenarios)" in outcome["note"]  # the stale passes no longer count
-    waiting = lab.advance(state, later, SCENARIO["baseline"], 1.0, {"status": "insufficient_data", "reason": "thin"}, None)
-    assert waiting["action"] == "waiting"
-    kept = lab.advance(state, later, SCENARIO["baseline"], 1.0, {"status": "ok", "best": None, "candidate": False, "reason": "no edge"}, None)
-    assert kept["action"] == "kept" and state["published"] is None
 
 
 def test_every_scenario_gets_its_turn_in_a_week_whether_or_not_the_market_is_open():
     week = [lab.scenario_for(date(2026, 12, 5) + timedelta(days=offset)).name for offset in range(7)]  # a Saturday first
     assert sorted(week) == sorted(scenario.name for scenario in lab.SCENARIOS)
     assert lab.scenario_for(date(2026, 12, 5)) is lab.scenario_for(date(2026, 12, 12))
-
-
-def test_state_from_another_epoch_or_lab_version_starts_over_and_bad_values_are_dropped(tmp_path):
-    path = tmp_path / lab.STATE_FILE
-    good = {**lab._fresh_state(), "history": [{"day": "2026-12-07", "scenario": "baseline", "action": "kept", "note": "x"}],
-            "published": {"peak_reversal_percent": 1.25, "at": "2026-12-07", "scenarios": [], "evidence": {}}}
-    path.write_text(json.dumps(good), encoding="utf-8")
-    assert lab._load_state(tmp_path)["published"]["peak_reversal_percent"] == 1.25
-    for change in ({"strategy_epoch": "premarket-v1"}, {"lab_version": 99}, {"version": 2}, {"candidates": []}):
-        path.write_text(json.dumps({**good, **change}), encoding="utf-8")
-        assert lab._load_state(tmp_path) == lab._fresh_state()
-    for bad in (99, 0.1, True, float("nan"), "1.2", None):
-        path.write_text(json.dumps({**good, "published": {"peak_reversal_percent": bad}}), encoding="utf-8")
-        state = lab._load_state(tmp_path)
-        assert state["published"] is None and state["history"] == good["history"]
-    path.write_text("{broken", encoding="utf-8")
-    assert lab._load_state(tmp_path) == lab._fresh_state()
-    assert [lab.valid_peak_value(value) for value in (0.4, 1.0, 2.5, 0.39, 2.51, True, "1", None, float("inf"))] == [True] * 3 + [False] * 6
-
-
-def test_findings_name_the_one_published_parameter_and_the_latest_decision():
-    state = lab._fresh_state()
-    moment = datetime(2026, 12, 7, 10, tzinfo=EASTERN)
-    empty = lab.findings_payload(state, moment, "abc")
-    assert empty["parameters"] == {} and empty["summary"] == "no strategy lab decision yet"
-    state["history"].append({"day": "2026-12-07", "scenario": "baseline", "action": "kept", "note": "no edge"})
-    state["published"] = {"peak_reversal_percent": 1.25, "evidence": {"samples": 400}}
-    payload = lab.findings_payload(state, moment, "abc")
-    assert payload["parameters"] == {"peak_reversal_percent": 1.25} and payload["evidence"] == {"samples": 400}
-    assert payload["summary"] == "2026-12-07 baseline: peak_reversal_percent kept - no edge"
-    assert (payload["generated_at"], payload["checked_at"]) == ("2026-12-07", moment.isoformat())
-    assert lab_parameters(payload) == {"peak_reversal_percent": 1.25}
 
 
 # --- Stamp convention and the exchange calendar -------------------------------------------------------
@@ -667,61 +534,14 @@ def test_peak_rosters_and_sample_caps_do_not_hide_the_next_affordable_symbol(tmp
 # --- The whole lab on a synthetic archive ------------------------------------------------------------
 
 
-def test_three_scenarios_publish_a_better_reversal_the_bot_can_read(research):
-    root, first = research
-    reports = [run(root, first + timedelta(days=offset)) for offset in range(3)]
-    assert [report["scenario"]["name"] for report in reports] == ["baseline", "wide_slippage", "borrow_denied"]
-    assert {report["status"] for report in reports} == {"ok"}
-    decisions = [report["peak"]["decision"] for report in reports]
-    assert [item["action"] for item in decisions] == ["candidate", "candidate", "published"]
-    assert "(1/3 scenarios)" in decisions[0]["note"] and "(2/3 scenarios)" in decisions[1]["note"]
-    for report in reports:
-        json.dumps(report, allow_nan=False)
-
-    peak, data = reports[-1]["peak"], reports[-1]["data"]
-    assert peak["samples"] >= 400 and peak["days"] >= 40 and peak["status"] == "ok"
-    assert peak["table"]["1.25"]["valid"]["hit"] == 100.0 and peak["table"]["1"]["valid"]["hit"] == 0.0
-    assert data["m5"]["stamp_convention"] == "start"
-    assert data["daily"]["symbols"] == SYMBOLS and data["daily"]["bad_rows"] == 0
-    # The daily replay uses the real screens: longs bought at the gap lose when the day fades, shorts win.
-    assert reports[0]["main"]["baseline"]["trades"] > 0 and reports[0]["main"]["baseline"]["win_rate"] == 0.0
-    fallback = reports[0]["fallback"]["baseline"]
-    assert fallback["all_days"]["win_rate"] == 100.0
-    assert 0 < fallback["needed_days"]["trades"] < fallback["all_days"]["trades"]
-
-    findings = json.loads((root / lab.FINDINGS_FILE).read_text(encoding="utf-8"))
-    assert findings["parameters"] == {"peak_reversal_percent": 1.25}
-    assert lab_parameters(findings) == {"peak_reversal_percent": 1.25}
-    assert findings["evidence"]["previous_value"] == 1.0
-    assert "peak_reversal_percent published" in findings["summary"]
-    state = json.loads((root / lab.STATE_FILE).read_text(encoding="utf-8"))
-    assert state["published"]["scenarios"] == ["baseline", "borrow_denied", "wide_slippage"]
-    assert [item["action"] for item in state["history"]] == ["candidate", "candidate", "published"]
-    assert not (root / lab.ERROR_FILE).exists()
-
-    text = log_text(root)
-    for tag in ("lab_start", "lab_affordability", "lab_data", "lab_main", "lab_fallback", "lab_recent", "lab_peak", "lab_peak_table",
-                "lab_stress", "lab_decision", "lab_limits"):
-        assert f"[{tag}]" in text, tag
-    assert "peak_reversal_percent published" in text
-
-
-def test_a_value_the_lab_already_leads_with_is_kept_and_nothing_is_published(research):
-    root, first = research
-    report = run(root, first, config=BotConfig(peak_reversal_percent=1.25))
-    assert report["peak"]["decision"]["action"] == "kept"
-    assert report["current_peak_reversal_percent"] == 1.25
-    assert json.loads((root / lab.FINDINGS_FILE).read_text(encoding="utf-8"))["parameters"] == {}
-
-
 def test_end_stamped_bars_are_shifted_back_so_the_answer_does_not_change(tmp_path):
     first = first_day_with("baseline", date(2026, 12, 7))
     build_m5(tmp_path, build_daily(tmp_path, first - timedelta(days=1))[-M5_DAYS:], shifts=[5] * SYMBOLS)
     report = run(tmp_path, first)
     info = report["data"]["m5"]
     assert info["stamp_convention"] == "end" and info["stamp_votes"]["end"] > info["stamp_votes"]["start"]
-    assert report["peak"]["decision"]["action"] == "candidate"
-    assert report["peak"]["table"]["1.25"]["valid"]["hit"] == 100.0
+    assert report["m5"]["status"] == "ok" and report["m5"]["samples"] > 0
+    assert "peak" not in report
     assert "END-stamped" in log_text(tmp_path)
 
 
@@ -730,10 +550,10 @@ def test_stamps_that_cannot_be_told_apart_skip_tuning_instead_of_guessing(tmp_pa
     build_m5(tmp_path, build_daily(tmp_path, first - timedelta(days=1))[-M5_DAYS:], shifts=[0] * 5 + [5] * 5)
     report = run(tmp_path, first)
     assert report["data"]["m5"]["stamp_convention"] == "unclear"
-    assert report["peak"] == {"status": "stamp_convention_unclear"}
+    assert report["m5"] == {"status": "stamp_convention_unclear", "samples": 0}
     assert json.loads((tmp_path / lab.STATE_FILE).read_text(encoding="utf-8"))["history"][-1]["action"] == "waiting"
     assert json.loads((tmp_path / lab.FINDINGS_FILE).read_text(encoding="utf-8"))["parameters"] == {}
-    assert "peak tuning skipped" in log_text(tmp_path)
+    assert "M5 study skipped" in log_text(tmp_path)
 
 
 def test_without_five_minute_history_the_lab_still_replays_daily_bars_and_waits(research):
@@ -742,8 +562,7 @@ def test_without_five_minute_history_the_lab_still_replays_daily_bars_and_waits(
         shutil.rmtree(folder)
     report = run(root, first)
     assert report["status"] == "ok" and report["main"]["baseline"]["trades"] > 0
-    assert report["peak"]["status"] == "insufficient_data" and report["peak"]["samples"] == 0
-    assert report["peak"]["decision"]["action"] == "waiting"
+    assert report["m5"]["status"] == "insufficient_data" and report["m5"]["samples"] == 0
     assert json.loads((root / lab.FINDINGS_FILE).read_text(encoding="utf-8"))["parameters"] == {}
 
 
@@ -770,13 +589,13 @@ def test_a_second_pass_does_nothing_until_there_is_new_data_and_six_hours_have_p
 def test_changing_lab_cash_replays_the_archive_without_reusing_other_budget_evidence(research):
     root, first = research
     one = run(root, first)
-    assert one["peak"]["decision"]["action"] == "candidate"
+    assert one["m5"]["samples"] > 0
     two = run(root, first, hour=16, starting_cash=50)
     assert two["run_key"] != one["run_key"]
     assert two["starting_cash"] == 50
-    assert two["peak"]["samples"] == 0  # the synthetic M5 entry is $100
+    assert two["m5"]["samples"] == 0  # the synthetic M5 entry is $100
     state = json.loads((root / lab.STATE_FILE).read_text(encoding="utf-8"))
-    assert state["starting_cash"] == 50 and state["candidates"] == {}
+    assert state["starting_cash"] == 50 and "candidates" not in state
     assert "simulated starting cash=$50.00" in log_text(root)
 
 
@@ -829,30 +648,26 @@ def test_m1_study_requires_real_rth_edges_and_grades_the_actual_closing_minute_o
     picks = tuple((s, True) for s in ("TEST", "AMB", "THIN", "NOTM1"))
     days = [lab.DayPicks(day.toordinal(), 10, (), (), picks) for day in (holiday, early, full)]
     result = lab.m1_precision_study(tmp_path / "webull" / "bars", days, holiday.toordinal(), BotConfig(),
-                                    lab.SCENARIOS[0], 1.0, lab.Budget(30), 1000, 1)
+                                    lab.SCENARIOS[0], lab.Budget(30), 1000)
     coverage = result["coverage"]
     assert coverage["stamp_days"] == {"start": 2, "end": 1}
     assert (coverage["unresolved_edges"], coverage["thin_days"], coverage["rejected_pages"]) == (1, 1, 1)
-    assert (result["samples"], result["days"], result["status"], result["promotion_eligible"]) == (2, 2, "insufficient_data", False)
-    assert result["recent_pre_flatten_extrema"][-1] == {
-        "date": full.isoformat(), "symbol": "TEST", "extreme": "high", "observed_price": 100,
-        "first_extreme_bar_start_et": "09:30"}
-    for split in ("train", "valid"):
-        metrics = result["table"]["1"][split]
-        assert metrics["trigger"] == 0 and metrics["ret"] == pytest.approx((101 * .999 / (100 * 1.001) - 1) * 100, abs=.001)
+    assert (result["samples"], result["days"], result["status"], result["promotion_eligible"]) == (2, 2, "ok", False)
+    metrics = result["baseline"]
+    assert metrics["stop_rate"] == 0 and metrics["mean_return"] == pytest.approx((101 * .999 / (100 * 1.001) - 1) * 100, abs=.001)
 
 
 def test_m1_late_entry_uses_fifteen_elapsed_minutes_not_three_or_fifteen_observed_bars():
     minutes = [lab.OPEN_MINUTE + i for i in range(60) if i not in (3, 4)]
     path = [(200.0,) * 4 if m == lab.OPEN_MINUTE + 15 else (100.0,) * 4 for m in minutes]
     sample = lab.M1Day(1, "TEST", True, path, minutes, 100.0)
-    assert not lab.simulate_samples([sample], (1.0,), SCENARIO["late_entry"], BotConfig(), starting_cash=150).days
+    assert not lab.simulate_samples([sample], SCENARIO["late_entry"], BotConfig(), starting_cash=150)
     missing = minutes.index(lab.OPEN_MINUTE + 15)
     del minutes[missing], path[missing]
-    assert not lab.simulate_samples([sample], (1.0,), SCENARIO["late_entry"], BotConfig(), starting_cash=1000).days
+    assert not lab.simulate_samples([sample], SCENARIO["late_entry"], BotConfig(), starting_cash=1000)
 
 
-def test_m1_precision_is_distinct_from_the_promotable_m5_tape(research):
+def test_m1_precision_is_distinct_from_the_advisory_m5_tape(research):
     root, first = research
     days = weekdays(first - timedelta(days=1), 12)
     for day in days:
@@ -860,8 +675,8 @@ def test_m1_precision_is_distinct_from_the_promotable_m5_tape(research):
     report = run(root, first)
     m1 = report["m1_precision"]
     assert 0 < m1["samples"] <= len(days) and m1["advisory_only"] and not m1["promotion_eligible"]
-    assert report["peak"]["samples"] == report["data"]["m5"]["samples"] > m1["samples"]
-    assert report["peak"]["decision"]["action"] == "candidate" and not report["published"]
+    assert report["m5"]["samples"] == report["data"]["m5"]["samples"] > m1["samples"]
+    assert "peak" not in report and not report["published"]
     assert "[lab_m1] advisory only" in log_text(root)
 
 

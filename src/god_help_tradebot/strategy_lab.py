@@ -2,20 +2,14 @@
 
 The research worker runs this on every launch, market open or closed. It reads the bar archive the
 history collector keeps under `research/webull/bars` (about five years of daily bars and up to 180 days
-of intraday bars) and does four things:
+of intraday bars):
 
 * replays the live main screens (momentum, pre-pop, fade, loser) and the loose weakest-read fallback on
   every stored trading day, so the log shows what the strategy would really have done;
-* simulates the signal-driven peak exit on five-minute bars for a grid of reversal sizes and grades each
-  exit with the very rule the live peak logger uses (`state.peak_allowed_percent`);
-* repeats the peak study separately on actual regular-session M1 bars, when available, as an advisory
-  precision check (never another vote for publication);
-* publishes ONE tuned parameter, `peak_reversal_percent`, to `lab-findings.json` - only after the
-  candidate beat the current value on both halves of the data and then survived a rotating stress
-  scenario on separate days (wider slippage, refused borrows, late entries, bootstrap resamples, the most
-  recent regime, exits that fill at the bar's worst price).
+* simulates the fixed 10% stop and closing-minute exit on M5 and separately on observed M1 bars;
+* rotates stress scenarios without publishing strategy parameters.
 
-Entry-side results are advisory: they are written to the report and the log but never applied.
+All bar results are advisory: they are written to the report and log but never applied.
 `strategy_lab.log` records every step in plain words so the lab's real work can be read at any time.
 """
 
@@ -37,7 +31,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple
 
-from .config import LAB_BOUNDS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
+from .config import LEGACY_PEAK_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .monitor import FALLBACK_MIN_VOLUME
 from .orderflow import market_time
 from .research import LAB_FINDINGS_VERSION, read_json, write_json
@@ -51,19 +45,15 @@ from .screen import (
     screen_loser_candidates,
     screen_prepop_candidates,
 )
-from .state import peak_allowed_percent
 from .webull_history import MAX_M1_KEYS, M1_BUDGET, normalize_symbol
 
-LAB_VERSION = 2
+LAB_VERSION = 3
 STARTING_CASH = 100_000.0
 REPORT_FILE = "strategy-lab.json"
 FINDINGS_FILE = "lab-findings.json"
 STATE_FILE = "strategy-lab-state.json"
 ERROR_FILE = "strategy-lab-error.json"
 LOG_FILE = "strategy_lab.log"
-
-PEAK_BOUNDS = LAB_BOUNDS["peak_reversal_percent"]
-GRID = (0.4, 0.5, 0.6, 0.75, 0.9, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5)
 
 # Daily replay: the 09:25 read is proxied by the open against the prior close.
 MIN_PRIOR_ROWS = 11  # prior close, then ten earlier sessions for the average volume
@@ -72,28 +62,15 @@ MIN_DAY_SYMBOLS = 10
 MAX_ROWS_PER_SYMBOL = 4095  # row indexes share a 12-bit code with the symbol index
 RECENT_DAILY_DAYS = 252
 
-# Five-minute peak study.
+# Intraday stop/close studies.
 M5_WINDOW_DAYS = 180
 RANKED_PER_DAY = 25
 SAMPLES_PER_DAY = 10
 COVERAGE = 0.90
 OPEN_MINUTE = 570
-MIN_TRADE_BARS = 6
 M1_STUDY_SECONDS = 90.0  # within, not in addition to, the worker deadline
 
-# Publication gates.
-TRAIN_SHARE = 0.70
-MIN_TRAIN = 200
-MIN_VALID = 80
-MIN_DAYS = 40
-EDGE_PP = 2.0
-RETURN_SLACK_PP = 0.10
-STRESS_SLACK_PP = 1.0
 BOOTSTRAP_ROUNDS = 200
-BOOTSTRAP_PASS = 0.70
-PASSES_REQUIRED = 3  # the baseline gates plus two distinct stress scenarios
-PASS_TTL_DAYS = 14
-COOLDOWN_DAYS = 7
 HISTORY_LIMIT = 60
 BUDGET_SECONDS = 600.0
 MIN_RERUN = timedelta(hours=6)  # the collector adds pages every minute; re-running more often only repeats the same answer
@@ -101,9 +78,9 @@ MIN_RERUN = timedelta(hours=6)  # the collector adds pages every minute; re-runn
 LIMITS = (
     "Signals are rebuilt from bars only (no historical news, analytics, order book or quotes); the 09:25 read is proxied by the open against the prior close.",
     "Daily prices are forward-adjusted, so historical affordability is approximate; symbols were collected because they recently moved, which favors survivors and past winners.",
-    "Five-minute history reaches back about 180 days, so peak tuning uses only those days and the most explosive collected movers.",
-    "The separate one-minute precision study uses observed, unadjusted Webull regular-session bars only. Missing minutes are not filled, OHLC cannot resolve intra-minute price order or executable fills, and M1 cannot publish or add votes to M5.",
-    "The live bot confirms a peak over several 5-second samples; the replay exits the moment a level trades, so real exits lag it.",
+    "Daily closes are a coarse proxy, not the 15:59 price. M5 cannot resolve 15:59: it exits at the final five-minute bar OPEN (normally 15:55), excluding that bar's future range. Only M1 uses the observed closing-minute open.",
+    "Intraday studies evaluate ranked candidate samples, not verified historical live selections. Both tiers have a 10% stop; M1/M5 fallback samples wait until the configured fallback time.",
+    "The separate one-minute study uses observed, unadjusted Webull regular-session bars only. Missing minutes are not filled, OHLC cannot resolve intra-minute execution or guarantee fills, and no bar study can publish live parameters.",
     "The fallback replay enters at the open on daily bars; the live fallback waits about an hour.",
     "The bar archive is a backfill that is never refreshed: a symbol's newest bar is the day the collector first saw it, so the latest market days (and, over months, the 180-day five-minute window) age until new symbols are collected.",
     "Affordability uses simulated, unleveraged cash, not the live account: daily replays compound whole-share P&L (assuming full allocation including limit tails); each independent five-minute sample starts with the initial cash. Historical margin, fees and partial fills are not modeled here.",
@@ -118,7 +95,7 @@ class Scenario:
     borrow_denied: float = 0.0  # share of short entries the borrow desk refuses
     entry_delay_bars: int = 0  # five-minute bars skipped before entering
     entry_drift: float = 0.0  # daily replay: share of the open-to-extreme move already gone at entry
-    gap_through: bool = False  # peak exits fill at the bar's worst price (bounded by the broker stop)
+    gap_through: bool = False  # stress stop execution at the touched bar's worst price
     bootstrap: bool = False
     recent_only: bool = False
 
@@ -131,7 +108,7 @@ SCENARIOS = (
              entry_delay_bars=3, entry_drift=0.25),
     Scenario("bootstrap", "200 resamples of the days with replacement", bootstrap=True),
     Scenario("recent_regime", "only the most recent 40% of days", recent_only=True),
-    Scenario("gap_through", "peak exits fill at the worst price of the bar", gap_through=True),
+    Scenario("gap_through", "stop exits fill at the worst price of the bar; losses can exceed 10%", gap_through=True),
 )
 
 
@@ -420,7 +397,10 @@ def build_day_picks(store: DailyStore, config: BotConfig, first_m5_ordinal: int,
                      for item, profile in rank_main(snapshots, config))
         fallback = tuple(pick(snapshot.symbol, long, "fallback", score)
                          for score, snapshot, long in rank_fallback(snapshots, config))
-        explosive = rank_explosive(snapshots, config, starting_cash) if ordinal >= first_m5_ordinal else ()
+        affordable_main = tuple(item for item in main if item.day_open <= starting_cash)
+        intraday = affordable_main or fallback
+        explosive = tuple((item.symbol, item.long) for item in intraday if item.day_open <= starting_cash)[:RANKED_PER_DAY] \
+            if ordinal >= first_m5_ordinal else ()
         days.append(DayPicks(ordinal, len(snapshots), main, fallback, explosive))
     return days
 
@@ -468,7 +448,7 @@ def _cash_after_trade(cash: float, pick: Pick, trade: Trade, scenario: Scenario)
 
 def replay_trades(days: list[DayPicks], scenario: Scenario, config: BotConfig,
                   *, starting_cash: float = STARTING_CASH) -> dict[str, list[Trade]]:
-    """Main = best roster pick with the 10% stop; fallback = weakest read, no stop, only when main found nothing."""
+    """Both tiers use the 10% stop; fallback is used only when main found nothing affordable."""
     if not math.isfinite(starting_cash) or starting_cash <= 0:
         raise ValueError("strategy lab starting cash must be finite and positive")
     if scenario.recent_only:
@@ -486,12 +466,12 @@ def replay_trades(days: list[DayPicks], scenario: Scenario, config: BotConfig,
         else:
             backup = _first_allowed(day.fallback, day.ordinal, scenario, cash)
             if backup is not None:
-                trade = daily_trade(day.ordinal, backup, scenario, None)
+                trade = daily_trade(day.ordinal, backup, scenario, config.stop_pct)
                 needed.append(trade)
                 cash = _cash_after_trade(cash, backup, trade, scenario)
         backup = _first_allowed(day.fallback, day.ordinal, scenario, fallback_cash)
         if backup is not None:
-            trade = daily_trade(day.ordinal, backup, scenario, None)
+            trade = daily_trade(day.ordinal, backup, scenario, config.stop_pct)
             every.append(trade)
             fallback_cash = _cash_after_trade(fallback_cash, backup, trade, scenario)
     return {"main": main, "fallback_needed": needed, "fallback_all": every}
@@ -531,7 +511,7 @@ def _quantile(values: list[float], q: float) -> float:
     return ordered[min(len(ordered) - 1, max(0, round(q * (len(ordered) - 1))))]
 
 
-# --- Five-minute peak study ------------------------------------------------------------------------
+# --- Intraday fixed-stop / closing-minute studies --------------------------------------------------
 
 
 class M5Day(NamedTuple):
@@ -539,6 +519,8 @@ class M5Day(NamedTuple):
     symbol: str
     long: bool
     bars: list[tuple[float, float, float, float]]  # (open, high, low, close), regular session only
+    profile: str = "main"
+    minutes: tuple[int, ...] = ()
 
 
 class M1Day(NamedTuple):
@@ -548,185 +530,55 @@ class M1Day(NamedTuple):
     bars: list[tuple[float, float, float, float]]
     minutes: list[int]
     flatten_open: float  # observed open of the closing minute, not its eventual high/low/close
+    profile: str = "main"
 
 
-class Outcome(NamedTuple):
-    hit: bool
-    ret: float
-    triggered: bool
-
-
-@dataclass
-class Tape:
-    """Outcomes of every candidate reversal on the same samples, aligned by sample index."""
-
-    days: list[int]
-    symbols: list[str]
-    table: dict[float, list[Outcome]]
-
-
-def simulate_exit(bars: list[tuple[float, float, float, float]], long: bool, reversal: float, *, stop_fraction: float,
-                  slippage: float, gap_through: bool = False, flatten_open: float | None = None) -> tuple[float, float, str]:
-    """Replay one main trade over (open, high, low, close) bars; returns (entry, exit, kind).
-
-    The trade enters at the first bar's open. A peak exit fires the moment price gives back `reversal`
-    percent from the best price since entry; the level is taken from the PREVIOUS best, so a same-bar
-    spike never hides a drop, and a bar that makes a new extreme and closes `reversal` percent off it
-    also fires. The broker stop sits `stop_fraction` from entry. With `gap_through` an exit lands at the
-    worst price of the bar (never beyond the stop) to model a lagging exit. Anything still open at the
-    end leaves at the last close, which is the closing-minute flatten and never counts as a peak.
-    """
+def simulate_exit(bars: list[tuple[float, float, float, float]], long: bool, *, stop_fraction: float,
+                  slippage: float, gap_through: bool = False, flatten_open: float) -> tuple[float, float, str]:
+    """Stop or timed exit only; bars exclude the closing-minute proxy's future range."""
     slip = slippage / 100
-    ratio = reversal / 100
-    first = bars[0][0]
-    entry = first * (1 + slip) if long else first * (1 - slip)
-    stop = entry * (1 - stop_fraction) if long else entry * (1 + stop_fraction)
-    best = entry
-    for bar_open, bar_high, bar_low, bar_close in bars:
-        if long:
-            level = max(best * (1 - ratio), stop)
-            if bar_low <= level:
-                fill = min(bar_open, level)
-                if gap_through and bar_open > stop:
-                    fill = min(fill, max(bar_low, stop))
-                return entry, fill * (1 - slip), "stop" if level == stop else "peak"
-            best = max(best, bar_high)
-            level = max(best * (1 - ratio), stop)
-            if bar_close <= level:
-                fill = min(level, max(bar_low, stop)) if gap_through else level
-                return entry, fill * (1 - slip), "peak"
-        else:
-            level = min(best * (1 + ratio), stop)
-            if bar_high >= level:
-                fill = max(bar_open, level)
-                if gap_through and bar_open < stop:
-                    fill = max(fill, min(bar_high, stop))
-                return entry, fill * (1 + slip), "stop" if level == stop else "peak"
-            best = min(best, bar_low)
-            level = min(best * (1 + ratio), stop)
-            if bar_close >= level:
-                fill = max(level, min(bar_high, stop)) if gap_through else level
-                return entry, fill * (1 + slip), "peak"
-    last = bars[-1][3] if flatten_open is None else flatten_open
-    return entry, last * (1 - slip) if long else last * (1 + slip), "close"
+    entry = bars[0][0] * (1 + slip if long else 1 - slip)
+    stop = entry * (1 - stop_fraction if long else 1 + stop_fraction)
+    for bar_open, bar_high, bar_low, _ in bars:
+        if long and bar_low <= stop:
+            fill = bar_low if gap_through else min(bar_open, stop)
+            return entry, fill * (1 - slip), "stop"
+        if not long and bar_high >= stop:
+            fill = bar_high if gap_through else max(bar_open, stop)
+            return entry, fill * (1 + slip), "stop"
+    return entry, flatten_open * (1 - slip if long else 1 + slip), "close"
 
 
-def simulate_samples(samples: Iterable[M5Day | M1Day], values: Iterable[float], scenario: Scenario, config: BotConfig,
-                     *, starting_cash: float = STARTING_CASH) -> Tape:
-    tape = Tape([], [], {value: [] for value in values})
+def simulate_samples(samples: Iterable[M5Day | M1Day], scenario: Scenario, config: BotConfig,
+                     *, starting_cash: float = STARTING_CASH) -> list[Trade]:
+    trades = []
     for sample in samples:
         if not sample.long and borrow_denied(sample.symbol, sample.ordinal, scenario.borrow_denied):
             continue
-        delay = scenario.entry_delay_bars
-        if isinstance(sample, M1Day):
-            entry_minute = OPEN_MINUTE + delay * 5
-            if entry_minute not in sample.minutes:
-                continue
-            delay = sample.minutes.index(entry_minute)
-        bars = sample.bars[delay:]
-        if len(bars) < MIN_TRADE_BARS * (5 if isinstance(sample, M1Day) else 1):
+        start = OPEN_MINUTE + scenario.entry_delay_bars * 5
+        if sample.profile == "fallback":
+            start += config.fallback_after_minutes
+        minutes = sample.minutes or tuple(OPEN_MINUTE + i * 5 for i in range(len(sample.bars)))
+        if start not in minutes:
             continue
-        if bars[0][0] * (1 + scenario.slippage / 100 if sample.long else 1) > starting_cash:
+        offset = minutes.index(start)
+        bars = sample.bars[offset:] if isinstance(sample, M1Day) else sample.bars[offset:-1]
+        if not bars or bars[0][0] * (1 + scenario.slippage / 100 if sample.long else 1) > starting_cash:
             continue
-        high = max(bar[1] for bar in bars)
-        low = min(bar[2] for bar in bars)
-        extreme = high if sample.long else low
-        allowed = float(peak_allowed_percent(Decimal(str(extreme)), Decimal(str(high)), Decimal(str(low)),
-                                             config.peak_review_tolerance_percent, config.peak_review_range_fraction))
-        tape.days.append(sample.ordinal)
-        tape.symbols.append(sample.symbol)
-        for value, outcomes in tape.table.items():
-            entry, exit_price, kind = simulate_exit(bars, sample.long, value, stop_fraction=config.stop_pct,
-                                                    slippage=scenario.slippage, gap_through=scenario.gap_through,
-                                                    flatten_open=sample.flatten_open if isinstance(sample, M1Day) else None)
-            ret = ((exit_price / entry - 1) if sample.long else (1 - exit_price / entry)) * 100
-            # Slippage can carry a fill just past the traded range; grade the price the tape actually printed.
-            distance = abs(min(max(exit_price, low), high) - extreme) / extreme * 100
-            outcomes.append(Outcome(kind != "close" and distance <= allowed, ret, kind != "close"))
-    return tape
+        flatten = sample.flatten_open if isinstance(sample, M1Day) else sample.bars[-1][0]
+        entry, exit_price, kind = simulate_exit(bars, sample.long, stop_fraction=config.stop_pct,
+                                                slippage=scenario.slippage, gap_through=scenario.gap_through,
+                                                flatten_open=flatten)
+        ret = (exit_price / entry - 1 if sample.long else 1 - exit_price / entry) * 100
+        best = max(bar[1] for bar in bars) if sample.long else min(bar[2] for bar in bars)
+        ceiling = (best / entry - 1 if sample.long else 1 - best / entry) * 100
+        trades.append(Trade(sample.ordinal, sample.symbol, sample.long, sample.profile, ret, kind, ceiling))
+    return trades
 
 
-def _split(days: list[int]) -> tuple[list[int], list[int]]:
-    """Chronological split by day: the first 70% of days train, the rest validate."""
-    unique = sorted(set(days))
-    if len(unique) < 2:
-        return list(range(len(days))), []
-    last_train = unique[max(1, int(len(unique) * TRAIN_SHARE)) - 1]
-    return ([index for index, day in enumerate(days) if day <= last_train],
-            [index for index, day in enumerate(days) if day > last_train])
-
-
-def _rates(outcomes: list[Outcome], indices: list[int]) -> dict[str, float]:
-    if not indices:
-        return {"n": 0, "hit": 0.0, "ret": 0.0, "trigger": 0.0}
-    chosen = [outcomes[index] for index in indices]
-    return {"n": len(chosen), "hit": round(100 * sum(item.hit for item in chosen) / len(chosen), 2),
-            "ret": round(statistics.fmean(item.ret for item in chosen), 3),
-            "trigger": round(100 * sum(item.triggered for item in chosen) / len(chosen), 1)}
-
-
-def tune(tape: Tape, current: float) -> dict[str, Any]:
-    """Pick the reversal with the best training hit rate, then require it to beat `current` on both halves."""
-    train, valid = _split(tape.days)
-    days = len(set(tape.days))
-    rows = {value: {"train": _rates(outcomes, train), "valid": _rates(outcomes, valid)} for value, outcomes in tape.table.items()}
-    result: dict[str, Any] = {"rows": rows, "samples": len(tape.days), "days": days, "train": len(train), "valid": len(valid),
-                              "best": None, "candidate": False, "status": "ok", "reason": ""}
-    if len(train) < MIN_TRAIN or len(valid) < MIN_VALID or days < MIN_DAYS:
-        result["status"] = "insufficient_data"
-        result["reason"] = (f"{len(train)}/{MIN_TRAIN} training samples, {len(valid)}/{MIN_VALID} validation samples, "
-                            f"{days}/{MIN_DAYS} days")
-        return result
-    top = max(item["train"]["hit"] for item in rows.values())
-    contenders = [value for value, item in rows.items() if item["train"]["hit"] >= top - 0.5]
-    best = max(contenders, key=lambda value: (rows[value]["train"]["ret"], -abs(value - current)))
-    result["best"] = best
-    if best == current:
-        result["reason"] = "the current value already leads on the training half"
-        return result
-    gain_train = rows[best]["train"]["hit"] - rows[current]["train"]["hit"]
-    gain_valid = rows[best]["valid"]["hit"] - rows[current]["valid"]["hit"]
-    return_gap = rows[best]["valid"]["ret"] - rows[current]["valid"]["ret"]
-    result.update(gain_train=round(gain_train, 2), gain_valid=round(gain_valid, 2), return_gap=round(return_gap, 3))
-    if gain_train < EDGE_PP or gain_valid < EDGE_PP:
-        result["reason"] = (f"{best:.2f}% beats {current:.2f}% by {gain_train:+.1f}pp training / {gain_valid:+.1f}pp validation; "
-                            f"{EDGE_PP:.0f}pp is required on both")
-    elif return_gap < -RETURN_SLACK_PP:
-        result["reason"] = f"{best:.2f}% hits more peaks but its validation return is {return_gap:+.2f}pp worse"
-    else:
-        result["candidate"] = True
-        result["reason"] = f"{best:.2f}% beats {current:.2f}% by {gain_train:+.1f}pp training / {gain_valid:+.1f}pp validation"
-    return result
-
-
-def stress_check(scenario: Scenario, base: Tape, stressed: Tape | None, current: float, best: float, seed: int) -> dict[str, Any]:
-    """Does the candidate still hold up under the day's stress? Hit rates are compared on validation days."""
-    if scenario.bootstrap:
-        by_day: dict[int, list[int]] = {}
-        for index, day in enumerate(base.days):
-            by_day.setdefault(day, []).append(index)
-        keys = sorted(by_day)
-        gain = {day: sum(base.table[best][i].hit for i in by_day[day]) - sum(base.table[current][i].hit for i in by_day[day])
-                for day in keys}
-        rng = random.Random(seed)
-        diffs = []
-        for _ in range(BOOTSTRAP_ROUNDS):
-            drawn = [keys[rng.randrange(len(keys))] for _ in keys]
-            diffs.append(100.0 * sum(gain[day] for day in drawn) / sum(len(by_day[day]) for day in drawn))
-        better = sum(1 for diff in diffs if diff > 0) / len(diffs)
-        return {"passed": better >= BOOTSTRAP_PASS, "better_share": round(better, 3),
-                "gain_pp_5_50_95": [round(_quantile(diffs, q), 2) for q in (0.05, 0.5, 0.95)]}
-    tape = base if stressed is None else stressed
-    if scenario.recent_only:
-        keys = sorted(set(tape.days))
-        cutoff = keys[int(len(keys) * 0.6)]
-        indices = [index for index, day in enumerate(tape.days) if day >= cutoff]
-    else:
-        indices = _split(tape.days)[1]
-    cur = _rates(tape.table[current], indices)
-    cand = _rates(tape.table[best], indices)
-    return {"passed": cand["n"] > 0 and cand["hit"] >= cur["hit"] - STRESS_SLACK_PP,
-            "current_hit": cur["hit"], "candidate_hit": cand["hit"], "samples": cand["n"]}
+def _sample_profile(day: DayPicks, symbol: str, long: bool) -> str:
+    return next((pick.profile for pick in (*day.main, *day.fallback)
+                 if pick.symbol == symbol and pick.long == long), "main")
 
 
 def _pack_day(rows: dict[int, tuple[float, float, float, float, float]]) -> array:
@@ -807,13 +659,16 @@ def regular_bars(packed: array, shift: int, close_minute: int) -> list[tuple[flo
     """Regular-session bars of one day, or None when the open bar is missing or fewer than 90% of bars exist."""
     bars = []
     first = None
+    last = None
     for index in range(0, len(packed), 6):
         minute = int(packed[index]) - shift
         if OPEN_MINUTE <= minute < close_minute:
             if first is None:
                 first = minute
+            last = minute
             bars.append((packed[index + 1], packed[index + 2], packed[index + 3], packed[index + 4]))
-    if first != OPEN_MINUTE or len(bars) < COVERAGE * ((close_minute - OPEN_MINUTE) // 5):
+    if (first != OPEN_MINUTE or last != close_minute - 5
+            or len(bars) < COVERAGE * ((close_minute - OPEN_MINUTE) // 5)):
         return None
     return bars
 
@@ -862,8 +717,10 @@ def collect_m5_samples(bars_dir: Path, days: list[DayPicks], first_ordinal: int,
             for symbol, long in day.explosive:
                 packed = raw.get((day.ordinal, symbol))
                 bars = None if packed is None else regular_bars(packed, shift, close_minute)
-                if bars is not None and bars[0][0] <= starting_cash:
-                    samples.append(M5Day(day.ordinal, symbol, long, bars))
+                if packed is not None and bars is not None and bars[0][0] <= starting_cash:
+                    minutes = tuple(int(packed[i]) - shift for i in range(0, len(packed), 6)
+                                    if OPEN_MINUTE <= int(packed[i]) - shift < close_minute)
+                    samples.append(M5Day(day.ordinal, symbol, long, bars, _sample_profile(day, symbol, long), minutes))
                     taken += 1
                     if taken >= SAMPLES_PER_DAY:
                         break
@@ -938,8 +795,8 @@ def _m1_days(folder: Path, symbol: str, wanted: dict[int, int], info: dict[str, 
 
 
 def m1_precision_study(bars_dir: Path, days: list[DayPicks], first_ordinal: int, config: BotConfig,
-                       scenario: Scenario, current: float, budget: Budget, starting_cash: float, seed: int) -> dict[str, Any]:
-    """Independent M1 tape; overlapping M1/M5 symbol-days are never pooled or sent to advance()."""
+                       scenario: Scenario, budget: Budget, starting_cash: float) -> dict[str, Any]:
+    """Independent M1 stop/close study; M1/M5 symbol-days are never pooled."""
     folders = sorted(folder for folder in bars_dir.glob("*-M1") if folder.is_dir())
     info: dict[str, Any] = {"archives": len(folders), "timespan": "M1", "source": "Webull OpenAPI RTH",
                             "bytes_read": 0, "rejected_pages": 0, "conflicting_days": 0, "unresolved_edges": 0,
@@ -974,9 +831,7 @@ def m1_precision_study(bars_dir: Path, days: list[DayPicks], first_ordinal: int,
         return {**result, "status": "m1_archive_byte_budget_exceeded"}
     info["usable_before_cash_and_sample_cap"] = len(packed)
 
-    recent: list[dict[str, Any]] = []
-
-    def samples(*, record: bool = False) -> Iterable[M1Day]:
+    def samples() -> Iterable[M1Day]:
         # Keep the archive columnar. Only the symbol-day currently being simulated needs boxed OHLC.
         for day in days:
             taken = 0
@@ -989,117 +844,62 @@ def m1_precision_study(bars_dir: Path, days: list[DayPicks], first_ordinal: int,
                     continue
                 bars = [(rows[i + 1], rows[i + 2], rows[i + 3], rows[i + 4]) for i in range(0, len(rows) - 6, 6)]
                 minutes = [int(x) for x in rows[:-6:6]]
-                if record and rows[1] * (1 + SCENARIOS[0].slippage / 100 if long else 1) <= starting_cash:
-                    extreme = (max if long else min)(range(len(bars)), key=lambda i: bars[i][1 if long else 2])
-                    hh, mm = divmod(minutes[extreme], 60)
-                    recent.append({"date": date.fromordinal(day.ordinal).isoformat(), "symbol": symbol,
-                                   "extreme": "high" if long else "low", "observed_price": bars[extreme][1 if long else 2],
-                                   "first_extreme_bar_start_et": f"{hh:02}:{mm:02}"})
-                    del recent[:-5]
-                yield M1Day(day.ordinal, symbol, long, bars, minutes, rows[-5])
+                yield M1Day(day.ordinal, symbol, long, bars, minutes, rows[-5], _sample_profile(day, symbol, long))
                 taken += 1
                 if taken >= SAMPLES_PER_DAY:
                     break
 
-    values = sorted(set(GRID) | {current})
     try:
-        base = simulate_samples(samples(record=True), values, SCENARIOS[0], config, starting_cash=starting_cash)
+        base = simulate_samples(samples(), SCENARIOS[0], config, starting_cash=starting_cash)
         budget.check()
-        tuning = tune(base, current)
-        result.update(current=current, samples=tuning["samples"], days=tuning["days"], train=tuning["train"],
-                      valid=tuning["valid"], status=tuning["status"], reason=tuning["reason"], best=tuning["best"],
-                      table={f"{value:.4g}": row for value, row in tuning["rows"].items()}, recent_pre_flatten_extrema=recent)
-        if tuning["candidate"] and scenario.name != "baseline":
-            stressed = None if scenario.bootstrap or scenario.recent_only else simulate_samples(
-                samples(), (current, tuning["best"]), scenario, config, starting_cash=starting_cash)
-            result["stress"] = {"scenario": scenario.name, **stress_check(scenario, base, stressed, current, tuning["best"], seed)}
+        result.update(samples=len(base), days=len({trade.ordinal for trade in base}),
+                      status="ok" if base else "insufficient_data", baseline=summarize(base))
+        if scenario.name != "baseline":
+            stressed = simulate_samples(samples(), scenario, config, starting_cash=starting_cash)
+            if scenario.recent_only:
+                keys = sorted({trade.ordinal for trade in stressed})
+                stressed = [trade for trade in stressed if trade.ordinal >= keys[int(len(keys) * .6)]] if keys else []
+            result["stress"] = {"scenario": scenario.name, **summarize(
+                stressed, bootstrap_seed=first_ordinal if scenario.bootstrap else None)}
         budget.check()
     except LabBudgetExceeded:
         return {"advisory_only": True, "promotion_eligible": False, "coverage": info, "status": "time_budget_exceeded"}
     return result
 
 
-# --- Promotion state ---------------------------------------------------------------------------------
+# --- Advisory run state ------------------------------------------------------------------------------
 
 
 def _fresh_state() -> dict[str, Any]:
-    return {"version": 1, "lab_version": LAB_VERSION, "strategy_epoch": STRATEGY_EPOCH, "candidates": {},
-            "cooldowns": {}, "published": None, "history": [], "last_run": None}
-
-
-def valid_peak_value(value: Any) -> bool:
-    return (not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
-            and PEAK_BOUNDS[0] <= value <= PEAK_BOUNDS[1])
+    return {"version": 1, "lab_version": LAB_VERSION, "strategy_epoch": STRATEGY_EPOCH,
+            "history": [], "last_run": None}
 
 
 def _load_state(root: Path) -> dict[str, Any]:
     try:
         state = read_json(root / STATE_FILE)
-    except (OSError, ValueError):
-        return _fresh_state()
+    except (OSError, ValueError) as error:
+        raise ValueError("Cannot read strategy lab state; preserve and reconcile it before retrying") from error
     if (not isinstance(state, dict) or state.get("version") != 1 or state.get("lab_version") != LAB_VERSION
-            or state.get("strategy_epoch") != STRATEGY_EPOCH or not isinstance(state.get("candidates"), dict)
-            or not isinstance(state.get("cooldowns"), dict) or not isinstance(state.get("history"), list)):
+            or state.get("strategy_epoch") != STRATEGY_EPOCH or not isinstance(state.get("history"), list)):
+        if state is not None:
+            digest = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
+            write_json(root / "reports" / f"strategy-lab-{digest}-previous-rules.json", {
+                "state": state, "report": read_json(root / REPORT_FILE), "findings": read_json(root / FINDINGS_FILE),
+            })
         return _fresh_state()
-    published = state.get("published")
-    if published is not None and not (isinstance(published, dict) and valid_peak_value(published.get("peak_reversal_percent"))):
-        state["published"] = None
     return state
 
 
-def advance(state: dict[str, Any], today: date, scenario: Scenario, current: float, tuning: dict[str, Any],
-            stress: dict[str, Any] | None) -> dict[str, Any]:
-    """One day's promotion step. A candidate is published after the baseline gates AND two other scenarios passed."""
-    cutoff = (today - timedelta(days=PASS_TTL_DAYS)).isoformat()
-    for key, candidate in list(state["candidates"].items()):
-        candidate["passed"] = {name: day for name, day in candidate["passed"].items() if day >= cutoff}
-        if not candidate["passed"]:
-            del state["candidates"][key]
-    state["cooldowns"] = {key: until for key, until in state["cooldowns"].items() if until > today.isoformat()}
-    if tuning["status"] != "ok":
-        return {"action": "waiting", "note": tuning["reason"]}
-    best = tuning["best"]
-    if not tuning["candidate"]:
-        return {"action": "kept", "note": tuning["reason"]}
-    key = f"{best:.4f}"
-    published = state["published"]
-    if key in state["cooldowns"]:
-        return {"action": "cooling_down", "note": f"{best:.2f}% failed a stress scenario and is on hold until {state['cooldowns'][key]}"}
-    if published is not None and abs(published["peak_reversal_percent"] - best) < 1e-9:
-        return {"action": "already_published", "note": f"{best:.2f}% is already published; the bot applies it when flat"}
-    candidate = state["candidates"].setdefault(key, {"passed": {}, "first_seen": today.isoformat()})
-    candidate["passed"]["baseline"] = today.isoformat()
-    if scenario.name != "baseline":
-        if stress is not None and stress["passed"]:
-            candidate["passed"][scenario.name] = today.isoformat()
-        else:
-            del state["candidates"][key]
-            state["cooldowns"][key] = (today + timedelta(days=COOLDOWN_DAYS)).isoformat()
-            return {"action": "rejected", "note": f"{best:.2f}% failed the {scenario.name} scenario; on hold for {COOLDOWN_DAYS} days"}
-    if len(candidate["passed"]) >= PASSES_REQUIRED:
-        state["published"] = {
-            "peak_reversal_percent": best, "at": today.isoformat(), "scenarios": sorted(candidate["passed"]),
-            "evidence": {"samples": tuning["samples"], "days": tuning["days"],
-                         "train_hit_rate": tuning["rows"][best]["train"]["hit"], "valid_hit_rate": tuning["rows"][best]["valid"]["hit"],
-                         "previous_value": current, "previous_valid_hit_rate": tuning["rows"][current]["valid"]["hit"]},
-        }
-        del state["candidates"][key]
-        return {"action": "published", "note": f"{best:.2f}% passed {', '.join(sorted(state['published']['scenarios']))}"}
-    return {"action": "candidate",
-            "note": f"{best:.2f}% passed {', '.join(sorted(candidate['passed']))} ({len(candidate['passed'])}/{PASSES_REQUIRED} scenarios)"}
-
-
 def findings_payload(state: dict[str, Any], moment: datetime, fingerprint: str) -> dict[str, Any]:
-    """What the bot reads: the one published parameter (if any) and a one-line summary of the latest decision."""
-    published = state.get("published")
+    """Report progress to the bot without any strategy tuning capability."""
     latest = state["history"][-1] if state["history"] else None
     return {
         "version": LAB_FINDINGS_VERSION, "lab_version": LAB_VERSION, "strategy_epoch": STRATEGY_EPOCH,
         "generated_at": moment.date().isoformat(), "checked_at": moment.isoformat(), "fingerprint": fingerprint,
-        "summary": (f"{latest['day']} {latest['scenario']}: peak_reversal_percent {latest['action']} - {latest['note']}"
+        "summary": (f"{latest['day']} {latest['scenario']}: {latest['action']} - {latest['note']}"
                     if latest else "no strategy lab decision yet"),
-        "parameters": {"peak_reversal_percent": published["peak_reversal_percent"]} if published else {},
-        "evidence": published["evidence"] if published else {},
+        "parameters": {}, "advisory_only": True,
     }
 
 
@@ -1155,7 +955,7 @@ def _write_outputs(root: Path, state: dict[str, Any], report: dict[str, Any], mo
 
 def run_strategy_lab(root: str | Path, config: BotConfig, *, now: datetime | None = None, log_dir: str | Path | None = None,
                      budget_seconds: float = BUDGET_SECONDS, starting_cash: float = STARTING_CASH) -> dict[str, Any]:
-    """Run one lab pass: replay, tune, stress, publish. Never raises on thin data; returns the report."""
+    """Run an advisory fixed-strategy replay and stress pass; thin data produces a waiting report."""
     root = Path(root)
     config = regular_session_strategy(config)
     moment = (now or datetime.now(timezone.utc)).astimezone(EASTERN)
@@ -1177,9 +977,11 @@ def _run(root: Path, config: BotConfig, moment: datetime, log: LabLog, budget: B
         state["starting_cash"] = starting_cash
     bars_dir = root / "webull" / "bars"
     fingerprint = data_fingerprint(bars_dir)
-    config_hash = hashlib.sha256(json.dumps(asdict(config), sort_keys=True).encode()).hexdigest()
+    config_hash = hashlib.sha256(json.dumps(
+        {key: value for key, value in asdict(config).items() if key not in LEGACY_PEAK_PARAMETERS}, sort_keys=True,
+    ).encode()).hexdigest()
     run_key = hashlib.sha256(
-        f"{LAB_VERSION}|m1-advisory-v1|{STRATEGY_EPOCH}|{config_hash}|{scenario.name}|{today}|{starting_cash}".encode()
+        f"{LAB_VERSION}|stop-close-advisory|{STRATEGY_EPOCH}|{config_hash}|{scenario.name}|{today}|{starting_cash}".encode()
     ).hexdigest()[:16]
     position = SCENARIOS.index(scenario) + 1
     try:
@@ -1203,12 +1005,11 @@ def _run(root: Path, config: BotConfig, moment: datetime, log: LabLog, budget: B
     log("lab_affordability", f"no fixed price band; simulated starting cash=${starting_cash:,.2f}; "
                             "main/fallback skip unaffordable picks and compound whole-share P&L; "
                             "fallback-only replay has a separate balance; m5 samples each use the starting cash")
-    current = round(config.peak_reversal_percent, 4)
     report: dict[str, Any] = {
         "version": 1, "lab_version": LAB_VERSION, "strategy_epoch": STRATEGY_EPOCH, "generated_at": moment.isoformat(),
         "day": today.isoformat(), "run_key": run_key, "fingerprint": fingerprint, "status": "ok",
         "scenario": {**asdict(scenario), "index": position, "of": len(SCENARIOS)},
-        "current_peak_reversal_percent": current, "limits": list(LIMITS),
+        "exit_policy": "both tiers: 10% stop or close-minus-one-minute", "advisory_only": True, "limits": list(LIMITS),
         "starting_cash": starting_cash,
     }
     try:
@@ -1228,31 +1029,28 @@ def _run(root: Path, config: BotConfig, moment: datetime, log: LabLog, budget: B
             log("lab_decision", f"waiting for data: {note}")
             history = {"action": "waiting", "note": note}
         else:
-            history = _evaluate(report, days, bars_dir, config, scenario, state, today, current, first_m5, log, budget,
+            history = _evaluate(report, days, bars_dir, config, scenario, today, first_m5, log, budget,
                                 starting_cash)
             m1_budget = Budget(min(M1_STUDY_SECONDS, budget.deadline - time.monotonic()))
-            m1 = m1_precision_study(bars_dir, days, first_m5, config, scenario, current, m1_budget, starting_cash,
-                                    today.toordinal())
+            m1 = m1_precision_study(bars_dir, days, first_m5, config, scenario, m1_budget, starting_cash)
             report["m1_precision"] = m1
             log("lab_m1", f"advisory only; {m1['status']}, {m1.get('samples', 0)} observed M1 samples over "
-                          f"{m1.get('days', 0)} days; no M5 substitution or promotion votes; "
+                          f"{m1.get('days', 0)} days; fixed stop/close policy; no M5 substitution or publication; "
                           f"coverage={json.dumps(m1['coverage'])}")
             if m1.get("samples"):
-                row = m1["table"][f"{current:.4g}"]
-                log("lab_m1", f"current {current:.2f}% reversal: training {row['train']['hit']}% hits over {m1['train']}, "
-                              f"validation {row['valid']['hit']}% over {m1['valid']}; {m1['reason']}")
+                _log_replay(log, "lab_m1", "observed M1 stop/closing-minute baseline", m1["baseline"])
         state["history"] = (state["history"] + [{"day": today.isoformat(), "scenario": scenario.name, **history}])[-HISTORY_LIMIT:]
     except LabBudgetExceeded:
         report["status"] = "time_budget_exceeded"
         log("lab_decision", "time budget exhausted; nothing was published this run", level=logging.WARNING)
-    report["published"] = state["published"]
+    report["published"] = None
     log("lab_limits", " | ".join(LIMITS))
     _write_outputs(root, state, report, moment, fingerprint)
     return report
 
 
 def _evaluate(report: dict[str, Any], days: list[DayPicks], bars_dir: Path, config: BotConfig, scenario: Scenario,
-              state: dict[str, Any], today: date, current: float, first_m5: int, log: LabLog, budget: Budget,
+              today: date, first_m5: int, log: LabLog, budget: Budget,
               starting_cash: float) -> dict[str, Any]:
     seed = today.toordinal()
     baseline = SCENARIOS[0]
@@ -1266,7 +1064,7 @@ def _evaluate(report: dict[str, Any], days: list[DayPicks], bars_dir: Path, conf
         every = summarize(replay["fallback_all"], bootstrap_seed=seed if scenario.bootstrap and name == scenario.name else None)
         report["main"][name], report["fallback"][name] = main, {"needed_days": needed, "all_days": every}
         _log_replay(log, "lab_main", f"{name} replay of the main screens (10% stop, held to the close; daily proxy)", main)
-        _log_replay(log, "lab_fallback", f"{name} replay of the fallback on days main found nothing (weakest read, inverse, no stop)", needed)
+        _log_replay(log, "lab_fallback", f"{name} replay of the fallback on days main found nothing (weakest read, inverse, 10% stop)", needed)
         _log_replay(log, "lab_fallback", f"{name} replay of the fallback on every day", every)
     log("lab_recent", "last replayed days: " + "; ".join(_recent_picks(days, replays[baseline.name])))
     budget.check()
@@ -1281,32 +1079,23 @@ def _evaluate(report: dict[str, Any], days: list[DayPicks], bars_dir: Path, conf
         log("lab_data", "five-minute bars look END-stamped (the open bar is quieter than the next one); every stamp was "
                         "moved 5 minutes earlier so the 09:30 bar is the open", level=logging.WARNING)
     if info["stamp_convention"] == "unclear":
-        note = "five-minute stamps could not be told apart (bar start vs end); peak tuning skipped"
-        report["peak"] = {"status": "stamp_convention_unclear"}
+        note = "five-minute stamps could not be told apart (bar start vs end); M5 study skipped"
+        report["m5"] = {"status": "stamp_convention_unclear", "samples": 0}
         log("lab_decision", note, level=logging.WARNING)
         return {"action": "waiting", "note": note}
-    values = sorted(set(GRID) | {current})
-    base = simulate_samples(collected["samples"], values, baseline, config, starting_cash=starting_cash)
-    tuning = tune(base, current)
-    report["peak"] = {"current": current, "samples": tuning["samples"], "days": tuning["days"], "status": tuning["status"],
-                      "table": {f"{value:.4g}": row for value, row in tuning["rows"].items()}, "reason": tuning["reason"]}
-    if tuning["samples"]:
-        row = tuning["rows"][current]
-        log("lab_peak", f"m5 peak study: {tuning['samples']} samples over {tuning['days']} days (training {tuning['train']}, validation {tuning['valid']}); "
-                        f"current {current:.2f}% hits {row['train']['hit']}% training / {row['valid']['hit']}% validation, "
-                        f"returns {_pct(row['train']['ret'])} / {_pct(row['valid']['ret'])}")
-        log("lab_peak_table", " | ".join(f"{value:.2f}%: {item['train']['hit']}/{item['valid']['hit']}%"
-                                          for value, item in sorted(tuning["rows"].items())) + " (training/validation hit rate)")
-    stress = None
-    if tuning["candidate"] and scenario is not baseline:
-        stressed = None if scenario.bootstrap or scenario.recent_only else simulate_samples(
-            collected["samples"], (current, tuning["best"]), scenario, config, starting_cash=starting_cash)
-        stress = stress_check(scenario, base, stressed, current, tuning["best"], seed)
-        report["peak"]["stress"] = {"scenario": scenario.name, **stress}
-        log("lab_stress", f"{scenario.name}: candidate {tuning['best']:.2f}% vs current {current:.2f}%: "
-                          f"{'PASS' if stress['passed'] else 'FAIL'} {json.dumps({k: v for k, v in stress.items() if k != 'passed'})}")
-    decision = advance(state, today, scenario, current, tuning, stress)
-    report["peak"]["decision"] = decision
-    log("lab_decision", f"peak_reversal_percent {decision['action']}: {decision['note']} (published: "
-                        f"{state['published']['peak_reversal_percent'] if state['published'] else 'none; the configured value stays'})")
+    base = simulate_samples(collected["samples"], baseline, config, starting_cash=starting_cash)
+    report["m5"] = {"status": "ok" if base else "insufficient_data", "samples": len(base),
+                    "days": len({trade.ordinal for trade in base}), "baseline": summarize(base),
+                    "advisory_only": True, "flatten_proxy": "final M5 bar open, four minutes before the true exit"}
+    _log_replay(log, "lab_m5", "fixed 10% stop / close proxy", report["m5"]["baseline"])
+    if scenario is not baseline:
+        stressed = simulate_samples(collected["samples"], scenario, config, starting_cash=starting_cash)
+        if scenario.recent_only:
+            keys = sorted({trade.ordinal for trade in stressed})
+            stressed = [trade for trade in stressed if trade.ordinal >= keys[int(len(keys) * .6)]] if keys else []
+        report["m5"]["stress"] = {"scenario": scenario.name, **summarize(
+            stressed, bootstrap_seed=seed if scenario.bootstrap else None)}
+        _log_replay(log, "lab_stress", scenario.name, report["m5"]["stress"])
+    decision = {"action": "advisory", "note": "fixed stop/closing-minute strategy; no live parameters published"}
+    log("lab_decision", decision["note"])
     return decision

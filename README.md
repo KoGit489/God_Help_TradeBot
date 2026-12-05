@@ -11,13 +11,12 @@ calendar, so 15:59 on a normal day).
 - **09:25 pre-pop scan, main tier.** The strongest confirmed read (news, patterns,
   analytics, order flow and more) is bought if bullish and shorted if bearish, using
   the account's available buying power in whole shares (never a ticker it cannot
-  afford). After the fills the bot places a broker-held 10% CORE/GTC stop, then
-  watches for the day's peak and exits on a confirmed reversal. If neither the stop
-  nor a peak exit happens, it exits in the closing minute.
+  afford). After the fills the bot places a broker-held 10% CORE/GTC stop.
+  Otherwise it holds until the closing-minute exit; no peak detector or profit target.
 - **Fallback tier.** If the main tier found nothing an hour into the session, the bot
   takes the weakest read in a deliberately loose pool and trades it the other way
-  (weak bullish: short; weak bearish: buy). No stop, no take-profit; it exits in the
-  closing minute.
+  (weak bullish: short; weak bearish: buy). It has the same broker-held 10% stop,
+  no take-profit, and the same closing-minute exit.
 - **No fixed share-price band on either tier.** The bot skips unaffordable picks for
   the next eligible candidate, refreshing buying power before scans, selection and
   submission. Sub-dollar and expensive stocks are eligible; valid quotes, whole-share
@@ -25,30 +24,33 @@ calendar, so 15:59 on a normal day).
   can nominate a candidate but cannot authorize a market order. Before entry or
   adding a chunk, the bot checks the current two-sided book and the tier's spread
   limit. Once invested, it waits rather than switching tickers.
-- **Exit reconciliation.** A reversal requests an exit; it does not mean a fill.
+- **Exit reconciliation.** The clock or a protective failure requests an exit; it does not mean a fill.
   If a stop cancellation is in progress, the bot polls it, accounts for racing
   fills and retries the remaining position in the same session. `exit_delayed`
   is a journal warning after 30 seconds, not a guarantee of execution.
-- **Four loggers, 4 of 5 each:** win rate, peak study, Top Gainer/Loser list and Top 3
+- **Three loggers, 4 of 5 each:** win rate, Top Gainer/Loser list and Top 3
   list. A miss makes persistent adjustments and logs why. Each writes its own file
-  beside `bot.log`. After the close, the peak study records the high and low M1
-  bar minutes when available, including for a trade already graded a cutoff
-  miss. A bar high is not proof an order could have filled there.
+  beside `bot.log`. Main picks remain eligible for both list reviews; placement
+  is a goal, not a guarantee. The peak logger is retired.
+- **New review epoch.** Old grades/adjustments are archived, not deleted. The
+  recorded historical HIHO win, #22 list hit and Top-3 miss are carried once into
+  the new review batches when verified in the existing ledger; its actual exit
+  time and P&L are never rewritten.
 - **Strategy lab.** The research worker stress-tests the same strategy on years of
   stored bars every day (market open or closed), logs what it does to `strategy_lab.log`,
-  and may adopt one validated, bounded setting (`peak_reversal_percent`).
+  and is advisory only: it cannot tune the fixed exit or stop.
   Its band-free daily replay starts with $100,000 simulated cash and updates that
   balance after trades; unaffordable main and fallback picks are skipped. The
-  five-minute peak study retains its publication gates. An additional one-minute
-  regular-session study reports finer bar evidence separately; it cannot vote to
-  change the live setting. Neither is an executable order-book backtest.
+  M5 and M1 studies model the same stop/close policy separately. M1 uses the
+  observed closing-minute open; daily/M5 prices are explicitly coarse proxies.
+  Neither is an executable order-book backtest.
 - **Execution backtester.** The separate worker needs point-in-time quotes and
   depth, dated borrow, and evidence of universe and corporate-action coverage.
   It can audit a local historical bundle; without verified data it reports
   `blocked_data` rather than claiming that a candle or a screener price was a fill.
 
-Neither a 10% loss ceiling, a profitable trade, nor an exact daily peak is guaranteed
-(the fallback tier has no loss limit at all). See
+Neither a 10% loss ceiling, a profitable trade, nor an exact 15:59 fill is guaranteed.
+Stops can slip or gap, and exits require broker reconciliation. See
 [deployment and strategy details](./DEPLOY.md) for the loggers, safe updater and
 recovery checks.
 
