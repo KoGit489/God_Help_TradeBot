@@ -278,6 +278,20 @@ def test_replay_does_not_invent_a_liquidation_after_the_last_observed_quote(tmp_
     assert missed["missed_exit_windows"] == 1 and missed["open_exposure"]
 
 
+def test_replay_split_adjusts_a_held_unprotected_position(tmp_path):
+    steps = sample_day()
+    for step in steps[5:]:
+        step["halted"] = ["TEST"]  # after the stop is rejected, the protective exit cannot fill before it expires
+    steps.append(dict(time="2026-11-25T09:31:00-05:00", snapshots=[], halted=["TEST"],
+                      quotes=[dict(symbol="TEST", bid=12, ask=12, last=12, bid_volume=100000, ask_volume=100000)],
+                      corporate_actions=[dict(symbol="TEST", type="split", ratio="2")]))
+    stress = ExecutionStress(slippage_bps=0, fee_per_share=0, reject_stops=True)
+    result = run_research_backtest(timestamp_fixture(steps), BotConfig(allow_fallback=False), tmp_path / "split",
+                                   stress, starting_cash=1000)
+    assert result["open_exposure"] and result["errors"] == 0
+    assert read_json(tmp_path / "split" / "execution.json")["active"]["TEST"]["entry_quantity"] == 196
+
+
 def test_replay_cancels_a_resting_entry_at_the_closing_minute_instead_of_filling_it_late():
     broker = ResearchBroker(1000, ExecutionStress(slippage_bps=0, fee_per_share=0))
     broker.now = datetime(2026, 11, 24, 15, 58, 55, tzinfo=EASTERN)

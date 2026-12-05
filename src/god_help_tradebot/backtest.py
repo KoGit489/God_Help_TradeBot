@@ -580,8 +580,7 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
                 plan = loop.exit_plans.get(action["symbol"])
                 if plan is not None:
                     loop.exit_plans[action["symbol"]] = replace(plan, quantity=abs(position.quantity), target_price=plan.target_price / ratio,
-                        stop_price=plan.stop_price / ratio, favorable_extreme=plan.favorable_extreme / ratio if plan.favorable_extreme else None,
-                        last_sample_price=None, last_sample_time=None, reversal_samples=0)
+                        stop_price=plan.stop_price / ratio)
         quotes = []
         night = equity_order_session(when) == "NIGHT"
         spread_multiplier = Decimal(str(stress.spread_multiplier)) * (
