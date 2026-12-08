@@ -117,6 +117,26 @@ def test_pct_mode_half_account() -> None:
     assert plan.quantity == 24_500
 
 
+@pytest.mark.parametrize("price,power,expected", [("100", "100.297", "100.29"), ("0.21", "0.21067", "0.2106")])
+def test_buy_limit_keeps_the_affordable_part_of_its_buffer(price, power, expected, tmp_path):
+    from datetime import datetime
+    from god_help_tradebot import MonitorLoop, PaperBroker
+    from god_help_tradebot.monitor import LoopSummary
+    from god_help_tradebot.paper import OrderSide, OrderType, Quote
+    from god_help_tradebot.schedule import EASTERN
+    from god_help_tradebot.state import EquityPerformanceStore
+
+    broker = PaperBroker(1000)
+    broker.get_buying_power = lambda: Decimal(power)
+    broker.last_quotes["TEST"] = Quote("TEST", Decimal(price), Decimal(price), Decimal(price))
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True, full_account_allocation=True),
+                       now_provider=lambda: datetime(2026, 12, 7, 10, tzinfo=EASTERN),
+                       performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"))
+    entry = loop._submit_execution_order("TEST", OrderSide.BUY, 2, OrderType.LIMIT, LoopSummary(),
+                                         entry=True, trading_session="CORE")
+    assert (entry.quantity, entry.limit_price) == (1, Decimal(expected))
+
+
 def test_pct_mode_caps_order_quantity_below_platform_limit() -> None:
     config = BotConfig(position_pct_of_account=1.0)
     plan = build_trade_plan(1.0, 0.9, config, account_value=1_000_000)

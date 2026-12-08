@@ -11,7 +11,7 @@ import json
 import os
 import uuid
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -150,7 +150,7 @@ class EquityPerformanceStore:
             "reviewed_count": 0, "paused": False, "take_profit_sessions": {},
             "fallback_reviews": [],
             "profit_reserve_usd": "0.00", "review_archives": [], "daily_reviews": None,
-            "allocation": None,
+            "allocation": None, "fallback_scan_day": None,
             "execution_refinements": {"active": None, "history": [], "rejected": []},
             "loss_adaptive": {}, "loss_refinement_history": [],
             "top_movers": None,
@@ -167,6 +167,9 @@ class EquityPerformanceStore:
                     if not isinstance(loaded.get(key), dict):
                         raise ValueError("invalid ledger")
                 self.data.update(loaded)
+                scan_day = self.data["fallback_scan_day"]
+                if scan_day is not None and date.fromisoformat(scan_day).isoformat() != scan_day:
+                    raise ValueError("invalid fallback session date")
                 refinements = self.data["execution_refinements"]
                 if not isinstance(refinements, dict) or not isinstance(refinements.get("history"), list) or not isinstance(refinements.get("rejected"), list):
                     raise ValueError("invalid execution refinement history")

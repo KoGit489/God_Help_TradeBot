@@ -240,7 +240,8 @@ def run_bot(
     if config.daily_peak_mode:
         daily = performance_store.data["daily_reviews"]
         logger.info("[fallback_policy] enabled=%s inverse=%s starts=%sm after the open; broker-held 10%% stop, no target; closing-minute exit; "
-                    "floors volume>=%s spread<=%.1f%% (persistent tightening %s/4); shorts_enabled=%s main_checks_per_poll=%s",
+                    "floors volume>=%s spread<=%.1f%% (persistent tightening %s/4); shorts_enabled=%s main_checks_per_poll=%s; "
+                    "scan_until=eligible_pick_or_cutoff; retain_marketable_limits=True",
                     loop.config.allow_fallback, loop.config.paradox_fallback, loop.config.fallback_after_minutes,
                     FALLBACK_MIN_VOLUME, loop.config.fallback_max_spread_percent, performance_store.fallback_tightening_level,
                     loop.allow_shorts, loop.config.max_confirmations_per_cycle)

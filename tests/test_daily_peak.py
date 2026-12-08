@@ -716,22 +716,23 @@ def test_night_discovery_uses_overnight_quote_fields(monkeypatch):
 def test_limit_chase_never_duplicates_cancel_raced_fill(monkeypatch):
     broker = PaperBroker(1000)
     broker.get_buying_power = lambda: Decimal("1000")
-    broker.last_quotes["TEST"] = Quote("TEST", Decimal("99"), Decimal("100"), Decimal("100"))
+    broker.last_quotes["TEST"] = Quote("TEST", Decimal("101"), Decimal("101.05"), Decimal("101"))
     now = _open()
     loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), now_provider=lambda: now)
     order = broker.submit_order("TEST", OrderSide.BUY, 2, OrderType.LIMIT, limit_price=100.5)
     summary = LoopSummary()
-    monkeypatch.setattr(loop, "_cancel_confirmed", lambda *args: False)
+    calls = []
+    monkeypatch.setattr(loop, "_cancel_confirmed", lambda *args: calls.append(args[0]) or False)
     loop._chase_limit_entry({"anchor": Decimal("100.5")}, order, summary)
     assert not summary.entries
-    assert len(broker.orders) == 1
+    assert len(broker.orders) == 1 and calls == [order.order_id]
 
 
 def test_limit_chase_reprices_past_original_anchor_and_only_replaces_unfilled_quantity(tmp_path):
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
     broker = PaperBroker(1000)
     broker.get_buying_power = lambda: Decimal("1000")
-    broker.last_quotes["TEST"] = Quote("TEST", Decimal("99"), Decimal("100"), Decimal("100"))
+    broker.last_quotes["TEST"] = Quote("TEST", Decimal("101"), Decimal("101.05"), Decimal("101"))
     now = _open()
     loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), now_provider=lambda: now, performance_store=ledger)
     order = broker.submit_order("TEST", OrderSide.BUY, 3, OrderType.LIMIT, limit_price=100.5)
@@ -1087,7 +1088,7 @@ def test_allocation_uses_current_power_not_original_budget(tmp_path):
 def test_limit_cancel_partial_fill_race_only_replaces_remaining(tmp_path, monkeypatch):
     broker = PaperBroker(1000)
     broker.get_buying_power = lambda: broker.cash
-    broker.last_quotes["TEST"] = Quote("TEST", Decimal("99"), Decimal("100"), Decimal("100"))
+    broker.last_quotes["TEST"] = Quote("TEST", Decimal("101"), Decimal("101.05"), Decimal("101"))
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
     loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), performance_store=ledger, now_provider=_open)
     order = broker.submit_order("TEST", OrderSide.BUY, 3, OrderType.LIMIT, limit_price=100)
@@ -1345,6 +1346,7 @@ def test_unaffordable_limit_replacement_does_not_leave_a_phantom_plan_or_allocat
     loop.run_once(summary)
     entry, = summary.entries
     broker.cash = Decimal("1")
+    broker.last_quotes["BULL"] = Quote("BULL", Decimal("5.09"), Decimal("5.10"), Decimal("5.10"))
     for _ in range(loop.config.entry_chase_polls):
         now[0] += timedelta(seconds=5)
         loop.run_once(summary)
@@ -1364,6 +1366,85 @@ def test_failed_main_confirmation_cannot_start_fallback_before_the_open(tmp_path
         now[0] += timedelta(seconds=30)
     assert not summary.entries and not sessions
     assert not any(e.kind in ("entry", "prepop_armed", "paradox_fallback", "fallback_entry") for e in summary.events)
+
+
+@pytest.mark.parametrize("days_later,side", [(0, OrderSide.SHORT), (1, OrderSide.BUY)])
+def test_fallback_keeps_scanning_after_open_and_restart_until_a_pick_clears_its_gates(tmp_path, days_later, side):
+    row = ("BULL", 5.0, 10.0, 4.5, 5.1)
+    now = [datetime(2026, 12, 7, 9, 29, 59, tzinfo=EASTERN)]
+    broker, loop = _regular_loop(tmp_path, now, [row], passed=False)
+    broker.last_quotes["BULL"] = Quote("BULL", Decimal("4"), Decimal("5"), Decimal("5"))
+    assert not loop.run_once().entries
+    now[0] += timedelta(seconds=1)
+    opened = loop.run_once()
+    assert not opened.entries and any(event.kind == "fallback_scan_started" for event in opened.events)
+    now[0] += timedelta(days=days_later, minutes=45)
+    _, restarted = _regular_loop(tmp_path, now, [row], broker=broker, passed=True)
+    if not days_later:
+        restarted.confirmation = lambda *args: pytest.fail("completed opening main review was repeated")
+    result = restarted.run_once()
+    if days_later:
+        assert not result.entries  # new day, main requires a second confirmation
+        restarted.run_once(result)
+    pick, = result.entries
+    assert pick.symbol == "BULL" and pick.side is side
+    record = restarted.performance_store.data["orders"][restarted.performance_store.key(pick)]
+    assert record.get("fallback", False) is (not days_later)
+
+
+def test_premarket_book_at_bell_does_not_hand_main_to_fallback(tmp_path):
+    now = [datetime(2026, 12, 7, 9, 30, tzinfo=EASTERN)]
+    broker, loop = _regular_loop(tmp_path, now, [("BULL", 5.0, 10.0, 4.5, 5.1)])
+    broker.last_quotes["BULL"] = Quote("BULL", Decimal("4.99"), Decimal("5"), Decimal("5"),
+                                       asof=now[0] - timedelta(seconds=1))
+    result = loop.run_once()
+    assert not result.entries and any(event.kind == "quote_rejected" for event in result.events)
+    assert loop.performance_store.data["fallback_scan_day"] is None
+    broker.last_quotes["BULL"] = Quote("BULL", Decimal("4.99"), Decimal("5"), Decimal("5"), asof=now[0])
+    loop.run_once(result)
+    loop.run_once(result)
+    entry, = result.entries
+    assert entry.side is OrderSide.BUY
+
+
+@pytest.mark.parametrize("side,limit", [(OrderSide.BUY, "100.50"), (OrderSide.SHORT, "99.40")])
+def test_marketable_working_entry_keeps_its_queue_position(side, limit):
+    broker = PaperBroker(1000)
+    broker.last_quotes["TEST"] = Quote("TEST", Decimal("99.90"), Decimal("100"), Decimal("100"))
+    loop = MonitorLoop(broker, BotConfig(daily_peak_mode=True), now_provider=_open)
+    order = broker.submit_order("TEST", side, 2, OrderType.LIMIT, limit_price=float(limit))
+    summary = LoopSummary()
+    loop._chase_limit_entry({}, order, summary)
+    assert order.status is OrderStatus.OPEN and not summary.entries and len(broker.orders) == 1
+
+
+@pytest.mark.parametrize("entries_enabled", [True, False])
+def test_fallback_chase_reconciles_a_later_cancel_ack_and_partial_fill(tmp_path, monkeypatch, entries_enabled):
+    now = [datetime(2026, 12, 7, 9, 30, tzinfo=EASTERN)]
+    broker, loop = _regular_loop(tmp_path, now, [("BEAR", 5.0, -10.0, 4.95, 5.6)], passed=False)
+    entry, = loop.run_once().entries
+    broker.last_quotes["BEAR"] = Quote("BEAR", Decimal("5.09"), Decimal("5.10"), Decimal("5.10"))
+    def pending_cancel(order_id, symbol, summary):
+        assert order_id == entry.order_id
+        loop._cancel_requested.add(order_id)
+        return False
+    monkeypatch.setattr(loop, "_cancel_confirmed", pending_cancel)
+    for _ in range(loop.config.entry_chase_polls):
+        assert not loop.run_once().entries
+    entry.status, entry.broker_status = OrderStatus.CANCELED, "CANCELLED"
+    entry.filled_quantity, entry.fill_price = 2, Decimal("5.00")
+    broker.positions["BEAR"] = Position(2, Decimal("5"))
+    loop.allow_entries = entries_enabled
+    summary = loop.run_once()
+    assert loop.performance_store.data["active"]["BEAR"]["entry_quantity"] == 2
+    assert loop._protection_orders("BEAR")
+    if entries_enabled:
+        replacement, = summary.entries
+        assert replacement.side is OrderSide.BUY and replacement.limit_price == Decimal("5.13")
+        assert 0 < replacement.quantity <= entry.quantity - 2
+        assert loop.performance_store.data["orders"][loop.performance_store.key(replacement)]["fallback"]
+    else:
+        assert not summary.entries
 
 
 @pytest.mark.parametrize("row, side, exit_side", [

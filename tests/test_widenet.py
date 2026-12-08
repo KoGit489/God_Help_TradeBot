@@ -138,6 +138,18 @@ def test_non_core_discovery_keeps_executable_quote_requirement() -> None:
     assert all(snapshot.live_quote_available for snapshot in snapshots)
 
 
+def test_open_invalidates_premarket_roster_even_inside_refresh_interval():
+    clock = [datetime(2026, 12, 7, 9, 29, 59, tzinfo=EASTERN)]
+    broker, batches = _wide_broker(overlap=True)
+    loop = MonitorLoop(broker, BotConfig(allow_shorts=True), now_provider=lambda: clock[0])
+    assert all(s.live_quote_available for s in loop._gather_snapshots())
+    assert batches
+    clock[0] = clock[0].replace(hour=9, minute=30, second=0)
+    opened = loop._gather_snapshots()
+    assert opened and all(not s.live_quote_available for s in opened)  # fresh CORE ranking, not PRE books
+    assert loop._gather_snapshots() is opened
+
+
 # --- Alpha Vantage daily news cache ----------------------------------------------
 
 

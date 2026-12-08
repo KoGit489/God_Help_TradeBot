@@ -18,9 +18,9 @@ from .schedule import EASTERN, order_window_open
 
 
 BOUNDS = {"max_limit_slippage_percent": (0.1, 0.5), "entry_chase_polls": (1, 4), "exit_chase_polls": (1, 4)}
-LAB_FINDINGS_VERSION = 2
+LAB_FINDINGS_VERSION = 3
 MINIMUMS = {"training": 100, "validation": 50, "holdout": 30, "shadow": 30}
-EXECUTION_RULES = "regular-close-v2-open-limit-immediate-fallback-v10"
+EXECUTION_RULES = "regular-close-v2-fresh-fallback-marketable-limit-v11"
 # Every promotion must survive each scenario, including thin books while entries are open.
 STRESS_SCENARIOS = (
     ExecutionStress(spread_multiplier=2, slippage_bps=10),
@@ -83,7 +83,44 @@ def merge_steps(paths: list[Path], *, now: datetime, max_bytes: int = 128_000_00
     return merge_observations((step for path in paths for step in load_timeline(path)), now=now)
 
 
-def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: Path | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _refresh_replay_features(webull: Path, archive: Any, steps: list[dict[str, Any]], now: datetime) -> dict[str, Any]:
+    if not steps:
+        return {"status": "deferred_no_timeline"}
+    from .history_bundle import sha256
+
+    bars = webull / "bars"
+    sources = hashlib.sha256(EXECUTION_RULES.encode())
+    for symbol_dir in sorted(bars.glob("*-M5")):
+        pages = sorted(symbol_dir.glob("*.json"))
+        if not pages:
+            continue
+        symbol = symbol_dir.name[:-3]
+        for kind in ("capital_flow", "analysts", "news", "orderflow"):
+            path = archive.root / kind / f"{symbol}.json"
+            if path.exists():
+                pages.append(path)
+        for path in pages:
+            sources.update(json.dumps([path.relative_to(webull).as_posix(), sha256(path)]).encode())
+    fingerprint = sources.hexdigest()
+    output = webull / "reconstructed-features.jsonl"
+    coverage = output.with_suffix(".coverage.json")
+    cache_file = output.with_suffix(".cache.json")
+    cache = read_json(cache_file, {})
+    # A bar that completes after the previous export cannot affect an earlier replay step.
+    # A later timeline, corrected dated inputs, or altered/deleted outputs must rebuild.
+    if (cache.get("sources") == fingerprint
+            and datetime.fromisoformat(steps[-1]["time"]) <= datetime.fromisoformat(cache["through"]) <= now
+            and output.is_file() and coverage.is_file() and sha256(output) == cache["output"]
+            and sha256(coverage) == cache["coverage"]):
+        return {"status": "unchanged_for_timeline", "rows": cache["rows"]}
+    rows = archive.export_bar_features(bars, output, now=now)
+    write_json(cache_file, {"sources": fingerprint, "through": now.isoformat(), "rows": rows,
+                            "output": sha256(output), "coverage": sha256(coverage)})
+    return {"status": "rebuilt", "rows": rows}
+
+
+def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: Path | None = None,
+                  refresh_features: bool = False) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     from .history_bundle import check_provenance, members
     from .historical_inputs import HistoricalInputArchive
 
@@ -98,7 +135,10 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
     by_symbol, hashes = check_provenance(manifest, directory, paths, sidecars, steps, now, reasons)
     webull = webull if webull is not None else directory.parent / "webull"
     archive = HistoricalInputArchive(webull / "inputs" / "archive")
-    augmented = archive.overlay_steps(steps, webull / "reconstructed-features.jsonl", overlay_actions=False)
+    feature_file = webull / "reconstructed-features.jsonl"
+    feature_export = (_refresh_replay_features(webull, archive, steps, now) if refresh_features
+                      else {"status": "not_requested"})
+    augmented = archive.overlay_steps(steps, feature_file, overlay_actions=False)
     from .selection_signals import SelectionArchive
     selection_archive = SelectionArchive(webull / "bars")
     augmented += selection_archive.overlay(steps)
@@ -205,7 +245,7 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
             "entry_candidates_without_depth": unmatched_quotes, "borrow_observations": borrow_observed,
             "entry_candidates_without_borrow": missing_borrow, "verified_file_hashes": hashes if hashes == manifest.get("sha256") else {},
             "provenance_scope": "Local hashes and dated source references checked; vendor authenticity and completeness require operator verification.",
-            "historical_fields_augmented": augmented,
+            "historical_fields_augmented": augmented, "feature_export": feature_export,
             "coverage_mode": "maximum_available" if maximum_available else "five_years", "coverage_sufficient": coverage_sufficient,
             "fingerprint": fingerprint.hexdigest()}, steps
 
@@ -232,6 +272,7 @@ class ResearchPipeline:
             raise ValueError("research state must be isolated from the account execution directory")
         self.root.mkdir(parents=True, exist_ok=True)
         self.evaluator = evaluator
+        self.work: dict[str, Any] = {}
 
     def initialize(self, config: BotConfig) -> None:
         if not (self.root / "policy.json").exists():
@@ -243,13 +284,14 @@ class ResearchPipeline:
             write_json(self.root / "baseline.json", asdict(config))
 
     def evaluate(self, steps: list[dict[str, Any]], config: BotConfig, stress: ExecutionStress | None = None) -> dict[str, Any]:
+        self.work["replays"] = self.work.get("replays", 0) + 1
         with tempfile.TemporaryDirectory(prefix="replay-", dir=self.root) as directory:
             return self.evaluator(steps, config, Path(directory), stress)
 
     def save(self, state: dict[str, Any], status: str, **details: Any) -> dict[str, Any]:
         if not status.startswith("blocked_"):
             state["stage"] = status
-        state.update(status=status, **details)
+        state.update(status=status, work=self.work, **details)
         write_json(self.root / "state.json", state)
         write_json(self.root / "report.json", state)
         return state
@@ -264,6 +306,7 @@ class ResearchPipeline:
         os.write(descriptor, str(os.getpid()).encode())
         os.close(descriptor)
         try:
+            self.work = {"checked_at": now.isoformat(), "replays": 0, "reuse": None}
             return self._run(now)
         finally:
             lock.unlink(missing_ok=True)
@@ -280,13 +323,10 @@ class ResearchPipeline:
                      "prior_holdout_end": state.get("tested_through") or state.get("prior_holdout_end")}
         state["execution_rules"] = EXECUTION_RULES
         state["fixed_fingerprint"] = fixed_fingerprint(config)
+        state.pop("reason", None)
         if read_json(self.root / "policy.json") != POLICY:
             return self.save(state, "blocked_policy", reason="approved execution bounds/gates do not match")
-        from .historical_inputs import HistoricalInputArchive
-        webull = self.root / "webull"
-        archive = HistoricalInputArchive(webull / "inputs" / "archive")
-        archive.export_bar_features(webull / "bars", webull / "reconstructed-features.jsonl", now=now)
-        audit, steps = audit_dataset(self.root / "history", now, config)
+        audit, steps = audit_dataset(self.root / "history", now, config, refresh_features=True)
         state["audit"] = audit
         if not audit["ready"]:
             return self.save(state, "blocked_data")
@@ -307,6 +347,12 @@ class ResearchPipeline:
         if selected is None:
             if audit["dataset_id"] in state["experiments"]:
                 return self.save(state, "blocked_repeated_holdout")
+            training_key = [audit["fingerprint"], state["fixed_fingerprint"], {k: getattr(config, k) for k in BOUNDS},
+                            state.get("prior_holdout_end"), MINIMUMS["training"]]
+            if state.get("training_no_match_key") == training_key:
+                self.work["reuse"] = "unchanged_training_no_match"
+                return self.save(state, "no_supported_refinement")
+            state.pop("training_no_match_key", None)
             days = _entry_days(steps)
             holdout_day = days[int(len(days) * 0.8)]
             if state.get("prior_holdout_end"):
@@ -323,17 +369,31 @@ class ResearchPipeline:
             state["benchmark"] = self.evaluate(steps, config)
             baseline_training = self.evaluate(training, config)
             candidates = []
-            for name, values in (("max_limit_slippage_percent", (0.1, 0.3, 0.5)), ("entry_chase_polls", (1, 2, 4)), ("exit_chase_polls", (1, 2, 4))):
+            search = {"tested": 0, "improved_net_pnl": 0, "with_minimum_trades": 0, "with_replay_errors": 0}
+            grid = (("max_limit_slippage_percent", (0.1, 0.3, 0.5)), ("entry_chase_polls", (1, 2, 4)), ("exit_chase_polls", (1, 2, 4)))
+            # No candidate can repair a failed baseline evidence gate. A negative baseline P&L,
+            # however, does not disqualify an improving, profitable candidate.
+            blockers = [key for key in ("errors", "open_exposure", "missing_signals") if baseline_training.get(key)]
+            if baseline_training["trades"] < MINIMUMS["training"]:
+                blockers.append("insufficient_baseline_trades")
+            for name, values in (() if blockers else grid):
                 for value in values:
                     parameters = {key: getattr(config, key) for key in BOUNDS}
                     parameters[name] = value
                     if parameters == {key: getattr(config, key) for key in BOUNDS}:
                         continue
                     result = self.evaluate(training, replace(config, **parameters))
+                    search["tested"] += 1
+                    search["improved_net_pnl"] += int(result["net_pnl"] > baseline_training["net_pnl"])
+                    search["with_minimum_trades"] += int(result["trades"] >= MINIMUMS["training"])
+                    search["with_replay_errors"] += int(result["errors"] != 0)
                     if acceptable(baseline_training, result, MINIMUMS["training"]):
                         candidates.append((result["net_pnl"], parameters, result))
             state["baseline_training"] = baseline_training
+            state["training_search"] = {**search, "baseline_blockers": blockers}
             if not candidates:
+                if not (search["with_replay_errors"] or baseline_training["errors"] or state["benchmark"]["errors"]):
+                    state["training_no_match_key"] = training_key
                 return self.save(state, "no_supported_refinement")
             _, parameters, training_result = max(candidates, key=lambda item: item[0])
             selected = {"parameters": parameters, "selected_at": now.isoformat(), "dataset_fingerprint": audit["fingerprint"],
@@ -346,21 +406,35 @@ class ResearchPipeline:
             if not self.validate_candidate(state, steps, config):
                 return state
         if state["status"] not in ("awaiting_forward_shadow", "promoted"):
-            return state
+            return self.save(state, state["status"])
         feedback = read_json(self.root / "rollback.json", {})
         if feedback.get("version") == selected["version"]:
             return self.save(state, "rolled_back", rollback=feedback)
         if state["status"] == "promoted":
-            return state
+            return self.save(state, state["status"])
         forward = merge_steps(sorted(self.live_data.glob("*.jsonl")), now=now)
         forward = [step for step in forward if datetime.fromisoformat(step["time"]) > datetime.fromisoformat(selected["selected_at"])]
         if not forward:
+            state.pop("shadow_no_match_key", None)
             return self.save(state, "awaiting_forward_shadow", shadow={"paired_trades": 0, "reason": "no post-selection observations"})
+        # Hash the actual merged observations, not the latest timestamp/file size: corrections count too.
+        digest = hashlib.sha256()
+        for step in forward:
+            digest.update(json.dumps(step, sort_keys=True, allow_nan=False).encode() + b"\n")
+        shadow_key = [selected["version"], digest.hexdigest(), {k: getattr(config, k) for k in BOUNDS}, MINIMUMS["shadow"]]
+        if state.get("shadow_no_match_key") == shadow_key:
+            self.work["reuse"] = "unchanged_forward_shadow"
+            return self.save(state, "awaiting_forward_shadow")
+        state.pop("shadow_no_match_key", None)
         base = self.evaluate(forward, config)
         candidate = self.evaluate(forward, replace(config, **selected["parameters"]))
         paired = len(set(base.get("trade_keys", [])) & set(candidate.get("trade_keys", [])))
         state["shadow"] = {"baseline": base, "candidate": candidate, "paired_trades": paired}
         if paired < MINIMUMS["shadow"] or not acceptable(base, candidate, MINIMUMS["shadow"]):
+            state["shadow"]["reason"] = ("insufficient paired post-selection trades" if paired < MINIMUMS["shadow"]
+                                         else "paired execution or performance gates not met")
+            if not (base["errors"] or candidate["errors"]):
+                state["shadow_no_match_key"] = shadow_key
             return self.save(state, "awaiting_forward_shadow")
         promotion = {"version": selected["version"], "parameters": selected["parameters"], "previous": {key: getattr(config, key) for key in BOUNDS},
                      "promoted_at": now.isoformat(), "policy": POLICY, "fixed_fingerprint": fixed_fingerprint(config),
@@ -470,7 +544,7 @@ class ResearchWorker:
                        ("PATH", "PYTHONPATH", "SYSTEMROOT", "WINDIR", "HOME", "LANG", "LC_ALL", "TMP", "TEMP")}
         with (self.root / "worker.log").open("a", encoding="utf-8") as output:
             self.process = subprocess.Popen([sys.executable, "-m", "god_help_tradebot.research", "--root", str(self.root), "--data", str(self.data),
-                                             "--log-dir", str(self.log_dir)],
+                                             "--log-dir", str(self.log_dir), "--worker-summary"],
                                             stdin=subprocess.DEVNULL, stdout=output, stderr=output, env=environment)
 
     def close(self) -> None:
@@ -593,8 +667,6 @@ class ExecutionController:
         refinements = ledger.data["execution_refinements"]
         if ledger.data["paused"] or ledger.data.get("submission_uncertain") or ledger.data["active"] or ledger.data["orders"] or ledger.data.get("allocation") or loop._pending_limit or loop._pending_exits:
             return
-        if any(position.quantity for position in loop.broker.get_positions().values()):
-            return
         active = refinements["active"]
         if active is not None:
             trades = ledger.data["trades"][active["through_trade"]:]
@@ -609,6 +681,8 @@ class ExecutionController:
                     peak = max(peak, equity)
                     drawdown = max(drawdown, (peak - equity) / peak)
                 if net < 0 or drawdown > active["baseline_drawdown"]:
+                    if any(position.quantity for position in loop.broker.get_positions().values()):
+                        return
                     loop._base_config = replace(loop._base_config, **active["previous"])
                     loop.config = ledger.effective_config(loop._base_config)
                     refinements["rejected"].append(active["version"])
@@ -624,6 +698,8 @@ class ExecutionController:
             return
         if read_json(self.root / "policy.json") != POLICY or not valid_promotion(promotion) or promotion.get("fixed_fingerprint") != fixed_fingerprint(loop._base_config):
             summary.events.append(LoopEvent("research_promotion_blocked", "account", "approved execution bounds or validation evidence failed"))
+            return
+        if any(position.quantity for position in loop.broker.get_positions().values()):
             return
         if hasattr(loop.broker, "assert_no_remote_open_orders"):
             loop.broker.assert_no_remote_open_orders()
@@ -644,7 +720,11 @@ def main() -> None:
     parser.add_argument("--root", default="research")
     parser.add_argument("--data", default="data")
     parser.add_argument("--log-dir", default=None, help="directory for strategy_lab.log (default: --root)")
-    parser.add_argument("--audit", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--audit", action="store_true")
+    mode.add_argument("--worker-summary", action="store_true", help="log one execution research summary instead of the full JSON report")
+    mode.add_argument("--export-features", action="store_true",
+                      help="prepare reconstructed M5 features for checking an external history bundle (no replay)")
     args = parser.parse_args()
     if hasattr(os, "nice"):
         os.nice(10)
@@ -661,7 +741,8 @@ def main() -> None:
     from .botconfig import load_bot_config
     config = regular_session_strategy(BotConfig(**read_json(pipeline.root / "active-baseline.json", asdict(load_bot_config()))))
     pipeline.initialize(config)
-    if not args.audit:
+    companion_errors = {}
+    if not (args.audit or args.export_features):
         try:
             from .topmovers import run_top_mover_study
 
@@ -673,22 +754,44 @@ def main() -> None:
                 write_json(pipeline.root / "reports" / f"top-mover-{digest}-previous-rules.json", previous)
             write_json(pipeline.root / "top-mover-study.json", study)
         except Exception as error:  # the study never blocks the execution research below
+            companion_errors["top_mover"] = type(error).__name__
             write_json(pipeline.root / "top-mover-study-error.json", {"error": type(error).__name__, "detail": str(error)})
         try:
             from .strategy_lab import run_strategy_lab
 
             run_strategy_lab(pipeline.root, config, log_dir=args.log_dir or pipeline.root)
         except Exception as error:  # nor does the strategy lab
+            companion_errors["strategy_lab"] = type(error).__name__
             write_json(pipeline.root / "strategy-lab-error.json", {"error": type(error).__name__, "detail": str(error)})
     try:
-        if args.audit:
+        if args.export_features:
+            from .historical_inputs import HistoricalInputArchive
+            webull = pipeline.root / "webull"
+            archive = HistoricalInputArchive(webull / "inputs" / "archive")
+            rows = archive.export_bar_features(webull / "bars", webull / "reconstructed-features.jsonl", now=datetime.now(timezone.utc))
+            print(json.dumps({"status": "features_exported", "rows": rows}))
+        elif args.audit:
             report, _ = audit_dataset(pipeline.root / "history", datetime.now(timezone.utc), config)
             write_json(pipeline.root / "audit.json", report)
+            print(json.dumps(report, indent=2, allow_nan=False))
         else:
             report = pipeline.run()
-        print(json.dumps(report, indent=2, allow_nan=False))
+            audit = report.get("audit", {})
+            if args.worker_summary:
+                print("[execution_research]", json.dumps({
+                    "status": report["status"], "work": report.get("work"), "reason": report.get("reason"),
+                    "feature_export": audit.get("feature_export"), "audit_reasons": audit.get("reasons"),
+                    "trading_days": audit.get("trading_days"), "training_search": report.get("training_search"),
+                    "shadow_reason": report.get("shadow", {}).get("reason"), "companion_errors": companion_errors,
+                }, allow_nan=False))
+            else:
+                print(json.dumps(report, indent=2, allow_nan=False))
     except Exception as error:
-        write_json(pipeline.root / "error.json", {"error": type(error).__name__, "detail": str(error)})
+        failure = {"status": "error", "checked_at": datetime.now(timezone.utc).isoformat(),
+                   "error": type(error).__name__, "detail": str(error), "companion_errors": companion_errors}
+        write_json(pipeline.root / "error.json", failure)
+        if args.worker_summary:
+            print("[execution_research]", json.dumps(failure), flush=True)
         raise
 
 

@@ -121,7 +121,8 @@ New `selection_signal_policy` and `lab_selection_signals` diagnostics are additi
   targets tighten them one bounded step at a time (see the review loggers).
 - **Fallback tier: weakest read, other direction, 10% broker stop, no target.** When the main
   tier finishes its review with no pick during order hours (as early as 09:30 ET), the
-  bot takes the day's WEAKEST read and trades it the other way: a weak bullish read is
+  bot starts scanning for the WEAKEST eligible read on the current roster, not the
+  weakest in hindsight or a mandatory 09:30 entry. A weak bullish read is
   shorted and a weak bearish read is bought. The quality check is deliberately loose
   but does not force a daily trade: an affordable stock with a valid bid/ask, a price
   move in either direction, at least 50,000 shares of volume and a spread under 5%
@@ -153,17 +154,24 @@ New `selection_signal_policy` and `lab_selection_signals` diagnostics are additi
   that the main gates are at their limits; it does not pause entries.
 - Both tiers enter, add shares and replace unfilled entries **only by LIMIT**. Each buy
   limit is buffered above the live ask and each short limit below the live bid (default
-  0.5%, rounded to a valid tick); the final affordable share can use the touch.
+  0.5%, rounded to a valid tick); if one share fits at the ask but not the full
+  buffer, the buy uses the highest affordable tick in that range.
   Emergency exits and the closing-minute flatten still prefer CORE market orders.
   For these exits, a definite rejection stating that the order type is unsupported, or market
   buying power insufficient, falls back to a freshly priced limit. Other rejections are
   not blindly retried. Orders outside the regular session (only the exit of a position
   carried across an outage or restart) are marketable limits with a 0.5% quote buffer
   and confirmed-cancel chasing.
-  Replacements follow fresh quotes rather than abandoning the ticker when
+  A marketable working entry keeps its place rather than canceling and resubmitting
+  the same executable order. If the ask rises above a buy limit or the bid falls
+  below a short limit, replacements follow fresh quotes rather than abandoning the ticker when
   its original price cap is crossed. The buffer is per replacement, not a
   cumulative slippage guarantee. Partial fills, fresh
   buying power, and recovery IDs are checked before replacements.
+  If the cancel acknowledgement arrives on a later poll during a chase, the
+  replacement retains its tier and uses only the unfilled quantity. A reported
+  fill, paused account, missing stop coverage or closed entry window does not
+  authorize a duplicate order.
   A fill is never guaranteed; limit pricing still requires executable quotes.
   Cancellation races block replacements until reconciled. An uncertain
   submission (such as a timeout) persists `submission_uncertain` in the
@@ -386,12 +394,16 @@ Main always gets the first look.
 Neither tier is a proven optimum; a larger window allows more observations, not
 guaranteed better fills.
 
-Main takes the first look at each scan. If the confirmation budget runs out,
+At the bell the first regular-session scan bypasses the premarket discovery cache;
+a premarket book cannot authorize a regular-session entry. Main reviews the opening roster first. If the confirmation budget runs out,
 `confirmation_budget` means that remaining symbol/profile checks resume on
 the next poll using current snapshots, not cached order prices. A main pick
 needing double confirmation must pass on **two consecutive polls**. A pending
 second check is not a rejection and cannot trigger the fallback. When the pass
-finishes without a pick during order hours, the bot checks fallback on that scan.
+finishes without a pick during order hours, `fallback_scan_started` marks the handoff.
+Fallback checks that scan and subsequent refreshed rosters, without repeatedly running
+main confirmations. A wide spread or inadequate volume can mean waiting much later or
+staying flat. The ledger records the handoff date across restarts; it expires next day.
 Startup `fallback_policy` reports
 `enabled=True inverse=True starts=0m after the open; broker-held 10% stop, no target;
 closing-minute exit` with the current volume and spread floors and the persistent
@@ -447,6 +459,15 @@ simulation ledgers. It cannot place account orders or purchase data. The active
 paper bot keeps managing its orders; research failures do not halt it.
 The worker can run outside trading hours, including weekends; it is not a
 continuous CPU-saturation loop. The 384 MiB address-space ceiling is retained.
+Each hourly `[execution_research]` line in `research/worker.log` includes status,
+audit blockers, replay count and reuse reason, and `companion_errors` for that
+invocation's Lab/top-mover failures. Zero replays can mean insufficient data
+or reused evidence; inspect the reason rather than the timestamp.
+Without an installed timeline the worker skips feature export. With one, it
+checks the source hashes and refreshes the export as needed. Standalone `--audit`
+and external bundle checks consume existing overlays: if the bundle needs locally
+reconstructed features, prepare them first with
+`.venv/bin/python -m god_help_tradebot.research --root research --export-features`.
 Bar-feature export releases cached inputs between symbols, and replay overlays
 stream the feature archive, retaining only the latest nonfuture feature within
 five minutes of each requested observation. An empty replay does not load that
@@ -468,6 +489,14 @@ before the opening session's closing bell is on time (including a 15:59 fill);
 an unclosed trade is a miss once that bell is observed. Ending the data before
 the bell cannot invent a fill: exposure stays open and cannot qualify a promotion.
 Stress tests remain required for promotion.
+
+Replay uses the same dated main-to-fallback handoff and working-limit checks as
+the monitor. Quote-only or idle ticks are still processed, but do not rewrite
+an unchanged simulation ledger. This does not change the live account ledger.
+Replay metrics include `entry_limits` per tier: accepted entry orders, how many
+had any fill, and how many filled completely before the tape ended. Chunks and
+replacements count separately. These are observed-book simulation counts, not
+the probability of a live fill or a reason to promote settings.
 
 The approved, fixed policy permits ONLY:
 
@@ -510,6 +539,11 @@ persist under `research/`. A candidate freezes its dataset through holdout and
 shadow validation. Subsequent generations require a new dataset identity and
 holdout data later than the previously tested period. Core strategy changes
 invalidate prior execution evidence rather than bypass the gates.
+An error-free training grid with no suitable candidate is reused on identical
+inputs (`unchanged_training_no_match`). An error-free, nonqualifying shadow
+comparison is reused until its inputs change (`unchanged_forward_shadow`).
+Execution errors are not reusable negative evidence. On a nonempty dataset
+the audit still reads and hashes input files; skipping a replay is not zero I/O.
 
 Automatic promotion is applied only when the account is flat with no tracked,
 pending, allocation or remote working orders and no reconciliation pause. It
@@ -531,7 +565,7 @@ credentials. Each run:
 
 1. Ranks the four main screens first, then the weakest inverse fallback if no
    main candidate qualifies. The daily opening print is a selection proxy, not
-   a reconstruction of the 09:00 scan. Lab v5 reports `selected_days` for main,
+   a reconstruction of the 09:00 scan. Lab v6 reports `selected_days` for main,
    fallback when needed, and the independent fallback comparison. Daily OHLC
    cannot establish a later executable limit fill before the deadline, so these
    are selections, not trades, win rates or compounded P&L. Affordability is
@@ -539,8 +573,10 @@ credentials. Each run:
 2. Replays ranked candidate samples with the fixed 10% stop and timed exit on M5,
    and separately on actual M1 RTH bars (`m1_precision`, `[lab_m1]`). Each sample
    uses the initial simulated cash budget, not a shared portfolio or live balance.
-   Main/fallback directions come from their respective rosters; fallback samples
-   can start from the open, with no first-hour delay.
+   The opening main/fallback rosters are a proxy. Without a recorded discovery
+   roster and book, the Lab cannot infer which new inverse pick the live scanner
+   found at 10:15 or how later cancel/replaces filled. Only the execution replay
+   can evaluate those observations.
    The decision bar's open proxies the limit reference; only the immediately
    following bar's open strictly inside the limit, with modeled slippage still
    inside or at the limit, can model an entry. A wick, missing bar or closing
@@ -552,7 +588,9 @@ credentials. Each run:
    (normally 15:59, 12:59 on a 13:00 early close), not that minute's eventual
    high/low/close. Bar prices are not executable quotes.
    Sparse or missing M1 history does not disable the daily or M5 studies.
-3. Applies one **stress scenario per Eastern calendar day**, rotating through
+3. Grades the available samples under all stress scenarios on a full pass. The
+   displayed scenario rotates by Eastern day, reusing those saved summaries
+   when inputs are unchanged rather than rereading bars. The scenarios are
    `baseline`, `wide_slippage` (0.35% per side), `borrow_denied` (30% of shorts
    refused), `late_entry`, `bootstrap` (200 resamples), `recent_regime` (latest 40% of
    days) and `gap_through` (stops fill at the touched bar's worst price; losses
@@ -566,7 +604,12 @@ backups) and records every step in plain words with a tag: `lab_start`, `lab_aff
 `lab_data`, `lab_main`, `lab_fallback`, `lab_recent`, `lab_m5`, `lab_m1`,
 `lab_stress`, `lab_decision` and `lab_limits`. When the archive has too little data
 it says so (`waiting for data`) instead of guessing; an interrupted run is
-logged as a time-budget stop. A repeat run with no new data logs `nothing to redo`.
+logged as a time-budget stop. Same-day launches normally skip archive inventory
+for six hours. A new Eastern day checks page paths, sizes and modification times;
+ordinary page changes may wait up to six hours. Rules, configuration, cash,
+calendar changes and newly eligible daily bars can invalidate evidence earlier.
+`generated_at` is report time; `evidence_at` is grading time. Neither is the last
+market observation: check the actual coverage dates and `evidence_reused`.
 Machine-readable results are in `research/strategy-lab.json` (report),
 `research/strategy-lab-state.json` (advisory run history) and
 `research/lab-findings.json` (what the bot reads); a failure is written to
@@ -588,8 +631,8 @@ collected because they recently moved, which favors survivors; intraday history
 covers only about 180 days; the live fallback requires a completed main review and an
 executable book. The archive is also a backfill that is never refreshed: a
 symbol's newest bar is the day the collector first saw it (`lab_data` prints the
-archive's first and last dates), so the latest market days, and over months the
-180-day five-minute window, age until new symbols are collected. Treat it as
+archive's first and last dates). The 180-day intraday study window ends at the
+newest eligible daily archive date, not the current wall clock. Treat it as
 advisory evidence, not a promise of profit.
 Bar studies do not model broker queues, limit chases, historical margin
 requirements, fees or partial fills. The credential-free worker never reads
@@ -601,7 +644,7 @@ Watch it with:
 ```bash
 tail -n 40 /root/God_Help_TradeBot/strategy_lab.log
 journalctl -u tradebot --no-pager --since "1 hour ago" | grep -E "strategy_lab_report|research_wait"
-tail -n 20 /root/God_Help_TradeBot/research/worker.log
+grep -F '[execution_research]' /root/God_Help_TradeBot/research/worker.log | tail -n 2
 ```
 
 ### Historical Data Is Required

@@ -13,10 +13,15 @@ calendar, so 15:59 on a normal day).
   the account's available buying power in whole shares (never a ticker it cannot
   afford). No order is sent premarket. From the 09:30 open both tiers use CORE/DAY
   limits priced from the executable book, including chunks and replacements. A
-  limit may fill partially or not at all. After fills the bot places a broker-held 10% CORE/GTC stop.
+  working limit keeps its queue position while it still crosses the book. When the book
+  moves beyond it, the bot can reprice the unfilled shares after confirmed cancellation.
+  A limit may fill partially or not at all. After fills the bot places a broker-held 10% CORE/GTC stop.
   Otherwise it holds until the closing-minute exit; no peak detector or profit target.
-- **Fallback tier.** From the open, if main completes its review without a pick, the bot
-  takes the weakest read in a deliberately loose pool and trades it the other way
+- **Fallback tier.** At the open the bot refreshes discovery instead of recycling the
+  premarket list. Once the opening main review finishes without a pick, fallback keeps
+  scanning until an eligible candidate appears or entries close. This handoff survives
+  a same-day restart; main gets first look again next trading day. Fallback takes
+  the weakest eligible read on its current scan and trades it the other way
   (weak bullish: short; weak bearish: buy). It has the same broker-held 10% stop,
   no take-profit, and the same closing-minute exit.
 - **No fixed share-price band on either tier.** The bot skips unaffordable picks for
@@ -46,14 +51,14 @@ calendar, so 15:59 on a normal day).
   recorded historical HIHO win, #22 list hit and Top-3 miss are carried once into
   the new review batches when verified in the existing ledger; its actual exit
   time and P&L are never rewritten.
-- **Strategy lab.** The research worker stress-tests the same strategy on years of
-  stored bars every day (market open or closed), logs what it does to `strategy_lab.log`,
+- **Strategy lab.** The research worker tests opening selections and stop/close
+  outcomes on stored bars, reuses unchanged evidence, logs its work to `strategy_lab.log`,
   and is advisory only: it cannot tune the fixed exit or stop.
   Daily bars count affordable opening selections against a fixed $100,000
   simulated budget. They cannot establish a limit fill or a return. M5 and M1
   separately model entries using the next bar's opening print inside the limit,
   then study the stop and timed exit. Only M1 resolves the closing minute.
-  Neither bar study is an executable order-book backtest.
+  Neither bar study reconstructs the live post-open fallback scanner or its fills.
   New selection inputs use the same calculation against unadjusted M5 history,
   including in M1 exit studies; daily-only history cannot reconstruct them.
   Reports show coverage and old research results are archived before re-evaluation.
@@ -64,6 +69,8 @@ calendar, so 15:59 on a normal day).
   depth, dated borrow, and evidence of universe and corporate-action coverage.
   It can audit a local historical bundle; without verified data it reports
   `blocked_data` rather than claiming that a candle or a screener price was a fill.
+  The hourly `[execution_research]` log reports the blocker, replay count, and any
+  reuse of a completed search. No timeline means no feature export for that run.
 
 Neither a 10% loss ceiling, a profitable trade, nor an exact 15:59 fill is guaranteed.
 Stops can slip or gap, and exits require broker reconciliation. See

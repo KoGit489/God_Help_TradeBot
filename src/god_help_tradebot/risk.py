@@ -18,6 +18,18 @@ def buffered_limit_price(touch: Decimal, *, buy: bool, buffer_percent: float) ->
     return price.quantize(tick, rounding=ROUND_CEILING if buy else ROUND_FLOOR)
 
 
+def affordable_buy_limit(ask: Decimal, *, buffer_percent: float, buying_power: Decimal) -> Decimal | None:
+    """Keep as much of the crossing buffer as one whole share's funding allows."""
+    if buying_power < ask:
+        return None
+    limit = buffered_limit_price(ask, buy=True, buffer_percent=buffer_percent)
+    if limit <= buying_power:
+        return limit
+    tick = Decimal("0.01") if buying_power >= 1 else Decimal("0.0001")
+    funded = buying_power.quantize(tick, rounding=ROUND_FLOOR)
+    return funded if funded >= ask else None
+
+
 def allocation_quantity(buying_power: Decimal, price: Decimal, remaining_budget: Decimal,
                         order_type: OrderType = OrderType.MARKET) -> int:
     if any(not value.is_finite() for value in (buying_power, price, remaining_budget)) or price <= 0:

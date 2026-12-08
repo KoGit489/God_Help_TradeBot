@@ -487,9 +487,11 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
                          allow_shorts: bool | None = None) -> dict[str, Any]:
     directory.mkdir(parents=True, exist_ok=True)
     ledger = EquityPerformanceStore(directory / "execution.json", "isolated-research")
-    if ledger.data["trades"] or ledger.data["active"] or ledger.data["orders"]:
+    if ledger.data["trades"] or ledger.data["active"] or ledger.data["orders"] or ledger.data["fallback_scan_day"]:
         raise ValueError("research replay requires a fresh isolated directory")
     broker = ResearchBroker(starting_cash, stress)
+    entry_limits = {tier: {"submitted": 0, "any_fill": 0, "fully_filled": 0} for tier in ("main", "fallback")}
+    limit_tiers: dict[int, str] = {}
     ordered = []
     previous = None
     for step in timeline:
@@ -500,7 +502,7 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
         previous = when
     if not ordered:
         return {"trades": 0, "net_pnl": 0.0, "drawdown": 0.0, "loss_severity": 0.0,
-                "open_exposure": False, "errors": 0, "missing_signals": 0, "fill_events": 0,
+                "open_exposure": False, "errors": 0, "missing_signals": 0, "fill_events": 0, "entry_limits": entry_limits,
                 "closed_drawdown": 0.0, "win_rate": 0.0, "fees": 0.0, "gross_pnl": 0.0, "trade_keys": [],
                 "on_time_exit_rate": 0.0, "missed_exit_windows": 0,
                 "overnight_trades": 0, "overnight_gross_pnl": 0.0, "profit_reserve": 0.0}
@@ -529,11 +531,10 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
     loop = _RecordedMonitor(broker, config, now_provider=lambda: broker.now, allow_entries=True, allow_shorts=allow_shorts,
                             performance_store=ledger, confirmation=lambda symbol: confirmation(symbol))
     loop.observed_confirmation = confirmation
-    summary = LoopSummary()
     peak_equity = Decimal(str(starting_cash))
     drawdown = Decimal("0")
     intent_times = {}
-    seen_events = 0
+    errors = 0
     previous_day = ordered[0][0].date()
     income = Decimal("0")
     overnight_known: dict[str, bool] = {}
@@ -604,20 +605,30 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
                      if snapshot.symbol in quote_map and not broker.outage]
         loop.snapshot_provider = lambda: snapshots
         if not broker.outage:
-            loop.run_once(summary)
-        for event in summary.events[seen_events:]:
-            if event.kind == "entry":
-                intent_times[event.symbol] = when.isoformat()
-        seen_events = len(summary.events)
+            poll = loop.run_once()
+            for entry in poll.entries:
+                record = ledger.data["orders"][ledger.key(entry)]
+                limit_tiers[entry.order_id] = "fallback" if record.get("fallback") else "main"
+            for event in poll.events:
+                if event.kind == "entry":
+                    intent_times[event.symbol] = when.isoformat()
+                elif event.kind == "error":
+                    errors += 1
         for symbol, trade in ledger.data["active"].items():
             if "research_intent" not in trade:
                 trade["research_intent"] = intent_times.get(symbol)
-        ledger.save()
+                ledger.save()
         equity = broker.cash + sum((position.quantity * broker.last_quotes[symbol].last
                                    for symbol, position in broker.positions.items() if symbol in broker.last_quotes), Decimal("0"))
         peak_equity = max(peak_equity, equity)
         if peak_equity > 0:
             drawdown = max(drawdown, (peak_equity - equity) / peak_equity)
+    for order_id, tier in limit_tiers.items():
+        order = broker.orders[order_id]
+        counts = entry_limits[tier]
+        counts["submitted"] += 1
+        counts["any_fill"] += order.filled_quantity > 0
+        counts["fully_filled"] += order.filled_quantity == order.quantity
     gross = sum((Decimal(trade["realized_pnl_usd"]) for trade in ledger.data["trades"]), Decimal("0"))
     returns = [Decimal(trade["realized_pnl_usd"]) / Decimal(trade["entry_notional"]) for trade in ledger.data["trades"]]
     closed_equity = 1.0
@@ -644,8 +655,8 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
             "loss_severity": float(max((-value for value in returns if value < 0), default=Decimal("0"))),
             "win_rate": sum(trade["outcome"] == "win" for trade in ledger.data["trades"]) / len(returns) if returns else 0.0,
             "open_exposure": bool(ledger.data["active"] or ledger.data["orders"]),
-            "errors": sum(event.kind == "error" for event in summary.events), "missing_signals": missing,
-            "fill_events": broker.fill_events, "fees": float(broker.costs), "gross_pnl": float(gross),
+            "errors": errors, "missing_signals": missing,
+            "fill_events": broker.fill_events, "entry_limits": entry_limits, "fees": float(broker.costs), "gross_pnl": float(gross),
             "overnight_trades": sum(trade.get("overnight_hold") is True for trade in ledger.data["trades"]),
             "overnight_gross_pnl": float(sum((Decimal(trade["realized_pnl_usd"]) for trade in ledger.data["trades"]
                                               if trade.get("overnight_hold") is True), Decimal("0"))),

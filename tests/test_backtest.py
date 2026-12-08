@@ -1,3 +1,4 @@
+import json
 from decimal import Decimal
 
 from god_help_tradebot import BotConfig
@@ -80,6 +81,51 @@ def test_backtest_reports_a_winning_long_trade() -> None:
     assert result.win_rate == 1.0
     assert result.realized_pnl > 0
     assert result.trades[0].side == "long"
+
+
+def test_observed_replay_enters_later_fallback_after_untradeable_open(tmp_path):
+    from god_help_tradebot.backtest import ExecutionStress, run_research_backtest
+
+    def step(time, bid, ask, change=None):
+        stamp = f"2026-12-07T{time}-05:00"
+        row = {"time": stamp, "quotes": [{**_quote("LATE", bid, ask, (bid + ask) / 2),
+                                          "bid_volume": 100, "ask_volume": 100, "asof": stamp}]}
+        if change is not None:
+            row["snapshots"] = [{**_snap("LATE", 10, 9.9, 11), "change_percent": change}]
+        return row
+
+    tape = [step("09:30:00", 9, 11, -1), step("10:15:00", 9.99, 10, -10),
+            step("10:15:05", 10.01, 10.02), step("15:59:00", 10, 10.01), step("15:59:05", 10, 10.01)]
+    result = run_research_backtest(tape, BotConfig(), tmp_path, ExecutionStress(slippage_bps=0, fee_per_share=0),
+                                   starting_cash=10.03)
+    trade, = json.loads((tmp_path / "execution.json").read_text())["trades"]
+    assert trade["fallback"] and trade["direction"] == "long" and trade["research_intent"] == tape[1]["time"]
+    assert trade["entry_quantity"] == 1 and Decimal(trade["entry_notional"]) == Decimal("10.02")
+    assert trade["last_exit_fill_at"] == tape[-1]["time"]
+    assert not result["errors"] and not result["missing_signals"] and not result["open_exposure"]
+    assert result["entry_limits"]["fallback"] == {"submitted": 1, "any_fill": 1, "fully_filled": 1}
+    assert result["entry_limits"]["main"]["submitted"] == 0
+    pending = run_research_backtest(tape[:2], BotConfig(), tmp_path / "before_fill", starting_cash=10.03)
+    assert pending["entry_limits"]["fallback"] == {"submitted": 1, "any_fill": 0, "fully_filled": 0}
+
+
+def test_more_idle_replay_polls_do_not_cause_more_ledger_writes(tmp_path, monkeypatch):
+    from god_help_tradebot.backtest import run_research_backtest
+    from god_help_tradebot.state import EquityPerformanceStore
+
+    writes = []
+    save = EquityPerformanceStore.save
+
+    def counted(store):
+        writes.append(store.path.parent.name)
+        save(store)
+
+    monkeypatch.setattr(EquityPerformanceStore, "save", counted)
+    tape = [{"time": f"2026-12-07T10:00:{second:02d}-05:00"} for second in range(60)]
+    for label, timeline in (("short", tape[:1]), ("long", tape)):
+        result = run_research_backtest(timeline, BotConfig(), tmp_path / label)
+        assert not result["trades"] and not result["errors"] and (tmp_path / label / "execution.json").exists()
+    assert writes.count("short") == writes.count("long")
 
 
 def test_backtest_reports_a_losing_long_trade() -> None:

@@ -1,6 +1,7 @@
 """Fixed stop/close replays, observed intraday precision and advisory research outputs."""
 
 import json
+import os
 import shutil
 from array import array
 from datetime import date, datetime, timedelta, timezone
@@ -39,7 +40,9 @@ def write_pages(root: Path, key: str, rows: list[dict], per_page: int = 1000) ->
     for start in range(0, len(rows), per_page):
         page = rows[start:start + per_page]
         end_ms = int(datetime.fromisoformat(page[-1]["time"]).timestamp() * 1000)
-        (folder / f"{end_ms}.json").write_text(json.dumps({"bars": page}), encoding="utf-8")
+        payload = {"bars": page, "source": "Webull OpenAPI",
+                   "adjustment": "forward-adjusted" if key.endswith("-D") else "unadjusted"}
+        (folder / f"{end_ms}.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
 def daily_row(symbol: str, day: date, open_: float, high: float, low: float, close: float, volume: float) -> dict:
@@ -115,6 +118,14 @@ def build_m5(root: Path, days: list[date], shifts: list[int] | None = None) -> N
         for day in days:
             rows += m5_rows(f"G{number:02d}", day, staircase(), 0 if shifts is None else shifts[number])
         write_pages(root, f"G{number:02d}-M5", rows)
+
+
+def stamp_history(root: Path, symbol: str, before: date, shifts=(0,) * 8) -> None:
+    dates = weekdays(before - timedelta(days=1), len(shifts))
+    for day, shift in zip(dates, shifts):
+        edges = [row for row in m5_rows(symbol, day, staircase(), shift) if row["time"][11:16] in
+                 ("09:30", "09:35", "15:55", "16:00")]
+        write_pages(root, f"{symbol}-M5", edges)
 
 
 def packed_day(rows: list[dict]) -> array:
@@ -307,10 +318,11 @@ def test_day_rosters_keep_affordable_candidates_beyond_the_first_five(monkeypatc
                         lambda *args: [(lab.RankedCandidate(item, 1), "momentum") for item in reads])
     monkeypatch.setattr(lab, "rank_fallback", lambda *args: [(1, item, False) for item in reads])
     store = lab.DailyStore()
-    store.by_day[1] = []
-    days = lab.build_day_picks(store, config, 2)
+    ordinal = date(2026, 12, 4).toordinal()
+    store.by_day[ordinal] = []
+    days = lab.build_day_picks(store, config, ordinal + 1)
     selected = lab.daily_selections(days, FLAT, config, starting_cash=100)
-    assert selected["main"][1].symbol == selected["fallback_all"][1].symbol == "S6"
+    assert selected["main"][ordinal].symbol == selected["fallback_all"][ordinal].symbol == "S6"
 
 
 # --- Five-minute peak simulation --------------------------------------------------------------------
@@ -386,6 +398,17 @@ def test_limit_requires_the_next_print_inside_the_price_bound_not_a_wick_or_even
     end = m5_sample("TEST", long, sample(qualifying).bars[:2])
     assert not lab.simulate_samples([end], FLAT, config)  # second open is the timed-exit proxy
     assert not lab.simulate_samples([sample(qualifying)._replace(minutes=())], FLAT, config)
+
+
+def test_funded_part_of_buffer_can_model_one_share_but_not_a_touch_or_hidden_stop():
+    config = regular_session_strategy(BotConfig())
+    sample = m5_sample("TEST", True, bars((10,) * 4, (10.01,) * 4, (10.02,) * 4, (10.02,) * 4))
+    assert lab._bar_limit(10, True, config, 10.034) == 10.03
+    assert lab.simulate_samples([sample], SCENARIO["baseline"], config, starting_cash=10.034)
+    assert not lab.simulate_samples([sample], SCENARIO["wide_slippage"], config, starting_cash=10.034)
+    assert not lab.simulate_samples([sample], FLAT, config, starting_cash=10.019)
+    gap = sample._replace(bars=sample.bars[:2] + sample.bars[3:], minutes=sample.minutes[:2] + sample.minutes[3:])
+    assert not lab.simulate_samples([gap], FLAT, config)
 
 
 def test_old_lab_state_is_archived_and_cannot_publish_peak_parameters(research):
@@ -479,6 +502,7 @@ def test_samples_follow_the_exchange_calendar_for_holidays_and_early_closes(tmp_
     for day in days:
         rows += m5_rows("G00", day, staircase())
     write_pages(tmp_path, "G00-M5", rows)
+    stamp_history(tmp_path, "G00", days[0])
     picks = [lab.DayPicks(day.toordinal(), 10, (), (), (("G00", True),)) for day in days]
     collected = lab.collect_m5_samples(tmp_path / "webull" / "bars", picks, days[0].toordinal() - 1)
     assert {date.fromordinal(sample.ordinal): len(sample.bars) for sample in collected["samples"]} == {
@@ -493,6 +517,7 @@ def test_peak_rosters_and_sample_caps_do_not_hide_the_next_affordable_symbol(tmp
     symbols = [(item.symbol, True) for item in reads[:10] + reads[-1:]]
     for symbol, _ in symbols:
         write_pages(tmp_path, f"{symbol}-M5", m5_rows(symbol, day, staircase(50 if symbol == "Z" else 200)))
+        stamp_history(tmp_path, symbol, day)
     picks = [lab.DayPicks(day.toordinal(), 11, (), (), tuple(symbols))]
     collected = lab.collect_m5_samples(tmp_path / "webull" / "bars", picks, day.toordinal() - 1, starting_cash=100)
     assert [sample.symbol for sample in collected["samples"]] == ["Z"]
@@ -512,15 +537,24 @@ def test_end_stamped_bars_are_shifted_back_so_the_answer_does_not_change(tmp_pat
     assert "END-stamped" in log_text(tmp_path)
 
 
-def test_stamps_that_cannot_be_told_apart_skip_tuning_instead_of_guessing(tmp_path):
+def test_stamp_decisions_are_per_symbol_and_never_look_ahead(tmp_path):
     first = first_day_with("baseline", date(2026, 12, 7))
     build_m5(tmp_path, build_daily(tmp_path, first - timedelta(days=1))[-M5_DAYS:], shifts=[0] * 5 + [5] * 5)
     report = run(tmp_path, first)
-    assert report["data"]["m5"]["stamp_convention"] == "unclear"
-    assert report["m5"] == {"status": "stamp_convention_unclear", "samples": 0}
-    assert json.loads((tmp_path / lab.STATE_FILE).read_text(encoding="utf-8"))["history"][-1]["action"] == "waiting"
-    assert json.loads((tmp_path / lab.FINDINGS_FILE).read_text(encoding="utf-8"))["parameters"] == {}
-    assert "M5 study skipped" in log_text(tmp_path)
+    info = report["data"]["m5"]
+    assert info["stamp_convention"] == "mixed" and report["m5"]["samples"] > 0
+    assert all(info["stamp_decisions"][key] > 0 for key in ("start", "end", "insufficient_prior"))
+    day = date(2026, 12, 1)
+    root = tmp_path / "conflicting"
+    stamp_history(root, "A", day, shifts=(0, 5) * 5)
+    write_pages(root, "A-M5", m5_rows("A", day, staircase()))
+    picks = [lab.DayPicks(day.toordinal(), 10, (), (), (("A", True),))]
+    def collect():
+        return lab.collect_m5_samples(root / "webull" / "bars", picks, day.toordinal())
+    assert not collect()["samples"]
+    for after in range(1, 15):
+        write_pages(root, "A-M5", m5_rows("A", day + timedelta(days=after), staircase()))
+    assert not collect()["samples"]  # subsequent strong start-stamp evidence cannot settle an earlier entry
 
 
 def test_without_five_minute_history_the_lab_still_replays_daily_bars_and_waits(research):
@@ -545,15 +579,82 @@ def test_an_empty_archive_waits_for_the_collector_and_says_so(tmp_path):
     assert "[lab_decision] waiting for data" in log_text(tmp_path)
 
 
-def test_a_second_pass_does_nothing_until_there_is_new_data_and_six_hours_have_passed(research):
+def test_a_second_pass_does_nothing_until_there_is_new_data_and_six_hours_have_passed(research, monkeypatch):
     root, first = research
     one = run(root, first)
-    assert run(root, first, hour=16)["generated_at"] == one["generated_at"]
-    assert "no new data" in log_text(root) and "nothing to redo" in log_text(root)
-    write_pages(root, "G00-D", [daily_row("G00", first, 9, 10, 8, 9, 1000)])  # a new page: the data changed
-    assert run(root, first, hour=17)["generated_at"] == one["generated_at"]  # but only two hours have passed
-    assert "the data changed but the last run was only" in log_text(root)
-    assert run(root, first, hour=22)["generated_at"] != one["generated_at"]  # seven hours later it runs again
+    with monkeypatch.context() as m:
+        m.setattr(lab, "data_fingerprint", lambda *_: pytest.fail("walked pages inside the minimum interval"))
+        assert run(root, first, hour=16)["generated_at"] == one["generated_at"]
+        write_pages(root, "G00-D", [daily_row("G00", first, 9, 10, 8, 9, 1000)])
+        assert run(root, first, hour=17)["generated_at"] == one["generated_at"]
+    assert "no archive walk or replay" in log_text(root)
+    newer = run(root, first, hour=22)
+    assert newer["fingerprint"] != one["fingerprint"] and newer["evidence_at"] != one["evidence_at"]
+
+
+def test_rotation_reuses_both_graded_tapes_without_ranking_or_reading_pages(research, monkeypatch):
+    root, first = research
+    for day in weekdays(first - timedelta(days=1), 12):
+        write_m1(root, "G00", day)
+    one = run(root, first)
+    next_day = first + timedelta(days=1)
+    with monkeypatch.context() as m:
+        for name in ("_page_rows", "load_daily", "build_day_picks", "collect_m5_samples", "m1_precision_study", "_study"):
+            m.setattr(lab, name, lambda *_a, **_kw: pytest.fail("unchanged archive was reprocessed"))
+        rotated = run(root, next_day)
+    assert rotated["scenario"]["name"] == "wide_slippage" and rotated["evidence_reused"]
+    assert rotated["generated_at"] != one["generated_at"] and rotated["evidence_at"] == one["evidence_at"]
+    assert rotated["evidence_key"] == one["evidence_key"] and rotated["run_key"] != one["run_key"]
+    findings = json.loads((root / lab.FINDINGS_FILE).read_text())
+    assert findings["evidence_reused"] and findings["evidence_at"] == one["evidence_at"]
+    assert "conditional mean" in findings["summary"] and not findings["parameters"]
+    for tape in ("m1_precision", "m5"):
+        stress = rotated[tape]["stress"]
+        assert stress["trades"] == one[tape]["baseline"]["trades"] > 0
+        assert stress["mean_return"] < one[tape]["baseline"]["mean_return"]
+    (root / lab.REPORT_FILE).unlink()
+    rebuilt = run(root, next_day)
+    assert all(rotated[key] == rebuilt[key] for key in ("evidence_key", "m5", "m1_precision", "main", "fallback"))
+    assert not rebuilt["evidence_reused"]
+
+
+def test_unchanged_daily_page_is_regraded_only_when_a_previously_unfinished_day_becomes_eligible(tmp_path):
+    monday = date(2026, 12, 7)
+    build_daily(tmp_path, monday, sessions=24)
+    before = run(tmp_path, monday)
+    assert before["next_eligible_day"] == "2026-12-08" and before["data"]["daily"]["last"] == "2026-12-04"
+    after = run(tmp_path, monday + timedelta(days=1))
+    assert after["data"]["daily"]["last"] == "2026-12-07" and after["next_eligible_day"] is None
+    assert not after["evidence_reused"] and before["fingerprint"] == after["fingerprint"]
+
+
+def test_calendar_correction_invalidates_unchanged_bars_and_changes_the_closing_evidence(research, monkeypatch):
+    root, first = research
+    monkeypatch.chdir(root)
+    day = weekdays(first - timedelta(days=1), 1)[0]
+    write_m1(root, "G00", day)
+    before = run(root, first)
+    # G00 is not necessarily ranked on that day; daily selection evidence must still drop one date.
+    (root / "exchange_calendar.json").write_text(json.dumps({"closed_dates": [day.isoformat()]}))
+    after = run(root, first, hour=16)
+    assert before["fingerprint"] == after["fingerprint"] and before["rules_key"] != after["rules_key"]
+    assert after["data"]["daily"]["replayed_days"] + 1 == before["data"]["daily"]["replayed_days"]
+
+
+def test_intraday_pop_without_an_opening_read_does_not_invent_an_intraday_candidate(tmp_path):
+    day = date(2026, 12, 4)
+    for i in range(SYMBOLS):
+        symbol = f"G{i:02}"
+        write_pages(tmp_path, f"{symbol}-D", [daily_row(symbol, d, 10., 20., 2., 10., 1000)
+                                              for d in weekdays(day, lab.MIN_PRIOR_ROWS + 1)])
+    write_m1(tmp_path, "G00", day)
+    write_pages(tmp_path, "G00-M5", m5_rows("G00", day, staircase()))
+    report = run(tmp_path, day + timedelta(days=1))
+    assert report["data"]["daily"]["replayed_days"] == 1
+    assert report["fallback"]["baseline"]["needed_days"]["selected_days"] == 0
+    assert report["main"]["baseline"]["selected_days"] == report["m1_precision"]["candidate_samples"] == 0
+    assert report["m5"]["candidate_samples"] == 0
+    assert "Later live fresh scans" in report["entry_policy"]
 
 
 def test_changing_lab_cash_replays_the_archive_without_reusing_other_budget_evidence(research):
@@ -579,12 +680,32 @@ def test_an_exhausted_time_budget_publishes_nothing_and_is_retried_later(researc
     assert run(root, first, hour=22)["status"] == "ok"
 
 
+def test_capped_m1_does_not_discard_or_recompute_completed_m5_evidence(research, monkeypatch):
+    root, first = research
+    for day in weekdays(first - timedelta(days=1), 12):
+        write_m1(root, "G00", day)
+    monkeypatch.setattr(lab, "M1_STUDY_SECONDS", -1)
+    report = run(root, first)
+    assert report["status"] == "partial_m1_budget" and report["m5"]["samples"] > 0
+    assert report["m1_precision"]["status"] == "time_budget_exceeded"
+    monkeypatch.setattr(lab, "load_daily", lambda *_: pytest.fail("reloaded a complete M5 cohort"))
+    rotated = run(root, first + timedelta(days=1))
+    assert rotated["evidence_reused"] and rotated["m1_precision"]["status"] == "time_budget_exceeded"
+    assert "baseline" not in rotated["m1_precision"] and rotated["m5"]["stress"]["trades"] > 0
+
+
 def test_the_data_fingerprint_changes_only_when_pages_change(tmp_path):
     folder = tmp_path / "bars"
     assert lab.data_fingerprint(folder) == lab.data_fingerprint(folder)  # a missing folder is fine
     write_pages(tmp_path, "AAA-D", [daily_row("AAA", date(2026, 12, 1), 10, 11, 9, 10, 1000)])
     before = lab.data_fingerprint(tmp_path / "webull" / "bars")
     assert before == lab.data_fingerprint(tmp_path / "webull" / "bars")
+    page, = (tmp_path / "webull" / "bars" / "AAA-D").glob("*.json")
+    stamp = page.stat().st_mtime_ns
+    page.write_text(page.read_text().replace('"volume": 1000', '"volume": 2000'))
+    os.utime(page, ns=(stamp, stamp + 1_000_000_000))
+    assert lab.data_fingerprint(tmp_path / "webull" / "bars") != before
+    before = lab.data_fingerprint(tmp_path / "webull" / "bars")
     write_pages(tmp_path, "AAA-D", [daily_row("AAA", date(2026, 12, 2), 10, 11, 9, 10, 1000)])
     assert lab.data_fingerprint(tmp_path / "webull" / "bars") != before
 
@@ -633,6 +754,7 @@ def test_missing_or_zero_volume_next_print_is_not_an_entry_even_with_session_cov
     rows = m5_rows("TEST", day, staircase())
     next(row for row in rows if "T09:35" in row["time"])["volume"] = 0
     write_pages(tmp_path, "TEST-M5", rows)
+    stamp_history(tmp_path, "TEST", day)
     days = [lab.DayPicks(day.toordinal(), 10, (), (), (("TEST", True),))]
     root = tmp_path / "webull" / "bars"
     config = regular_session_strategy(BotConfig())
@@ -646,6 +768,7 @@ def test_last_qualifying_print_on_early_close_is_exit_only_in_both_archives(tmp_
     day = date(2026, 11, 27)  # 13:00 exchange close
     write_m1(tmp_path, "TEST", day, duration=210)
     write_pages(tmp_path, "TEST-M5", m5_rows("TEST", day, [100.] * 42))
+    stamp_history(tmp_path, "TEST", day)
     days = [lab.DayPicks(day.toordinal(), 10, (), (pick(long=False)._replace(profile="fallback"),), (("TEST", False),))]
     root = tmp_path / "webull" / "bars"
     # Price just one interval before flatten. The next open is inside the short limit but too late.
@@ -685,6 +808,14 @@ def test_m1_bars_cannot_be_substituted_into_a_promotable_m5_folder(tmp_path):
     day = date(2026, 11, 25)
     rows = m5_rows("TEST", day, staircase())
     write_pages(tmp_path, "TEST-M5", [{**row, "timespan": "M1"} for row in rows])
+    stamp_history(tmp_path, "TEST", day)
     picks = [lab.DayPicks(day.toordinal(), 10, (), (), (("TEST", True),))]
     result = lab.collect_m5_samples(tmp_path / "webull" / "bars", picks, day.toordinal())
     assert not result["samples"]
+    write_pages(tmp_path, "TEST-M5", rows)
+    root = tmp_path / "webull" / "bars"
+    assert lab.collect_m5_samples(root, picks, day.toordinal())["samples"]
+    current = max((root / "TEST-M5").glob("*.json"))
+    payload = json.loads(current.read_text())
+    current.write_text(json.dumps({**payload, "adjustment": "forward-adjusted"}))
+    assert not lab.collect_m5_samples(root, picks, day.toordinal())["samples"]

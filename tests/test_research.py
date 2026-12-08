@@ -490,7 +490,7 @@ def test_rule_change_archives_candidate_without_reusing_old_holdout(tmp_path, mo
     old = {"version": 1, "experiments": ["old-dataset"], "candidate": {"version": "old"},
            "tested_through": "2026-11-27"}
     write_json(pipeline.root / "state.json", old)
-    monkeypatch.setattr(research, "audit_dataset", lambda *args: ({"ready": False}, []))
+    monkeypatch.setattr(research, "audit_dataset", lambda *args, **kwargs: ({"ready": False}, []))
     state = pipeline.run()
     assert state["status"] == "blocked_data"
     assert "candidate" not in state
@@ -523,6 +523,10 @@ def test_controller_promotes_only_when_flat_and_rolls_back_persistently(tmp_path
     restored = EquityPerformanceStore(ledger.path, "account")
     assert restored.data["execution_refinements"]["active"]["version"] == promotion["version"]
     ledger.data["trades"] = [dict(realized_pnl_usd="-1", entry_quantity=1, exit_quantity=1, entry_notional="100") for _ in range(30)]
+    broker.positions["OTHER"] = Position(1, Decimal("10"))
+    controller.tick(loop, summary)
+    assert ledger.data["execution_refinements"]["active"] is not None
+    broker.positions.clear()
     controller.tick(loop, summary)
     assert loop.config.entry_chase_polls == 2
     assert ledger.data["execution_refinements"]["active"] is None
@@ -530,6 +534,15 @@ def test_controller_promotes_only_when_flat_and_rolls_back_persistently(tmp_path
     assert (root / "rollback.json").is_file()
     controller.tick(loop, summary)
     assert loop.config.entry_chase_polls == 2
+
+
+def test_idle_execution_research_needs_no_remote_position_lookup(tmp_path, monkeypatch):
+    loop, ledger = lab_loop(tmp_path)
+    controller = ExecutionController(tmp_path / "research")
+    monkeypatch.setattr(loop.broker, "get_positions", lambda: pytest.fail("no actionable change"))
+    controller.tick(loop, LoopSummary())  # no promotion
+    ledger.data["execution_refinements"]["active"] = {"through_trade": 0}
+    controller.tick(loop, LoopSummary())  # no rollback sample
 
 
 def lab_loop(tmp_path, config=None):
@@ -651,6 +664,79 @@ def test_audit_blocks_missing_history_and_never_calls_evaluator(tmp_path):
     result = pipeline.run()
     assert result["status"] == "blocked_data"
     assert "five-year trading-day coverage unavailable" in result["audit"]["reasons"]
+    assert result["audit"]["feature_export"] == {"status": "deferred_no_timeline"}
+    assert result["work"]["replays"] == 0
+    assert not (pipeline.root / "promotion.json").exists()
+
+
+def test_feature_work_tracks_real_replay_window_source_content_and_products(tmp_path):
+    import os
+
+    pipeline = ResearchPipeline(tmp_path / "research", tmp_path / "data")
+    pipeline.initialize(BotConfig())
+    root = pipeline.root
+    now = datetime(2026, 11, 24, 10, tzinfo=EASTERN)
+    archive = root / "webull"
+    page = archive / "bars" / "TEST-M5" / "1000.json"
+    bars = [bar_row(now - timedelta(minutes=5)), bar_row(now)]
+    write_json(page, {"adjustment": "unadjusted", "bars": bars})
+    assert pipeline.run(now)["audit"]["feature_export"]["status"] == "deferred_no_timeline"
+    assert not (archive / "reconstructed-features.jsonl").exists()
+    tape = root / "history" / "tape.json"
+    write_json(tape, [{"time": now.isoformat()}])
+    write_json(tape.parent / "manifest.json", {"files": [tape.name]})
+    def work(when):
+        return pipeline.run(when)["audit"]["feature_export"]
+    later = now + timedelta(minutes=5)
+    assert work(now) == {"status": "rebuilt", "rows": 1}
+    assert work(later) == {"status": "unchanged_for_timeline", "rows": 1}
+    write_json(tape, [{"time": later.isoformat()}])  # previously incomplete bar now matters
+    assert work(later) == {"status": "rebuilt", "rows": 2}
+    analysts = archive / "inputs" / "archive" / "analysts" / "TEST.json"
+    write_json(analysts, {"records": [{"buy": 1, "available_at": now.isoformat(), "source": "fixture"}]})
+    assert work(later)["status"] == "rebuilt"
+    stamp = analysts.stat()
+    analysts.write_bytes(analysts.read_bytes().replace(b'"buy": 1', b'"buy": 2'))
+    os.utime(analysts, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert work(later)["status"] == "rebuilt"
+    (archive / "reconstructed-features.jsonl").write_text("truncated")
+    assert work(later) == {"status": "rebuilt", "rows": 2}
+    page.write_text("{broken")
+    with pytest.raises(ValueError):
+        work(later)
+
+
+def test_unsupported_grid_reuses_only_error_free_results_on_same_data_and_config(tmp_path, monkeypatch):
+    import god_help_tradebot.research as research
+
+    now = datetime(2026, 11, 24, 10, tzinfo=EASTERN)
+    steps = [{"time": (now - timedelta(days=i)).isoformat(), "snapshots": [{"symbol": "TEST"}]}
+             for i in reversed(range(45))]
+    audit = dict(ready=True, fingerprint="original", dataset_id="test", last_day=str(now.date()))
+    monkeypatch.setattr(research, "audit_dataset", lambda *args, **kwargs: (audit, steps))
+    errors = 0
+    def evaluate(timeline, config, directory, stress):
+        error = errors == 2 or (errors == 1 and config.max_limit_slippage_percent == 0.1)
+        return {**metrics(), "errors": int(error)}
+    pipeline = ResearchPipeline(tmp_path / "research", tmp_path / "data", evaluator=evaluate)
+    pipeline.initialize(BotConfig())
+    result = pipeline.run(now)
+    assert result["status"] == "no_supported_refinement" and result["work"]["replays"] > 1
+    assert result["training_search"]["tested"] > 0 and not result["training_search"]["improved_net_pnl"]
+    assert pipeline.run(now)["work"] == {"checked_at": now.isoformat(), "replays": 0, "reuse": "unchanged_training_no_match"}
+    baseline = read_json(pipeline.root / "baseline.json")
+    write_json(pipeline.root / "baseline.json", {**baseline, "entry_chase_polls": 1})
+    assert pipeline.run(now)["work"]["replays"] > 1
+    audit["fingerprint"] = "corrected"
+    errors = 1
+    for _ in range(2):
+        result = pipeline.run(now)
+        assert result["work"]["replays"] > 1 and result["training_search"]["with_replay_errors"] > 0
+    errors = 2
+    for _ in range(2):
+        result = pipeline.run(now)
+        assert result["work"]["replays"] == 2  # full benchmark and training baseline; no pointless grid
+        assert result["training_search"]["tested"] == 0 and result["training_search"]["baseline_blockers"] == ["errors"]
     assert not (pipeline.root / "promotion.json").exists()
 
 
@@ -662,11 +748,11 @@ def test_sequential_pipeline_reaches_shadow_only_after_all_historical_gates(tmp_
     steps = [dict(time=(start + timedelta(days=index)).isoformat(), snapshots=[{"symbol": "TEST"}]) for index in range(1900)]
     audit = dict(ready=True, fingerprint="dataset", dataset_id="generation-1", trading_days=1200,
                  last_day="2026-11-23")
-    monkeypatch.setattr(research, "audit_dataset", lambda *args: (audit, steps))
+    monkeypatch.setattr(research, "audit_dataset", lambda *args, **kwargs: (audit, steps))
     calls = []
     def evaluate(timeline, config, directory, stress):
         calls.append((config.entry_chase_polls, len(timeline), stress))
-        return metrics(110 if config.entry_chase_polls == 1 else 100)
+        return metrics(110 if config.entry_chase_polls == 1 else 100, trades=1 if len(timeline) == 1 else 100)
     pipeline = ResearchPipeline(tmp_path / "research", tmp_path / "data", evaluator=evaluate)
     pipeline.initialize(BotConfig())
     result = pipeline.run(now)
@@ -684,6 +770,21 @@ def test_sequential_pipeline_reaches_shadow_only_after_all_historical_gates(tmp_
     audit["ready"] = True
     assert pipeline.run(now)["status"] == "awaiting_forward_shadow"
     assert len(calls) == first_calls
+    later = now + timedelta(minutes=1)
+    tape = pipeline.live_data / "today.jsonl"
+    write_json(tape, {"time": later.isoformat(), "halted": ["AAA"]})
+    result = pipeline.run(later)
+    assert result["work"]["replays"] == 2
+    assert result["shadow"]["reason"] == "insufficient paired post-selection trades"
+    reused = pipeline.run(later)
+    assert reused["work"]["replays"] == 0 and reused["work"]["reuse"] == "unchanged_forward_shadow"
+    write_json(tape, {"time": later.isoformat(), "halted": ["BBB"]})  # same size, corrected observation
+    assert pipeline.run(later)["work"]["replays"] == 2
+    write_json(tape, [{"time": later.isoformat()}, {"time": (later + timedelta(seconds=1)).isoformat()}])
+    with pytest.raises(ValueError, match="future"):
+        pipeline.run(later)
+    promoted = pipeline.run(later + timedelta(seconds=1))
+    assert promoted["work"]["replays"] == 2 and promoted["status"] == "promoted"
 
 
 def test_confirmation_recording_preserves_only_observed_fields(tmp_path):
@@ -764,13 +865,15 @@ def test_main_survives_a_strategy_lab_failure_and_still_runs_the_execution_resea
         monkeypatch.setattr(os, "nice", lambda increment: 0)
     root = tmp_path / "research"
     logs = tmp_path / "logs"
-    arguments = ["research", "--root", str(root), "--data", str(tmp_path / "data")]
+    arguments = ["research", "--root", str(root), "--data", str(tmp_path / "data"), "--worker-summary"]
     monkeypatch.setattr(sys, "argv", arguments + (["--log-dir", str(logs)] if configured else []))
     research.main()
     assert research.read_json(root / "strategy-lab-error.json") == {"error": "RuntimeError", "detail": "lab exploded"}
     assert not (root / "top-mover-study-error.json").exists()
     assert seen == {"root": root.resolve(), "log_dir": logs if configured else root.resolve()}
-    assert '"status": "blocked_data"' in capsys.readouterr().out  # the pipeline still ran after the lab failed
+    output = capsys.readouterr().out
+    assert '[execution_research]' in output and '"status": "blocked_data"' in output
+    assert '"companion_errors": {"strategy_lab": "RuntimeError"}' in output
 
 
 def bar_row(when, **overrides):
