@@ -251,20 +251,20 @@ def test_recording_disk_failure_warns_once_without_interrupting_the_exit(tmp_pat
     assert len(summary.exits) == 1 and caplog.text.count("[recording_gap]") == 1
 
 
-def test_a_rejected_market_entry_never_becomes_a_limit_priced_from_a_screen_estimate(tmp_path):
+def test_limit_entry_cannot_use_screen_estimate_if_book_disappears_before_submission(tmp_path):
     broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
     broker.session = None
     valid = Quote("TEST", *map(Decimal, ("10", "10", "10", "8", "4")))
-    quotes = iter((valid, valid, None))
+    quotes = iter((valid, None))
     broker.get_execution_quote = lambda symbol: next(quotes)
     broker.get_buying_power = lambda: Decimal("1000")
     attempts = []
 
-    def reject_market(symbol, side, quantity, order_type, **kwargs):
+    def reject(symbol, side, quantity, order_type, **kwargs):
         attempts.append(order_type)
         raise RuntimeError("HTTP Status: 417, Code: OPENAPI_ORDER_TYPE_NOT_SUPPORT")
 
-    broker.submit_order = reject_market
+    broker.submit_order = reject
     loop = MonitorLoop(broker, BotConfig(full_account_allocation=True, daily_peak_mode=True),
                        allow_shorts=True, now_provider=_open_market_now,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"))
@@ -273,10 +273,9 @@ def test_a_rejected_market_entry_never_becomes_a_limit_priced_from_a_screen_esti
     loop._discovery_at = monotonic()
     summary = LoopSummary()
     loop._enter((ProfiledCandidate(RankedCandidate(snapshot, 1.0), "momentum"), False), summary)
-    assert attempts == [OrderType.MARKET]  # the limit retry is refused: no executable quote to price it from
+    assert not attempts
     assert not summary.entries
     assert summary.events[-1].kind == "entry_quote_wait"
-    assert ("TEST", "CORE", _open_market_now().date()) in loop._limit_only
 
 
 def test_valid_but_wide_live_quote_remains_rejected():

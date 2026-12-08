@@ -117,9 +117,9 @@ def test_full_allocation_backtest_counts_chunks_as_one_trade(tmp_path, monkeypat
                                                     "ask_volume": 1000, "bid_volume": 1000, "asof": stamp}]})
     result = run_backtest(timeline, starting_cash=300)
     assert result.total_trades == result.wins == 1
-    # A 98-share CORE market chunk (2% headroom on $300 at $3.00) plus a 1-share tail count as one trade.
-    assert result.trades[0].quantity == 99
-    assert result.realized_pnl == Decimal("89.10")
+    # A 99-share limit at $3.02, filled at $3.00, plus the affordable one-share tail.
+    assert result.trades[0].quantity == 100
+    assert result.realized_pnl == Decimal("90.00")
     assert not result.open_exposure
     for step in timeline:
         for quote in step.get("quotes", []):

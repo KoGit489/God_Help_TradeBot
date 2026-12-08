@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR
 
 from .config import BotConfig
 from .paper import OrderType
@@ -8,6 +8,14 @@ from .paper import OrderType
 # cost during regular hours, and a single order must stay below 200,000 shares.
 MARKET_ORDER_HEADROOM = Decimal("0.98")
 MAX_ORDER_QUANTITY = 199_999
+
+
+def buffered_limit_price(touch: Decimal, *, buy: bool, buffer_percent: float) -> Decimal:
+    """Round toward execution; a sub-tick sell limit can round to zero and cannot be placed."""
+    buffer = Decimal(str(buffer_percent)) / 100
+    price = touch * (1 + buffer if buy else 1 - buffer)
+    tick = Decimal("0.01") if price >= 1 else Decimal("0.0001")
+    return price.quantize(tick, rounding=ROUND_CEILING if buy else ROUND_FLOOR)
 
 
 def allocation_quantity(buying_power: Decimal, price: Decimal, remaining_budget: Decimal,

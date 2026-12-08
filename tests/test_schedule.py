@@ -87,19 +87,19 @@ def test_historical_juneteenth_begins_in_2022():
 
 
 @pytest.mark.parametrize("stamp, scanning, ordering", [
-    ("2026-03-06T14:24:59+00:00", False, False),  # EST: 09:25 ET is 14:25 UTC
-    ("2026-03-06T14:25:00+00:00", True, False),
+    ("2026-03-06T13:59:59+00:00", False, False),  # EST
+    ("2026-03-06T14:00:00+00:00", True, False),
     ("2026-03-06T14:29:59+00:00", True, False),
     ("2026-03-06T14:30:00+00:00", True, True),
     ("2026-03-06T20:58:59+00:00", True, True),
     ("2026-03-06T20:59:00+00:00", False, False),  # 15:59 ET: the closing minute is the flatten's
-    ("2026-03-09T13:24:59+00:00", False, False),  # EDT: 09:25 ET is 13:25 UTC
-    ("2026-03-09T13:25:00+00:00", True, False),
+    ("2026-03-09T12:59:59+00:00", False, False),  # EDT
+    ("2026-03-09T13:00:00+00:00", True, False),
     ("2026-03-09T13:30:00+00:00", True, True),
     ("2026-03-09T19:58:59+00:00", True, True),
     ("2026-03-09T19:59:00+00:00", False, False),
-    ("2026-11-02T14:24:59+00:00", False, False),  # back on EST after the fall transition
-    ("2026-11-02T14:25:00+00:00", True, False),
+    ("2026-11-02T13:59:59+00:00", False, False),  # back on EST after the fall transition
+    ("2026-11-02T14:00:00+00:00", True, False),
     ("2026-11-02T14:30:00+00:00", True, True),
     ("2026-11-02T20:59:00+00:00", False, False),
     ("2026-11-27T17:58:59+00:00", True, True),    # day-after-Thanksgiving early close: 12:58:59 ET

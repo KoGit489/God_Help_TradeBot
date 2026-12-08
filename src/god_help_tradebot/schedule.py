@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .config import REGULAR_SCAN_LEAD_MINUTES
+
 
 EASTERN = ZoneInfo("America/New_York")
 
@@ -65,7 +67,7 @@ def trading_period_start(day: date) -> datetime:
     return datetime.combine(day, time(4), EASTERN)
 
 
-def scan_window_open(now: datetime, lead_minutes: int = 5) -> bool:
+def scan_window_open(now: datetime, lead_minutes: int = REGULAR_SCAN_LEAD_MINUTES) -> bool:
     """The pre-open scan arms `lead_minutes` before the open and runs until the closing-minute exit."""
     now = now.astimezone(EASTERN)
     session = get_trading_session(now.date())

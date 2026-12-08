@@ -83,8 +83,14 @@ def _poll_interval(loop, config: BotConfig, poll_seconds: float) -> float:
         return fast
     now = loop._now().astimezone(EASTERN)
     session = get_trading_session(now.date())
+    if session is not None and now < session.market_open:
+        scan_start = session.market_open - timedelta(minutes=config.scan_lead_minutes)
+        if now < scan_start:
+            return min(poll_seconds, (scan_start - now).total_seconds())
+        to_open = (session.market_open - now).total_seconds()
+        return min(fast if to_open <= 60 else poll_seconds, to_open)
     if session is not None and (
-        session.market_open - timedelta(minutes=1) <= now < session.market_open + timedelta(minutes=3)
+        session.market_open <= now < session.market_open + timedelta(minutes=3)
         or session.exit_time - timedelta(minutes=3) <= now < session.market_close + timedelta(minutes=1)
     ):
         return fast
@@ -205,7 +211,7 @@ def run_bot(
     if config.daily_peak_mode:
         review_loggers = _review_loggers(log_file)
         logger.warning(
-            "[regular_session_mode] sandbox only; the pre-open scan starts %s minutes before the open; orders run from the open until "
+            "[regular_session_mode] sandbox only; the pre-open scan starts %s minutes before the open; CORE LIMIT entries run from the open until "
             "the closing minute (holidays and early closes come from the exchange calendar); main = strongest read, bullish buys / "
             "bearish shorts, full available buying power; fallback = loosest weakest read traded inverse %s minutes after the open "
             "when main found nothing; BOTH tiers have a broker-held CORE 10%% stop, no profit target, and a closing-minute exit "

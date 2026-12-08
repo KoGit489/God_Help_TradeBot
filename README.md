@@ -8,12 +8,14 @@ The installed sandbox strategy trades one ticker per day in the **regular sessio
 (09:30 to the closing minute; holidays and early closes come from the exchange
 calendar, so 15:59 on a normal day).
 
-- **09:25 pre-pop scan, main tier.** The strongest confirmed read (news, patterns,
+- **09:00 ET pre-open scan, main tier.** The strongest confirmed read (news, patterns,
   analytics, order flow and more) is bought if bullish and shorted if bearish, using
   the account's available buying power in whole shares (never a ticker it cannot
-  afford). After the fills the bot places a broker-held 10% CORE/GTC stop.
+  afford). No order is sent premarket. From the 09:30 open both tiers use CORE/DAY
+  limits priced from the executable book, including chunks and replacements. A
+  limit may fill partially or not at all. After fills the bot places a broker-held 10% CORE/GTC stop.
   Otherwise it holds until the closing-minute exit; no peak detector or profit target.
-- **Fallback tier.** If the main tier found nothing an hour into the session, the bot
+- **Fallback tier.** From the open, if main completes its review without a pick, the bot
   takes the weakest read in a deliberately loose pool and trades it the other way
   (weak bullish: short; weak bearish: buy). It has the same broker-held 10% stop,
   no take-profit, and the same closing-minute exit.
@@ -21,7 +23,7 @@ calendar, so 15:59 on a normal day).
   the next eligible candidate, refreshing buying power before scans, selection and
   submission. Sub-dollar and expensive stocks are eligible; valid quotes, whole-share
   affordability, liquidity and broker restrictions still apply. A screener price
-  can nominate a candidate but cannot authorize a market order. Before entry or
+  can nominate a candidate but cannot price an order. Before entry or
   adding a chunk, the bot checks the current two-sided book and the tier's spread
   limit. Once invested, it waits rather than switching tickers.
 - **Two additional selection inputs.** Completed five-minute bars provide
@@ -47,11 +49,11 @@ calendar, so 15:59 on a normal day).
 - **Strategy lab.** The research worker stress-tests the same strategy on years of
   stored bars every day (market open or closed), logs what it does to `strategy_lab.log`,
   and is advisory only: it cannot tune the fixed exit or stop.
-  Its band-free daily replay starts with $100,000 simulated cash and updates that
-  balance after trades; unaffordable main and fallback picks are skipped. The
-  M5 and M1 studies model the same stop/close policy separately. M1 uses the
-  observed closing-minute open; daily/M5 prices are explicitly coarse proxies.
-  Neither is an executable order-book backtest.
+  Daily bars count affordable opening selections against a fixed $100,000
+  simulated budget. They cannot establish a limit fill or a return. M5 and M1
+  separately model entries using the next bar's opening print inside the limit,
+  then study the stop and timed exit. Only M1 resolves the closing minute.
+  Neither bar study is an executable order-book backtest.
   New selection inputs use the same calculation against unadjusted M5 history,
   including in M1 exit studies; daily-only history cannot reconstruct them.
   Reports show coverage and old research results are archived before re-evaluation.

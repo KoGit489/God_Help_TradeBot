@@ -4,6 +4,7 @@ from math import isfinite
 # Ledger epoch for the regular-session main + fallback strategy. A ledger carrying any other
 # label is archived and its reviews restarted once, so every logger starts from a clean slate.
 STRATEGY_EPOCH = "regular-close-v2"
+REGULAR_SCAN_LEAD_MINUTES = 30
 
 # Bar research is advisory; it cannot publish strategy settings.
 LAB_BOUNDS: dict[str, tuple[float, float]] = {}
@@ -62,8 +63,7 @@ class BotConfig:
     # way (bullish survivor -> short it, bearish survivor -> buy it). Genuine
     # gate-passers always go with the grain.
     paradox_fallback: bool = True
-    # Fallback entries wait for the tape to develop: none in the first hour
-    # after the open (the morning chaos is where weak reads lie most).
+    # Legacy delay. The installed regular-session strategy gives main first look without a clock delay.
     fallback_after_minutes: int = 60
     # Paradox tape guard: never fade a read the tape is actively confirming —
     # paradox shorts stand down on an up tape, paradox longs on a down tape.
@@ -88,7 +88,7 @@ class BotConfig:
     peak_review_range_fraction: float = 0.20
     max_limit_slippage_percent: float = 0.5
     # The pre-open scan starts this many minutes before the 9:30 open; orders wait for the open.
-    scan_lead_minutes: int = 5
+    scan_lead_minutes: int = REGULAR_SCAN_LEAD_MINUTES
     # Fallback quality gate: deliberately loose so a trade happens every session.
     fallback_max_spread_percent: float = 5.0
 
@@ -161,14 +161,15 @@ class BotConfig:
 def regular_session_strategy(config: BotConfig) -> BotConfig:
     """Pin the regular-session contract, even when upgrading an older VPS configuration.
 
-    Main: 9:25 pre-pop scan, orders from the 9:30 open. Fallback: the weakest read
-    traded the other way. Both have a broker-held 10% stop, no profit target, and
+    Main: 9:00 pre-open scan, limit entries from the 9:30 open. Fallback: when
+    main has no pick, trade the weakest eligible read the other way by limit.
+    Both have a broker-held 10% stop, no profit target, and
     exit one minute before the exchange close (normally 15:59 Eastern).
     Both tiers ignore the legacy price band and use current
     buying power; quality, not share price, determines ranking. Anything still open
     leaves in the closing minute.
     """
-    return replace(config, daily_peak_mode=True, account_price_priority=True,
+    return replace(config, daily_peak_mode=True, scan_lead_minutes=REGULAR_SCAN_LEAD_MINUTES, fallback_after_minutes=0, account_price_priority=True,
                    highest_score_priority=True, full_account_allocation=True,
                    allow_shorts=True, allow_fallback=True, paradox_fallback=True, stop_pct=0.10, native_stop_orders=True,
                    trade_review_enabled=True, research_enabled=True, max_trades_per_day=1)

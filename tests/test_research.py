@@ -9,7 +9,7 @@ from god_help_tradebot.config import STRATEGY_EPOCH, regular_session_strategy
 from god_help_tradebot.backtest import ExecutionStress, ResearchBroker, run_research_backtest
 from god_help_tradebot.paper import OrderSide, OrderType, Quote, OrderStatus
 from god_help_tradebot.schedule import EASTERN
-from god_help_tradebot.research import BOUNDS, POLICY, EXECUTION_RULES, STRESS_SCENARIOS, ResearchPipeline, ExecutionController, acceptable, fixed_fingerprint, valid_promotion, write_json, read_json
+from god_help_tradebot.research import BOUNDS, POLICY, EXECUTION_RULES, LAB_FINDINGS_VERSION, STRESS_SCENARIOS, ResearchPipeline, ExecutionController, acceptable, fixed_fingerprint, valid_promotion, write_json, read_json
 from god_help_tradebot import MonitorLoop, PaperBroker
 from god_help_tradebot.monitor import LoopSummary
 from god_help_tradebot.state import EquityPerformanceStore
@@ -30,13 +30,13 @@ def book(broker, price="10", bid_size="100", ask_size="100", symbol="TEST"):
 
 
 def sample_day():
-    """Tuesday 2026-11-24 (a full session): 09:25 scan, 09:30 open entry, a spike to 13, a reversal, then the closing minute."""
+    """Tuesday 2026-11-24: 09:00 scan, 09:30 open entry, spike, pullback, closing minute."""
     day = datetime(2026, 11, 24, tzinfo=EASTERN)
     snapshot = dict(symbol="TEST", price=10, change_percent=3, volume=300000, average_volume=100000,
                     bid=10, ask=10, day_low=9, day_high=11)
     report = dict(score=0.9, passed=True, signals_present=3)
     opening = day.replace(hour=9, minute=30)
-    times = [day.replace(hour=9, minute=25), day.replace(hour=9, minute=25, second=5), day.replace(hour=9, minute=29, second=55)]
+    times = [day.replace(hour=9), day.replace(hour=9, second=5), day.replace(hour=9, minute=29, second=55)]
     times += [opening + timedelta(seconds=index * 5) for index in range(10)]
     steps = []
     for index, (when, price) in enumerate(zip(times, (10, 10, 10, 10, 10, 10, 13, 12.9, 12.8, 12.7, 12.6, 12.6, 12.6))):
@@ -61,7 +61,7 @@ def test_research_replays_real_monitor_without_account_calls(tmp_path):
     assert result["profit_reserve"] == 0
     assert not result["open_exposure"]
     assert not (tmp_path / "equity_performance.json").exists()
-    # The 09:25 scan arms the pick; reversals are ignored and the timed exit fills in the closing minute.
+    # The pre-open scan arms the pick; reversals are ignored and the timed exit fills in the closing minute.
     assert result["trade_keys"] == ["TEST:long:2026-11-24T09:30:00-05:00"]
     assert (result["on_time_exit_rate"], result["missed_exit_windows"]) == (1.0, 0)
     trade, = read_json(tmp_path / "isolated" / "execution.json")["trades"]
@@ -76,10 +76,6 @@ def test_execution_replay_uses_recorded_selection_signals_for_both_tiers(tmp_pat
     for step in steps:
         when = datetime.fromisoformat(step["time"])
         if fallback and when.hour < 15:
-            when += timedelta(hours=1)
-            step["time"] = when.isoformat()
-            for quote in step["quotes"]:
-                quote["asof"] = when.isoformat()
             step["borrow"] = {s: {"source": "fixture", "asof": when.isoformat(), "shortable": True}
                               for s in ("TEST", "BETTER")}
         if step["snapshots"]:
@@ -96,7 +92,7 @@ def test_execution_replay_uses_recorded_selection_signals_for_both_tiers(tmp_pat
                     for report in reports.values():
                         report.update(score=0.1, passed=False, asof=when.isoformat())
     result = run_research_backtest(steps, regular_session_strategy(BotConfig()), tmp_path / "new-signals", starting_cash=1000)
-    expected = "TEST:short:2026-11-24T10:30:00-05:00" if fallback else "BETTER:long:2026-11-24T09:30:00-05:00"
+    expected = ("TEST:short" if fallback else "BETTER:long") + ":2026-11-24T09:30:00-05:00"
     assert result["trade_keys"] == [expected]
     assert result["errors"] == 0 and not result["open_exposure"]
 
@@ -108,6 +104,17 @@ def test_missing_historical_signals_are_not_invented(tmp_path):
     result = run_research_backtest(timeline, BotConfig(daily_peak_mode=True, allow_fallback=True), tmp_path / "isolated")
     assert result["trades"] == 0
     assert result["missing_signals"] > 0
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_opening_limit_does_not_fill_on_next_book_outside_its_price(tmp_path, fallback):
+    steps = fallback_day(10)[:4] if fallback else sample_day()[:5]
+    steps[-1]["quotes"][0].update(bid=12, ask=12, last=12)
+    result = run_research_backtest(steps, BotConfig(), tmp_path, starting_cash=1000)
+    assert result["errors"] == result["fill_events"] == 0
+    order, = read_json(tmp_path / "execution.json")["orders"].values()
+    assert order["order_type"] == "LIMIT" and Decimal(order["limit_price"]) == Decimal("10.05")
+    assert order.get("fallback", False) is fallback
 
 
 def test_confirmed_bearish_main_short_requires_borrow_and_is_closed_by_the_broker_stop(tmp_path):
@@ -289,7 +296,7 @@ def test_replay_split_adjusts_a_held_unprotected_position(tmp_path):
     result = run_research_backtest(timestamp_fixture(steps), BotConfig(allow_fallback=False), tmp_path / "split",
                                    stress, starting_cash=1000)
     assert result["open_exposure"] and result["errors"] == 0
-    assert read_json(tmp_path / "split" / "execution.json")["active"]["TEST"]["entry_quantity"] == 196
+    assert read_json(tmp_path / "split" / "execution.json")["active"]["TEST"]["entry_quantity"] == 198
 
 
 def test_replay_cancels_a_resting_entry_at_the_closing_minute_instead_of_filling_it_late():
@@ -328,7 +335,7 @@ def test_fallback_replay_has_a_broker_stop_and_otherwise_exits_in_closing_minute
     result = run_research_backtest(fallback_day(price), BotConfig(), tmp_path / "fallback", stress, starting_cash=1000)
     trade, = read_json(tmp_path / "fallback" / "execution.json")["trades"]
     assert (trade["direction"], trade["fallback"], trade["strategy"]) == ("long", True, STRATEGY_EPOCH)  # a weak bearish read is bought
-    assert result["trade_keys"] == ["TEST:long:2026-11-24T10:30:00-05:00"]  # 60 minutes after the open, not at 09:30
+    assert result["trade_keys"] == ["TEST:long:2026-11-24T09:30:00-05:00"]
     assert result["loss_severity"] == pytest.approx(loss)  # a gap through the stop can lose more than 10%
     assert trade["last_exit_fill_at"] == f"2026-11-24T{exit_time}-05:00"
     assert (result["missed_exit_windows"], result["on_time_exit_rate"]) == (0, 1.0)
@@ -531,7 +538,7 @@ def lab_loop(tmp_path, config=None):
 
 
 def publish_lab_findings(root, value=1.75, checked_at="2026-11-24T22:00:00+00:00", **overrides):
-    findings = dict(version=1, strategy_epoch=STRATEGY_EPOCH, checked_at=checked_at,
+    findings = dict(version=LAB_FINDINGS_VERSION, strategy_epoch=STRATEGY_EPOCH, checked_at=checked_at,
                     parameters={"peak_reversal_percent": value}, summary="strategy lab ran",
                     evidence=dict(previous_valid_hit_rate=60.0, valid_hit_rate=70.0, samples=300, days=120))
     findings.update(overrides)
@@ -542,7 +549,7 @@ def publish_lab_findings(root, value=1.75, checked_at="2026-11-24T22:00:00+00:00
     (dict(parameters={"peak_reversal_percent": 1.25}), None),
     (dict(parameters={"peak_reversal_percent": 1}), None),
     (dict(parameters={}), {}),
-    (dict(version=2), None),
+    (dict(version=1, parameters={}), None),
     (dict(strategy_epoch="premarket-v1"), None),
     (dict(parameters={"peak_reversal_percent": 0.39}), None),
     (dict(parameters={"peak_reversal_percent": 2.51}), None),
@@ -555,7 +562,7 @@ def publish_lab_findings(root, value=1.75, checked_at="2026-11-24T22:00:00+00:00
 def test_lab_parameters_accept_only_a_current_well_formed_in_bounds_file(findings, expected):
     from god_help_tradebot.research import lab_parameters
 
-    document = dict(version=1, strategy_epoch=STRATEGY_EPOCH, parameters={"peak_reversal_percent": 1.25})
+    document = dict(version=LAB_FINDINGS_VERSION, strategy_epoch=STRATEGY_EPOCH, parameters={"peak_reversal_percent": 1.25})
     document.update(findings)
     assert lab_parameters(document) == expected
     assert lab_parameters(None) is None and lab_parameters([]) is None
@@ -602,7 +609,7 @@ def test_advisory_lab_findings_are_reported_once_without_changing_strategy(tmp_p
     dict(strategy_epoch="premarket-v1"),
     dict(parameters={"peak_reversal_percent": 9.0}),
     dict(parameters={"peak_reversal_percent": 1.5, "stop_pct": 0.5}),
-    dict(version=2),
+    dict(version=1, parameters={}),
 ])
 def test_stale_or_out_of_bounds_lab_findings_change_nothing(tmp_path, findings):
     loop, _ = lab_loop(tmp_path)

@@ -3,7 +3,6 @@
 import json
 import shutil
 from array import array
-from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -159,38 +158,11 @@ def research(tmp_path, archive):
     return tmp_path, first
 
 
-# --- Daily replay math -----------------------------------------------------------------------------
+# --- Daily opening selections -----------------------------------------------------------------------
 
 
 def pick(long: bool = True, open_: float = 10.0, high: float = 11.0, low: float = 9.5, close: float = 10.5) -> lab.Pick:
     return lab.Pick("TEST", long, "momentum" if long else "fade", 0.5, open_, high, low, close)
-
-
-def test_daily_trade_long_holds_to_the_close_and_measures_the_perfect_peak():
-    trade = lab.daily_trade(1, pick(), FLAT, None)
-    assert (trade.ret, trade.kind, trade.ceiling) == (pytest.approx(5.0), "close", pytest.approx(10.0))
-
-
-def test_daily_trade_short_gains_when_the_day_falls():
-    trade = lab.daily_trade(1, pick(long=False, high=10.4, low=9.0, close=9.5), FLAT, None)
-    assert (trade.ret, trade.kind, trade.ceiling) == (pytest.approx(5.0), "close", pytest.approx(10.0))
-
-
-def test_daily_trade_assumes_the_broker_stop_fills_whenever_the_range_touched_it():
-    stopped = lab.daily_trade(1, pick(low=8.9, close=10.5), FLAT, 0.10)
-    assert (stopped.kind, stopped.ret) == ("stop", pytest.approx(-10.0))
-    untouched = lab.daily_trade(1, pick(low=9.1, close=10.5), FLAT, 0.10)
-    assert (untouched.kind, untouched.ret) == ("close", pytest.approx(5.0))
-    short = lab.daily_trade(1, pick(long=False, high=11.1, low=9.0, close=9.5), FLAT, 0.10)
-    assert (short.kind, short.ret) == ("stop", pytest.approx(-10.0))
-
-
-def test_daily_trade_charges_slippage_on_both_sides_and_late_entries_chase():
-    paid = lab.daily_trade(1, pick(), lab.Scenario("slip", "", slippage=0.10), None)
-    assert paid.ret == pytest.approx((10.5 * 0.999 / (10.0 * 1.001) - 1) * 100)
-    late = lab.daily_trade(1, pick(), lab.Scenario("late", "", slippage=0.0, entry_drift=0.5), None)
-    assert late.ret == pytest.approx(0.0)  # half of the open-to-high move (10 -> 10.5) is already gone, so entry is 10.5
-    assert late.ceiling == pytest.approx((11 / 10.5 - 1) * 100)
 
 
 def test_borrow_refusals_are_deterministic_and_only_skip_shorts():
@@ -199,62 +171,24 @@ def test_borrow_refusals_are_deterministic_and_only_skip_shorts():
     assert 0.2 < sum(refused) / len(refused) < 0.4
     assert not lab.borrow_denied("ANY", 1, 0)
     scenario = lab.Scenario("refused", "", borrow_denied=1.0)
-    ranked = (pick(long=False), pick(long=True))
-    assert lab._first_allowed(ranked, 1, scenario) is ranked[1]
-    assert lab._first_allowed(ranked[:1], 1, scenario) is None
+    day = lab.DayPicks(1, 20, (pick(long=False), pick(long=True)), (pick(long=False),), ())
+    selected = lab.daily_selections([day], scenario, BotConfig())
+    assert selected["main"][1].long and not selected["fallback_all"]
 
 
-def test_replay_sends_the_fallback_only_when_main_found_nothing_and_gives_it_a_stop():
-    short_day = pick(long=False, high=10.2, low=9.0, close=9.5)
-    days = [lab.DayPicks(1, 20, (pick(),), (short_day,), ()), lab.DayPicks(2, 20, (), (short_day,), ())]
-    trades = lab.replay_trades(days, FLAT, BotConfig())
-    assert [trade.ordinal for trade in trades["main"]] == [1]
-    assert [trade.ordinal for trade in trades["fallback_needed"]] == [2]
-    assert [trade.ordinal for trade in trades["fallback_all"]] == [1, 2]
-    assert {trade.kind for trade in trades["fallback_all"]} == {"close"}
-    deep = lab.DayPicks(3, 20, (), (pick(long=False, high=12.0, low=9.0, close=9.5),), ())  # +20% against a short
-    assert lab.replay_trades([deep], FLAT, BotConfig())["fallback_all"][0].kind == "stop"
-
-
-@pytest.mark.parametrize("fallback", [False, True])
 @pytest.mark.parametrize("long", [False, True])
-def test_replay_skips_unaffordable_picks_and_uses_cash_left_after_losses(fallback, long):
-    def roster(day, picks):
-        return lab.DayPicks(day, 10, () if fallback else picks, picks if fallback else (), ())
-
-    costly = pick(long=long, open_=1000)._replace(symbol="COSTLY")
-    loss = pick(long=long, open_=50, high=56, low=44, close=45 if long else 55)._replace(symbol="LOSS")
-    expensive = pick(long=long, open_=95)._replace(symbol="TOO_MUCH")
-    cheap = pick(long=long, open_=40, high=40, low=40, close=40)._replace(symbol="CHEAP")
-    days = [roster(1, (costly, loss)), roster(2, (expensive, cheap))]
-    replay = lab.replay_trades(days, FLAT, regular_session_strategy(BotConfig()), starting_cash=100)
-    trades = replay["fallback_needed" if fallback else "main"]
-    assert [trade.symbol for trade in trades] == ["LOSS", "CHEAP"]
-    assert trades[0].ret == pytest.approx(-10)
-    if fallback:
-        assert [trade.symbol for trade in replay["fallback_all"]] == ["LOSS", "CHEAP"]
-        assert [trade.kind for trade in trades] == ["stop", "close"]
-
-
-def test_replay_uses_affordable_fallback_when_every_main_pick_is_too_expensive():
-    costly = pick(open_=101)
-    cheap = pick(long=False, open_=0.5, high=0.5, low=0.4, close=0.4)._replace(symbol="PENNY")
-    day = lab.DayPicks(1, 10, (costly,), (cheap,), ())
-    replay = lab.replay_trades([day], FLAT, regular_session_strategy(BotConfig()), starting_cash=100)
-    assert not replay["main"]
-    assert replay["fallback_needed"][0].symbol == "PENNY"
-
-
-def test_replay_checks_stressed_entry_cost_and_stops_when_no_share_is_affordable():
-    scenario = lab.Scenario("slip", "", slippage=0.35)
-    costly = pick(open_=100, high=100, low=100, close=100)._replace(symbol="BOUNDARY")
-    cheap = pick(open_=50, high=50, low=50, close=50)._replace(symbol="AFFORDABLE")
-    days = [lab.DayPicks(1, 10, (costly, cheap), (), ())]
-    assert lab.replay_trades(days, scenario, BotConfig(), starting_cash=100)["main"][0].symbol == "AFFORDABLE"
-    assert lab.replay_trades(days, scenario, BotConfig(), starting_cash=49)["main"] == []
+def test_daily_selects_main_then_affordable_fallback_without_using_future_extremes_or_compounding(long):
+    costly = pick(long=long, open_=101)
+    boundary = pick(long=long, open_=100, high=1000, low=.01, close=.02)._replace(symbol="AT_OPEN")
+    backup = pick(long=not long)._replace(symbol="INVERSE")
+    days = [lab.DayPicks(1, 10, (costly, boundary), (backup,), ()),
+            lab.DayPicks(2, 10, (boundary,), (backup,), ()), lab.DayPicks(3, 10, (costly,), (backup,), ())]
+    selected = lab.daily_selections(days, SCENARIO["late_entry"], regular_session_strategy(BotConfig()), starting_cash=100)
+    assert selected == {"main": {1: boundary, 2: boundary}, "fallback_needed": {3: backup},
+                        "fallback_all": {1: backup, 2: backup, 3: backup}}
     for cash in (0, -1, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="starting cash"):
-            lab.replay_trades(days, scenario, BotConfig(), starting_cash=cash)
+            lab.daily_selections(days, FLAT, BotConfig(), starting_cash=cash)
 
 
 def test_summaries_report_win_rate_sides_years_and_a_bootstrap_range():
@@ -270,7 +204,7 @@ def test_summaries_report_win_rate_sides_years_and_a_bootstrap_range():
     assert lab.summarize([]) == {"trades": 0}
 
 
-# --- Loading and the 09:25 proxy ---------------------------------------------------------------------
+# --- Loading and the opening selection proxy ---------------------------------------------------------
 
 
 def test_loader_skips_bad_rows_unfinished_days_and_thin_symbols(tmp_path):
@@ -375,9 +309,8 @@ def test_day_rosters_keep_affordable_candidates_beyond_the_first_five(monkeypatc
     store = lab.DailyStore()
     store.by_day[1] = []
     days = lab.build_day_picks(store, config, 2)
-    replay = lab.replay_trades(days, FLAT, config, starting_cash=100)
-    assert [trade.symbol for trade in replay["main"]] == ["S6"]
-    assert [trade.symbol for trade in replay["fallback_all"]] == ["S6"]
+    selected = lab.daily_selections(days, FLAT, config, starting_cash=100)
+    assert selected["main"][1].symbol == selected["fallback_all"][1].symbol == "S6"
 
 
 # --- Five-minute peak simulation --------------------------------------------------------------------
@@ -387,72 +320,106 @@ def bars(*rows: tuple) -> list[tuple[float, float, float, float]]:
     return [tuple(float(value) for value in row) for row in rows]
 
 
+def m5_sample(symbol, long, path):
+    return lab.M5Day(1, symbol, long, path, minutes=tuple(lab.OPEN_MINUTE + 5 * i for i in range(len(path))))
+
+
 @pytest.mark.parametrize("long", [False, True])
 def test_intraday_reversals_never_exit_before_stop_or_timed_close(long):
     path = bars((100, 120, 95, 100), (100, 108, 95, 100)) if long else bars((100, 105, 70, 100), (100, 105, 95, 100))
-    entry, exit_price, kind = lab.simulate_exit(path, long, stop_fraction=.1, slippage=0, flatten_open=102)
-    assert (entry, exit_price, kind) == (100, 102, "close")
+    assert lab.simulate_exit(path, long, entry=100, stop_fraction=.1, slippage=0, flatten_open=102) == (102, "close")
 
 
 @pytest.mark.parametrize("long, second, expected", [
     (True, (80, 85, 75, 82), 80), (False, (120, 125, 115, 121), 120)])
 def test_intraday_stop_gaps_can_lose_more_than_ten_percent(long, second, expected):
     path = bars((100, 100, 100, 100), second)
-    _, price, kind = lab.simulate_exit(path, long, stop_fraction=.1, slippage=0, flatten_open=100)
+    price, kind = lab.simulate_exit(path, long, entry=100, stop_fraction=.1, slippage=0, flatten_open=100)
     assert (price, kind) == (expected, "stop")
-    _, stressed, _ = lab.simulate_exit(path, long, stop_fraction=.1, slippage=0, flatten_open=100, gap_through=True)
+    stressed, _ = lab.simulate_exit(path, long, entry=100, stop_fraction=.1, slippage=0, flatten_open=100, gap_through=True)
     assert stressed == (75 if long else 125)
 
 
+@pytest.mark.parametrize("long, high, low", [(True, 101, 90.05), (False, 109.95, 99)])
+def test_stop_triggers_between_raw_and_slippage_adjusted_entry_boundaries(long, high, low):
+    sample = m5_sample("TEST", long, bars((100, 100, 100, 100), (100, high, low, 100), (100, 100, 100, 100)))
+    trade, = lab.simulate_samples([sample], SCENARIO["baseline"], regular_session_strategy(BotConfig()))
+    assert trade.kind == "stop"  # low stays above $90; high stays below $110
+    expected = (.90 * .999 - 1) if long else (1 - 1.10 * 1.001)
+    assert trade.ret == pytest.approx(expected * 100)
+    ceiling = high / 100.1 - 1 if long else 1 - low / 99.9
+    assert trade.ceiling == pytest.approx(ceiling * 100)
+
+
 @pytest.mark.parametrize("timespan", ["M1", "M5"])
+@pytest.mark.parametrize("profile", ["momentum", "fallback"])
 @pytest.mark.parametrize("long", [False, True])
-def test_fallback_intraday_waits_an_hour_then_uses_the_same_stop(timespan, long):
+def test_both_tiers_price_at_open_and_use_only_post_entry_bars_for_stops(timespan, profile, long):
     step = 1 if timespan == "M1" else 5
-    minutes = tuple(range(lab.OPEN_MINUTE, lab.OPEN_MINUTE + 120, step))
-    path = [(100., 100., 50. if long else 100., 100.) if minute < lab.OPEN_MINUTE + 60 else (100.,) * 4 for minute in minutes]
-    path[minutes.index(lab.OPEN_MINUTE + 65)] = (100, 111 if not long else 100, 89 if long else 100, 100)
-    sample = (lab.M1Day(1, "TEST", long, path, list(minutes), 100, "fallback") if timespan == "M1"
-              else lab.M5Day(1, "TEST", long, path, "fallback", minutes))
-    trade, = lab.simulate_samples([sample], FLAT, BotConfig())
-    assert trade.profile == "fallback" and trade.kind == "stop"
+    minutes = [lab.OPEN_MINUTE + step * i for i in range(4)]
+    path = bars((100, 200, 1, 100), (100, 101, 99, 100), (100, 111, 89, 100), (100, 100, 100, 100))
+    sample = (lab.M1Day(1, "TEST", long, path, minutes, 100, profile) if timespan == "M1"
+              else lab.M5Day(1, "TEST", long, path, profile, tuple(minutes)))
+    config = regular_session_strategy(BotConfig(scan_lead_minutes=5, fallback_after_minutes=60))
+    trade, = lab.simulate_samples([sample], FLAT, config)
+    assert trade.profile == profile and trade.kind == "stop"
     assert trade.ret == pytest.approx(-10)
-    missing = minutes.index(lab.OPEN_MINUTE + 60)
-    shortened = tuple(minute for minute in minutes if minute != lab.OPEN_MINUTE + 60)
-    altered = sample._replace(bars=path[:missing] + path[missing + 1:], minutes=shortened)
-    assert lab.simulate_samples([altered], FLAT, BotConfig()) == []
+    assert trade.ceiling == pytest.approx(11)
+    for missing in (0, 1):
+        altered = sample._replace(bars=path[:missing] + path[missing + 1:], minutes=minutes[:missing] + minutes[missing + 1:])
+        assert not lab.simulate_samples([altered], FLAT, config)
+
+
+@pytest.mark.parametrize("long, qualifying, touch, runaway", [
+    (True, 10.04, 10.05, 11), (False, 9.96, 9.95, 9)])
+def test_limit_requires_the_next_print_inside_the_price_bound_not_a_wick_or_eventual_return(long, qualifying, touch, runaway):
+    def sample(open_):
+        return m5_sample("TEST", long, bars((10, 20, 1, 10), (open_, max(10.5, open_), min(9.5, open_), 10),
+                                            (10, 10, 10, 10), (10, 10, 10, 10)))
+
+    config = regular_session_strategy(BotConfig())
+    trade, = lab.simulate_samples([sample(qualifying)], FLAT, config)
+    expected = 10 / qualifying - 1
+    assert trade.ret == pytest.approx(100 * (expected if long else -expected))
+    assert not lab.simulate_samples([sample(touch), sample(runaway)], FLAT, config)
+    assert not lab.simulate_samples([sample(qualifying)], SCENARIO["wide_slippage"], config)
+    end = m5_sample("TEST", long, sample(qualifying).bars[:2])
+    assert not lab.simulate_samples([end], FLAT, config)  # second open is the timed-exit proxy
+    assert not lab.simulate_samples([sample(qualifying)._replace(minutes=())], FLAT, config)
 
 
 def test_old_lab_state_is_archived_and_cannot_publish_peak_parameters(research):
     root, first = research
-    old = {"version": 1, "lab_version": 2, "strategy_epoch": "regular-v1",
+    old = {"version": 1, "lab_version": 4, "strategy_epoch": lab.STRATEGY_EPOCH,
            "published": {"peak_reversal_percent": .4}, "history": [{"action": "published"}]}
     (root / lab.STATE_FILE).write_text(json.dumps(old), encoding="utf-8")
     report = run(root, first)
     assert report["published"] is None and "peak" not in report and "current_peak_reversal_percent" not in report
-    assert report["m5"]["samples"] > 0 and report["main"]["baseline"]["trades"] > 0
+    assert report["m5"]["samples"] > 0 and report["main"]["baseline"]["selected_days"] > 0
     findings = json.loads((root / lab.FINDINGS_FILE).read_text())
     assert findings["parameters"] == {} and lab_parameters(findings) == {}
     archived, = (root / "reports").glob("strategy-lab-*-previous-rules.json")
     assert json.loads(archived.read_text())["state"] == old
     before = report["run_key"]
-    assert run(root, first, config=BotConfig(peak_reversal_percent=2.5))["run_key"] == before
+    assert (report["scan_lead_minutes"], report["fallback_after_minutes"]) == (30, 0)
+    assert run(root, first, config=BotConfig(peak_reversal_percent=2.5, fallback_after_minutes=180))["run_key"] == before
     assert "[lab_peak]" not in log_text(root)
 
 
 def test_samples_honor_the_borrow_desk_and_the_late_entry_scenarios():
     config = BotConfig()
-    long_day = lab.M5Day(1, "TEST", True, bars_from(staircase()))
-    short_day = lab.M5Day(1, "TEST", False, long_day.bars)
+    long_day = m5_sample("TEST", True, bars_from(staircase()))
+    short_day = long_day._replace(long=False)
     refused = lab.simulate_samples([short_day, long_day], lab.Scenario("r", "", borrow_denied=1.0), config)
     assert len(refused) == 1 and refused[0].long
-    delayed = lab.simulate_samples([lab.M5Day(1, "TEST", True, long_day.bars[:3])], lab.Scenario("d", "", entry_delay_bars=3), config)
+    delayed = lab.simulate_samples([m5_sample("TEST", True, long_day.bars[:3])], lab.Scenario("d", "", entry_delay_bars=3), config)
     assert delayed == []
 
 
 def test_intraday_samples_skip_unaffordable_entries_including_slippage_and_late_entries():
     path = bars_from(staircase())
-    cheap = lab.M5Day(1, "AFFORDABLE", True, path)
-    costly = lab.M5Day(1, "TOO_MUCH", True, [tuple(value * 3 for value in row) for row in path])
+    cheap = m5_sample("AFFORDABLE", True, path)
+    costly = m5_sample("TOO_MUCH", True, [tuple(value * 3 for value in row) for row in path])
     config = regular_session_strategy(BotConfig())
     assert [trade.symbol for trade in lab.simulate_samples([costly, cheap], FLAT, config, starting_cash=150)] == ["AFFORDABLE"]
     assert not lab.simulate_samples([cheap], SCENARIO["wide_slippage"], config, starting_cash=100)
@@ -561,7 +528,10 @@ def test_without_five_minute_history_the_lab_still_replays_daily_bars_and_waits(
     for folder in (root / "webull" / "bars").glob("*-M5"):
         shutil.rmtree(folder)
     report = run(root, first)
-    assert report["status"] == "ok" and report["main"]["baseline"]["trades"] > 0
+    assert report["status"] == "ok"
+    for block in (report["main"]["baseline"], *report["fallback"]["baseline"].values()):
+        assert block["status"] == "selection_only" and block["trades"] == 0 and block["selected_days"] > 0
+        assert "mean_return" not in block
     assert report["m5"]["status"] == "insufficient_data" and report["m5"]["samples"] == 0
     assert json.loads((root / lab.FINDINGS_FILE).read_text(encoding="utf-8"))["parameters"] == {}
 
@@ -655,6 +625,37 @@ def test_m1_study_requires_real_rth_edges_and_grades_the_actual_closing_minute_o
     assert (result["samples"], result["days"], result["status"], result["promotion_eligible"]) == (2, 2, "ok", False)
     metrics = result["baseline"]
     assert metrics["stop_rate"] == 0 and metrics["mean_return"] == pytest.approx((101 * .999 / (100 * 1.001) - 1) * 100, abs=.001)
+
+
+def test_missing_or_zero_volume_next_print_is_not_an_entry_even_with_session_coverage(tmp_path):
+    day = date(2026, 12, 1)
+    write_m1(tmp_path, "TEST", day, omit=(1,))
+    rows = m5_rows("TEST", day, staircase())
+    next(row for row in rows if "T09:35" in row["time"])["volume"] = 0
+    write_pages(tmp_path, "TEST-M5", rows)
+    days = [lab.DayPicks(day.toordinal(), 10, (), (), (("TEST", True),))]
+    root = tmp_path / "webull" / "bars"
+    config = regular_session_strategy(BotConfig())
+    result = lab.m1_precision_study(root, days, day.toordinal(), config, FLAT, lab.Budget(30), 1000)
+    assert (result["status"], result["candidate_samples"], result["samples"]) == ("no_modeled_entries", 1, 0)
+    m5, = lab.collect_m5_samples(root, days, day.toordinal(), config=config)["samples"]
+    assert not lab.simulate_samples([m5], FLAT, config)
+
+
+def test_last_qualifying_print_on_early_close_is_exit_only_in_both_archives(tmp_path):
+    day = date(2026, 11, 27)  # 13:00 exchange close
+    write_m1(tmp_path, "TEST", day, duration=210)
+    write_pages(tmp_path, "TEST-M5", m5_rows("TEST", day, [100.] * 42))
+    days = [lab.DayPicks(day.toordinal(), 10, (), (pick(long=False)._replace(profile="fallback"),), (("TEST", False),))]
+    root = tmp_path / "webull" / "bars"
+    # Price just one interval before flatten. The next open is inside the short limit but too late.
+    config = BotConfig(fallback_after_minutes=208)  # 12:58, followed by the M1 exit at 12:59
+    m1 = lab.m1_precision_study(root, days, day.toordinal(), config, FLAT, lab.Budget(30), 1000)
+    assert (m1["candidate_samples"], m1["samples"]) == (1, 0)
+    config = BotConfig(fallback_after_minutes=200)  # 12:50, followed by the M5 exit proxy at 12:55
+    m5, = lab.collect_m5_samples(root, days, day.toordinal(), config=config)["samples"]
+    assert m5.minutes[-2:] == (12 * 60 + 50, 12 * 60 + 55)
+    assert not lab.simulate_samples([m5], FLAT, config)
 
 
 def test_m1_late_entry_uses_fifteen_elapsed_minutes_not_three_or_fifteen_observed_bars():

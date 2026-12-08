@@ -475,6 +475,7 @@ def test_review_loggers_write_three_files_beside_the_main_log_and_leave_the_lab_
 
 
 @pytest.mark.parametrize("moment, expected", [
+    ((2026, 11, 24, 8, 59, 57), 3.0), ((2026, 11, 24, 9, 29, 59), 1.0),
     ((2026, 11, 24, 9, 28, 59), 30.0), ((2026, 11, 24, 9, 29, 0), 5.0),
     ((2026, 11, 24, 9, 32, 59), 5.0), ((2026, 11, 24, 9, 33, 0), 30.0),
     ((2026, 11, 24, 11, 0, 0), 30.0),
@@ -548,10 +549,10 @@ def test_daily_startup_announces_the_regular_session_policy_and_opens_the_review
     config = dataclasses.replace(regular_session_strategy(BotConfig()), research_enabled=False)
     with caplog.at_level(logging.INFO):
         runner.run_bot(config=config, allow_entries=False, record_data=False, max_polls=0, log_file=tmp_path / "bot.log")
-    assert ("[regular_session_mode] sandbox only; the pre-open scan starts 5 minutes before the open; orders run from the open until "
+    assert ("[regular_session_mode] sandbox only; the pre-open scan starts 30 minutes before the open; CORE LIMIT entries run from the open until "
             "the closing minute (holidays and early closes come from the exchange calendar)") in caplog.text
     assert "BOTH tiers have a broker-held CORE 10% stop, no profit target, and a closing-minute exit" in caplog.text
-    assert "[fallback_policy] enabled=True inverse=True starts=60m after the open; broker-held 10% stop, no target; closing-minute exit;" in caplog.text
+    assert "[fallback_policy] enabled=True inverse=True starts=0m after the open; broker-held 10% stop, no target; closing-minute exit;" in caplog.text
     assert "[daily_reviews_ready] strategy=regular-close-v2 " in caplog.text and "historical_carried=0" in caplog.text
     assert "[review_logs] win_rate.log, top_mover.log, top3_mover.log" in caplog.text
     assert "[account_buying_power] sandbox: startup buying power $5000.00 " in caplog.text

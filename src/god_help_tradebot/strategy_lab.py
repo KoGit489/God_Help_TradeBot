@@ -4,9 +4,8 @@ The research worker runs this on every launch, market open or closed. It reads t
 history collector keeps under `research/webull/bars` (about five years of daily bars and up to 180 days
 of intraday bars):
 
-* replays the live main screens (momentum, pre-pop, fade, loser) and the loose weakest-read fallback on
-  every stored trading day, so the log shows what the strategy would really have done;
-* simulates the fixed 10% stop and closing-minute exit on M5 and separately on observed M1 bars;
+* ranks the main screens and weakest-read fallback on each stored day's opening proxy;
+* studies CORE limit entries, the fixed 10% stop and timed exit on M5 and separately on observed M1 bars;
 * rotates stress scenarios without publishing strategy parameters.
 
 All bar results are advisory: they are written to the report and log but never applied.
@@ -27,6 +26,7 @@ from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from functools import lru_cache
+from itertools import islice
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple
@@ -35,6 +35,7 @@ from .config import LEGACY_PEAK_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_s
 from .monitor import FALLBACK_MIN_VOLUME
 from .orderflow import market_time
 from .research import LAB_FINDINGS_VERSION, read_json, write_json
+from .risk import buffered_limit_price
 from .schedule import EASTERN, get_trading_session
 from .screen import (
     MarketSnapshot,
@@ -48,7 +49,8 @@ from .screen import (
 from .webull_history import MAX_M1_KEYS, M1_BUDGET, normalize_symbol
 from .selection_signals import SELECTION_RULES, SelectionArchive
 
-LAB_VERSION = 4
+LAB_VERSION = 5
+ENTRY_RULES = "core-limit-next-observed-open-fill-stop-v1"
 STARTING_CASH = 100_000.0
 REPORT_FILE = "strategy-lab.json"
 FINDINGS_FILE = "lab-findings.json"
@@ -56,7 +58,7 @@ STATE_FILE = "strategy-lab-state.json"
 ERROR_FILE = "strategy-lab-error.json"
 LOG_FILE = "strategy_lab.log"
 
-# Daily replay: the 09:25 read is proxied by the open against the prior close.
+# Daily selection uses the opening print; daily bars cannot reconstruct the premarket scan.
 MIN_PRIOR_ROWS = 11  # prior close, then ten earlier sessions for the average volume
 MAX_GAP_DAYS = 5
 MIN_DAY_SYMBOLS = 10
@@ -76,16 +78,21 @@ HISTORY_LIMIT = 60
 BUDGET_SECONDS = 600.0
 MIN_RERUN = timedelta(hours=6)  # the collector adds pages every minute; re-running more often only repeats the same answer
 
+ENTRY_PROXY = ("Use the regular-session decision bar's opening print, not a quote, as the buffered limit reference. "
+               "Only the immediately following observed bar open strictly inside the limit qualifies; "
+               "the slippage-adjusted modeled fill must also respect the limit. Stops and returns use that modeled fill. "
+               "A wick, missing bar or exit bar cannot establish entry; skipped samples are unresolved, not proven unfilled.")
 LIMITS = (
     "Selection uses matched-time M5 volume and SPY/QQQ-relative returns only where completed unadjusted M5 archives support them. Daily-only history cannot supply either; missing coverage is reported, not fabricated.",
-    "Signals are rebuilt from bars only (no historical news, analytics, order book or quotes); the 09:25 read is proxied by the open against the prior close.",
+    "Signals are rebuilt from bars only (no historical news, analytics, order book or quotes); the opening print against the prior close is an opening-time selection proxy, not a reconstruction of the 09:00 premarket scan.",
     "Daily prices are forward-adjusted, so historical affordability is approximate; symbols were collected because they recently moved, which favors survivors and past winners.",
-    "Daily closes are a coarse proxy, not the 15:59 price. M5 cannot resolve 15:59: it exits at the final five-minute bar OPEN (normally 15:55), excluding that bar's future range. Only M1 uses the observed closing-minute open.",
-    "Intraday studies evaluate ranked candidate samples, not verified historical live selections. Both tiers have a 10% stop; M1/M5 fallback samples wait until the configured fallback time.",
+    "Daily OHLC cannot establish a subsequent eligible entry print before the deadline. Daily results count selections only: no inferred fills, returns, stops or compounded buying power.",
+    "M5 cannot resolve 15:59: it exits at the final five-minute bar OPEN (normally 15:55), excluding that bar's future range. Only M1 uses the observed closing-minute open.",
+    "Intraday studies evaluate independent ranked samples, not verified historical orders. Both tiers can submit from the open, main first; both use a 10% stop.",
+    ENTRY_PROXY,
     "The separate one-minute study uses observed, unadjusted Webull regular-session bars only. Missing minutes are not filled, OHLC cannot resolve intra-minute execution or guarantee fills, and no bar study can publish live parameters.",
-    "The fallback replay enters at the open on daily bars; the live fallback waits about an hour.",
     "The bar archive is a backfill that is never refreshed: a symbol's newest bar is the day the collector first saw it, so the latest market days (and, over months, the 180-day five-minute window) age until new symbols are collected.",
-    "Affordability uses simulated, unleveraged cash, not the live account: daily replays compound whole-share P&L (assuming full allocation including limit tails); each independent five-minute sample starts with the initial cash. Historical margin, fees and partial fills are not modeled here.",
+    "Affordability uses fixed simulated cash, not the live account. The model cannot verify spreads, quote-based order prices, earlier fills, queue position, depth, chases or partial fills; an eligible print is not an execution confirmation.",
 )
 
 
@@ -95,8 +102,7 @@ class Scenario:
     note: str
     slippage: float = 0.10  # percent per side
     borrow_denied: float = 0.0  # share of short entries the borrow desk refuses
-    entry_delay_bars: int = 0  # five-minute bars skipped before entering
-    entry_drift: float = 0.0  # daily replay: share of the open-to-extreme move already gone at entry
+    entry_delay_bars: int = 0  # five-minute intervals skipped before pricing the order
     gap_through: bool = False  # stress stop execution at the touched bar's worst price
     bootstrap: bool = False
     recent_only: bool = False
@@ -106,8 +112,7 @@ SCENARIOS = (
     Scenario("baseline", "0.10% slippage per side"),
     Scenario("wide_slippage", "0.35% slippage per side", slippage=0.35),
     Scenario("borrow_denied", "30% of shorts refused by the borrow desk", borrow_denied=0.30),
-    Scenario("late_entry", "entry 3 five-minute bars late; 25% of the open-to-extreme move already gone on daily bars",
-             entry_delay_bars=3, entry_drift=0.25),
+    Scenario("late_entry", "intraday limit priced 15 elapsed minutes late", entry_delay_bars=3),
     Scenario("bootstrap", "200 resamples of the days with replacement", bootstrap=True),
     Scenario("recent_regime", "only the most recent 40% of days", recent_only=True),
     Scenario("gap_through", "stop exits fill at the worst price of the bar; losses can exceed 10%", gap_through=True),
@@ -279,7 +284,7 @@ def data_fingerprint(directory: Path) -> str:
     return digest.hexdigest()[:16]
 
 
-# --- Daily replay: the real screens on the 09:25 proxy ---------------------------------------------
+# --- Daily selection: the real screens on the opening proxy -----------------------------------------
 
 
 class Pick(NamedTuple):
@@ -316,7 +321,7 @@ PROFILE_PRIORITY = {"prepop": 0, "momentum": 1, "fade": 2, "loser": 3}
 
 
 def day_snapshots(store: DailyStore, ordinal: int) -> tuple[list[MarketSnapshot], dict[str, tuple[float, float, float, float]]]:
-    """What the bot would have seen at 09:25: the open against yesterday's close and volume."""
+    """Approximate opening-time selection using the open against yesterday's close and volume."""
     snapshots: list[MarketSnapshot] = []
     sessions: dict[str, tuple[float, float, float, float]] = {}
     for code in store.by_day.get(ordinal, ()):
@@ -403,84 +408,54 @@ def build_day_picks(store: DailyStore, config: BotConfig, first_m5_ordinal: int,
                      for item, profile in rank_main(snapshots, config))
         fallback = tuple(pick(snapshot.symbol, long, "fallback", score)
                          for score, snapshot, long in rank_fallback(snapshots, config))
-        affordable_main = tuple(item for item in main if item.day_open <= starting_cash)
-        intraday = affordable_main or fallback
-        explosive = tuple((item.symbol, item.long) for item in intraday if item.day_open <= starting_cash)[:RANKED_PER_DAY] \
-            if ordinal >= first_m5_ordinal else ()
+        explosive = ()
+        if ordinal >= first_m5_ordinal:
+            for roster in (main, fallback):
+                affordable = ((item.symbol, item.long) for item in roster
+                              if _bar_limit(item.day_open, item.long, config, starting_cash) is not None)
+                explosive = tuple(islice(affordable, RANKED_PER_DAY))
+                if explosive:
+                    break
         days.append(DayPicks(ordinal, len(snapshots), main, fallback, explosive, tuple(snapshots) if explosive else ()))
     return days
 
 
-def _daily_entry(pick: Pick, scenario: Scenario) -> float:
-    base = pick.day_open
-    if scenario.entry_drift:
-        base = (base + scenario.entry_drift * max(pick.day_high - base, 0.0) if pick.long
-                else base - scenario.entry_drift * max(base - pick.day_low, 0.0))
-    slip = scenario.slippage / 100
-    return base * (1 + slip) if pick.long else base * (1 - slip)
-
-
-def daily_trade(ordinal: int, pick: Pick, scenario: Scenario, stop_fraction: float | None) -> Trade:
-    """Entry at the open, then the broker stop (if any, assumed hit whenever the day's range touched it) or the close."""
-    slip = scenario.slippage / 100
-    entry = _daily_entry(pick, scenario)
-    exit_price, kind = pick.day_close, "close"
-    if stop_fraction is not None:
-        stop = entry * (1 - stop_fraction) if pick.long else entry * (1 + stop_fraction)
-        if (pick.day_low <= stop) if pick.long else (pick.day_high >= stop):
-            exit_price, kind = stop, "stop"
-
-    def result(price: float) -> float:
-        return ((price * (1 - slip) / entry - 1) if pick.long else (1 - price * (1 + slip) / entry)) * 100
-
-    best = pick.day_high if pick.long else pick.day_low
-    return Trade(ordinal, pick.symbol, pick.long, pick.profile, result(exit_price), kind, result(best))
-
-
-def _first_allowed(picks: tuple[Pick, ...], ordinal: int, scenario: Scenario,
-                   buying_power: float = STARTING_CASH) -> Pick | None:
-    for pick in picks:
-        if (0 < max(pick.day_open, _daily_entry(pick, scenario)) <= buying_power
-                and (pick.long or not borrow_denied(pick.symbol, ordinal, scenario.borrow_denied))):
-            return pick
+def _bar_limit(anchor: float, long: bool, config: BotConfig, cash: float) -> float | None:
+    """Proxy the live buffered limit and one-share affordability, without inventing bid/ask."""
+    if not 0 < anchor <= cash:
+        return None
+    touch = Decimal(str(anchor))
+    for buffer in (config.max_limit_slippage_percent, 0.0):
+        limit = float(buffered_limit_price(touch, buy=long, buffer_percent=buffer))
+        if limit <= 0:
+            return None
+        if limit <= cash:
+            return limit
     return None
 
 
-def _cash_after_trade(cash: float, pick: Pick, trade: Trade, scenario: Scenario) -> float:
-    entry = _daily_entry(pick, scenario)
-    quantity = int(Decimal(str(cash)) / Decimal(str(max(pick.day_open, entry))))
-    return round(cash + quantity * entry * trade.ret / 100, 2)
-
-
-def replay_trades(days: list[DayPicks], scenario: Scenario, config: BotConfig,
-                  *, starting_cash: float = STARTING_CASH) -> dict[str, list[Trade]]:
-    """Both tiers use the 10% stop; fallback is used only when main found nothing affordable."""
+def daily_selections(days: list[DayPicks], scenario: Scenario, config: BotConfig,
+                     *, starting_cash: float = STARTING_CASH) -> dict[str, dict[int, Pick]]:
+    """Count eligible opening reads, not fills. An unresolved main order does not release the fallback."""
     if not math.isfinite(starting_cash) or starting_cash <= 0:
         raise ValueError("strategy lab starting cash must be finite and positive")
     if scenario.recent_only:
         days = days[-RECENT_DAILY_DAYS:]
-    main: list[Trade] = []
-    needed: list[Trade] = []
-    every: list[Trade] = []
-    cash = fallback_cash = starting_cash
+    selected: dict[str, dict[int, Pick]] = {"main": {}, "fallback_needed": {}, "fallback_all": {}}
     for day in days:
-        chosen = _first_allowed(day.main, day.ordinal, scenario, cash)
+        def first(roster: tuple[Pick, ...]) -> Pick | None:
+            return next((pick for pick in roster if _bar_limit(pick.day_open, pick.long, config, starting_cash) is not None
+                         and (pick.long or not borrow_denied(pick.symbol, day.ordinal, scenario.borrow_denied))), None)
+
+        chosen = first(day.main)
+        backup = first(day.fallback)
         if chosen is not None:
-            trade = daily_trade(day.ordinal, chosen, scenario, config.stop_pct)
-            main.append(trade)
-            cash = _cash_after_trade(cash, chosen, trade, scenario)
-        else:
-            backup = _first_allowed(day.fallback, day.ordinal, scenario, cash)
-            if backup is not None:
-                trade = daily_trade(day.ordinal, backup, scenario, config.stop_pct)
-                needed.append(trade)
-                cash = _cash_after_trade(cash, backup, trade, scenario)
-        backup = _first_allowed(day.fallback, day.ordinal, scenario, fallback_cash)
+            selected["main"][day.ordinal] = chosen
+        elif backup is not None:
+            selected["fallback_needed"][day.ordinal] = backup
         if backup is not None:
-            trade = daily_trade(day.ordinal, backup, scenario, config.stop_pct)
-            every.append(trade)
-            fallback_cash = _cash_after_trade(fallback_cash, backup, trade, scenario)
-    return {"main": main, "fallback_needed": needed, "fallback_all": every}
+            selected["fallback_all"][day.ordinal] = backup
+    return selected
 
 
 def _block(items: list[Trade]) -> dict[str, Any]:
@@ -539,20 +514,19 @@ class M1Day(NamedTuple):
     profile: str = "main"
 
 
-def simulate_exit(bars: list[tuple[float, float, float, float]], long: bool, *, stop_fraction: float,
-                  slippage: float, gap_through: bool = False, flatten_open: float) -> tuple[float, float, str]:
-    """Stop or timed exit only; bars exclude the closing-minute proxy's future range."""
+def simulate_exit(bars: list[tuple[float, float, float, float]], long: bool, *, entry: float, stop_fraction: float,
+                  slippage: float, gap_through: bool = False, flatten_open: float) -> tuple[float, str]:
+    """Stop from the modeled fill; bars begin at its observed print and exclude the exit proxy bar."""
     slip = slippage / 100
-    entry = bars[0][0] * (1 + slip if long else 1 - slip)
     stop = entry * (1 - stop_fraction if long else 1 + stop_fraction)
     for bar_open, bar_high, bar_low, _ in bars:
         if long and bar_low <= stop:
             fill = bar_low if gap_through else min(bar_open, stop)
-            return entry, fill * (1 - slip), "stop"
+            return fill * (1 - slip), "stop"
         if not long and bar_high >= stop:
             fill = bar_high if gap_through else max(bar_open, stop)
-            return entry, fill * (1 + slip), "stop"
-    return entry, flatten_open * (1 - slip if long else 1 + slip), "close"
+            return fill * (1 + slip), "stop"
+    return flatten_open * (1 - slip if long else 1 + slip), "close"
 
 
 def simulate_samples(samples: Iterable[M5Day | M1Day], scenario: Scenario, config: BotConfig,
@@ -564,20 +538,31 @@ def simulate_samples(samples: Iterable[M5Day | M1Day], scenario: Scenario, confi
         start = OPEN_MINUTE + scenario.entry_delay_bars * 5
         if sample.profile == "fallback":
             start += config.fallback_after_minutes
-        minutes = sample.minutes or tuple(OPEN_MINUTE + i * 5 for i in range(len(sample.bars)))
-        if start not in minutes:
+        step = 1 if isinstance(sample, M1Day) else 5
+        minutes = sample.minutes
+        if len(minutes) != len(sample.bars) or start not in minutes:
             continue
         offset = minutes.index(start)
-        bars = sample.bars[offset:] if isinstance(sample, M1Day) else sample.bars[offset:-1]
-        if not bars or bars[0][0] * (1 + scenario.slippage / 100 if sample.long else 1) > starting_cash:
+        if offset + 1 >= len(minutes) or minutes[offset + 1] != start + step:
+            continue
+        limit = _bar_limit(sample.bars[offset][0], sample.long, config, starting_cash)
+        bars = sample.bars[offset + 1:] if isinstance(sample, M1Day) else sample.bars[offset + 1:-1]
+        if not bars or limit is None:
+            continue
+        observed = bars[0][0]
+        entry_cost = observed * (1 + scenario.slippage / 100 if sample.long else 1 - scenario.slippage / 100)
+        if sample.long and (observed >= limit or entry_cost > limit):
+            continue
+        if not sample.long and (observed <= limit or entry_cost < limit):
+            continue
+        if max(observed, entry_cost) > starting_cash:
             continue
         flatten = sample.flatten_open if isinstance(sample, M1Day) else sample.bars[-1][0]
-        entry, exit_price, kind = simulate_exit(bars, sample.long, stop_fraction=config.stop_pct,
-                                                slippage=scenario.slippage, gap_through=scenario.gap_through,
-                                                flatten_open=flatten)
-        ret = (exit_price / entry - 1 if sample.long else 1 - exit_price / entry) * 100
+        exit_price, kind = simulate_exit(bars, sample.long, entry=entry_cost, stop_fraction=config.stop_pct,
+                                         slippage=scenario.slippage, gap_through=scenario.gap_through, flatten_open=flatten)
+        ret = (exit_price / entry_cost - 1 if sample.long else 1 - exit_price / entry_cost) * 100
         best = max(bar[1] for bar in bars) if sample.long else min(bar[2] for bar in bars)
-        ceiling = (best / entry - 1 if sample.long else 1 - best / entry) * 100
+        ceiling = (best / entry_cost - 1 if sample.long else 1 - best / entry_cost) * 100
         trades.append(Trade(sample.ordinal, sample.symbol, sample.long, sample.profile, ret, kind, ceiling))
     return trades
 
@@ -687,13 +672,13 @@ def _close_minute(ordinal: int) -> int | None:
 
 
 def regular_bars(packed: array, shift: int, close_minute: int) -> list[tuple[float, float, float, float]] | None:
-    """Regular-session bars of one day, or None when the open bar is missing or fewer than 90% of bars exist."""
+    """Positive-volume regular bars; both edges and 90% coverage are required."""
     bars = []
     first = None
     last = None
     for index in range(0, len(packed), 6):
         minute = int(packed[index]) - shift
-        if OPEN_MINUTE <= minute < close_minute:
+        if OPEN_MINUTE <= minute < close_minute and packed[index + 5] > 0:
             if first is None:
                 first = minute
             last = minute
@@ -751,7 +736,7 @@ def collect_m5_samples(bars_dir: Path, days: list[DayPicks], first_ordinal: int,
                 bars = None if packed is None else regular_bars(packed, shift, close_minute)
                 if packed is not None and bars is not None and bars[0][0] <= starting_cash:
                     minutes = tuple(int(packed[i]) - shift for i in range(0, len(packed), 6)
-                                    if OPEN_MINUTE <= int(packed[i]) - shift < close_minute)
+                                    if OPEN_MINUTE <= int(packed[i]) - shift < close_minute and packed[i + 5] > 0)
                     samples.append(M5Day(day.ordinal, symbol, long, bars, _sample_profile(day, symbol, long), minutes))
                     taken += 1
                     if taken >= SAMPLES_PER_DAY:
@@ -836,7 +821,7 @@ def m1_precision_study(bars_dir: Path, days: list[DayPicks], first_ordinal: int,
                             "thin_days": 0, "stamp_days": {"start": 0, "end": 0}, "ranked_sessions": 0,
                             "usable_before_cash_and_sample_cap": 0}
     result: dict[str, Any] = {"advisory_only": True, "promotion_eligible": False, "coverage": info,
-                              "entry_proxy": "regular-session opening bar",
+                              "entry_proxy": ENTRY_PROXY,
                               "flatten_proxy": "open of exchange closing minute, not an executable quote"}
     if not folders:
         return {**result, "status": "no_m1_archive", "samples": 0, "days": 0}
@@ -866,7 +851,7 @@ def m1_precision_study(bars_dir: Path, days: list[DayPicks], first_ordinal: int,
     signals = SelectionArchive(bars_dir, budget.check)
     info["selection_signals"] = signals.coverage
 
-    def samples() -> Iterable[M1Day]:
+    def samples(*, count_candidates: bool = False) -> Iterable[M1Day]:
         # Keep the archive columnar. Only the symbol-day currently being simulated needs boxed OHLC.
         for day in days:
             taken = 0
@@ -879,16 +864,20 @@ def m1_precision_study(bars_dir: Path, days: list[DayPicks], first_ordinal: int,
                     continue
                 bars = [(rows[i + 1], rows[i + 2], rows[i + 3], rows[i + 4]) for i in range(0, len(rows) - 6, 6)]
                 minutes = [int(x) for x in rows[:-6:6]]
+                if count_candidates:
+                    result["candidate_samples"] += 1
                 yield M1Day(day.ordinal, symbol, long, bars, minutes, rows[-5], _sample_profile(day, symbol, long))
                 taken += 1
                 if taken >= SAMPLES_PER_DAY:
                     break
 
     try:
-        base = simulate_samples(samples(), SCENARIOS[0], config, starting_cash=starting_cash)
+        result["candidate_samples"] = 0
+        base = simulate_samples(samples(count_candidates=True), SCENARIOS[0], config, starting_cash=starting_cash)
         budget.check()
         result.update(samples=len(base), days=len({trade.ordinal for trade in base}),
-                      status="ok" if base else "insufficient_data", baseline=summarize(base))
+                      status="ok" if base else "no_modeled_entries" if result["candidate_samples"] else "insufficient_data",
+                      baseline=summarize(base))
         if scenario.name != "baseline":
             stressed = simulate_samples(samples(), scenario, config, starting_cash=starting_cash)
             if scenario.recent_only:
@@ -966,17 +955,16 @@ def _log_replay(log: LabLog, tag: str, label: str, summary: dict[str, Any]) -> N
         log(tag, f"{label} win rate across bootstrap resamples (5th/50th/95th): {summary['win_rate_5_50_95']}")
 
 
-def _recent_picks(days: list[DayPicks], replay: dict[str, list[Trade]], count: int = 5) -> list[str]:
+def _recent_picks(days: list[DayPicks], selections: dict[str, dict[int, Pick]], count: int = 5) -> list[str]:
     lines: list[str] = []
-    traded = {trade.ordinal: (tier, trade) for tier, key in (("main", "main"), ("fallback", "fallback_needed"))
-              for trade in replay[key]}
     for day in days[-count:]:
-        if day.ordinal not in traded:
+        main = selections["main"].get(day.ordinal)
+        pick = main or selections["fallback_needed"].get(day.ordinal)
+        if pick is None:
             lines.append(f"{date.fromordinal(day.ordinal)} no pick")
-            continue
-        tier, trade = traded[day.ordinal]
-        lines.append(f"{date.fromordinal(day.ordinal)} {tier} {trade.symbol} {'long' if trade.long else 'short'} {trade.profile} "
-                     f"{_pct(trade.ret)} ({trade.kind})")
+        else:
+            lines.append(f"{date.fromordinal(day.ordinal)} {'main' if main else 'fallback'} {pick.symbol} "
+                         f"{'long' if pick.long else 'short'} {pick.profile} (fill unknown)")
     return lines
 
 
@@ -1016,7 +1004,7 @@ def _run(root: Path, config: BotConfig, moment: datetime, log: LabLog, budget: B
         {key: value for key, value in asdict(config).items() if key not in LEGACY_PEAK_PARAMETERS}, sort_keys=True,
     ).encode()).hexdigest()
     run_key = hashlib.sha256(
-        f"{LAB_VERSION}|stop-close-advisory|{STRATEGY_EPOCH}|{config_hash}|{scenario.name}|{today}|{starting_cash}".encode()
+        f"{LAB_VERSION}|{ENTRY_RULES}|{SELECTION_RULES}|{STRATEGY_EPOCH}|{config_hash}|{scenario.name}|{today}|{starting_cash}".encode()
     ).hexdigest()[:16]
     position = SCENARIOS.index(scenario) + 1
     try:
@@ -1038,13 +1026,14 @@ def _run(root: Path, config: BotConfig, moment: datetime, log: LabLog, budget: B
     log("lab_start", f"day={today} scenario={scenario.name} ({position}/{len(SCENARIOS)}: {scenario.note}) "
                      f"epoch={STRATEGY_EPOCH} lab=v{LAB_VERSION} data={fingerprint}")
     log("lab_affordability", f"no fixed price band; simulated starting cash=${starting_cash:,.2f}; "
-                            "main/fallback skip unaffordable picks and compound whole-share P&L; "
-                            "fallback-only replay has a separate balance; m5 samples each use the starting cash")
+                            "daily selections and independent M1/M5 samples each use the starting cash")
     report: dict[str, Any] = {
         "version": 1, "lab_version": LAB_VERSION, "strategy_epoch": STRATEGY_EPOCH, "generated_at": moment.isoformat(),
         "day": today.isoformat(), "run_key": run_key, "fingerprint": fingerprint, "status": "ok",
         "scenario": {**asdict(scenario), "index": position, "of": len(SCENARIOS)},
         "exit_policy": "both tiers: 10% stop or close-minus-one-minute", "advisory_only": True, "limits": list(LIMITS),
+        "entry_rules": ENTRY_RULES, "entry_policy": "CORE LIMIT entries from the open: eligible main first, otherwise fallback",
+        "scan_lead_minutes": config.scan_lead_minutes, "fallback_after_minutes": config.fallback_after_minutes,
         "selection_rules": SELECTION_RULES,
         "starting_cash": starting_cash,
     }
@@ -1095,26 +1084,25 @@ def _evaluate(report: dict[str, Any], days: list[DayPicks], bars_dir: Path, conf
               starting_cash: float) -> dict[str, Any]:
     seed = today.toordinal()
     baseline = SCENARIOS[0]
-    replays = {baseline.name: replay_trades(days, baseline, config, starting_cash=starting_cash)}
-    if scenario is not baseline:
-        replays[scenario.name] = replay_trades(days, scenario, config, starting_cash=starting_cash)
     report["main"], report["fallback"] = {}, {}
-    for name, replay in replays.items():
-        main = summarize(replay["main"], bootstrap_seed=seed if scenario.bootstrap and name == scenario.name else None)
-        needed = summarize(replay["fallback_needed"])
-        every = summarize(replay["fallback_all"], bootstrap_seed=seed if scenario.bootstrap and name == scenario.name else None)
-        report["main"][name], report["fallback"][name] = main, {"needed_days": needed, "all_days": every}
-        _log_replay(log, "lab_main", f"{name} replay of the main screens (10% stop, held to the close; daily proxy)", main)
-        _log_replay(log, "lab_fallback", f"{name} replay of the fallback on days main found nothing (weakest read, inverse, 10% stop)", needed)
-        _log_replay(log, "lab_fallback", f"{name} replay of the fallback on every day", every)
-    log("lab_recent", "last replayed days: " + "; ".join(_recent_picks(days, replays[baseline.name])))
+    for stress in ((baseline,) if scenario is baseline else (baseline, scenario)):
+        selected = daily_selections(days, stress, config, starting_cash=starting_cash)
+        counts = {tier: {"status": "selection_only", "selected_days": len(picks), "trades": 0}
+                  for tier, picks in selected.items()}
+        report["main"][stress.name] = counts["main"]
+        report["fallback"][stress.name] = {"needed_days": counts["fallback_needed"], "all_days": counts["fallback_all"]}
+        log("lab_main", f"{stress.name}: {len(selected['main'])} main opening selections; daily limit fills unknown")
+        log("lab_fallback", f"{stress.name}: {len(selected['fallback_needed'])} fallback opening selections when needed, "
+                            f"{len(selected['fallback_all'])} independently; daily limit fills unknown")
+        if stress is baseline:
+            log("lab_recent", "last opening selections: " + "; ".join(_recent_picks(days, selected)))
     budget.check()
 
     collected = collect_m5_samples(bars_dir, days, first_m5, budget, starting_cash=starting_cash, config=config)
     info = collected["info"]
     report["data"]["m5"] = info
     log("lab_data", f"m5: {info['archives']} archives, {info['symbols']} symbols ranked in the 180-day window, {info['samples']} samples over "
-                    f"{info['days']} days with full regular-session coverage; stamp convention {info['stamp_convention']} "
+                    f"{info['days']} days meeting regular-session coverage; stamp convention {info['stamp_convention']} "
                     f"(votes start/end {info['stamp_votes']['start']}/{info['stamp_votes']['end']})")
     if info["stamp_convention"] == "end":
         log("lab_data", "five-minute bars look END-stamped (the open bar is quieter than the next one); every stamp was "
@@ -1125,9 +1113,11 @@ def _evaluate(report: dict[str, Any], days: list[DayPicks], bars_dir: Path, conf
         log("lab_decision", note, level=logging.WARNING)
         return {"action": "waiting", "note": note}
     base = simulate_samples(collected["samples"], baseline, config, starting_cash=starting_cash)
-    report["m5"] = {"status": "ok" if base else "insufficient_data", "samples": len(base),
+    report["m5"] = {"status": "ok" if base else "no_modeled_entries" if info["samples"] else "insufficient_data",
+                    "candidate_samples": info["samples"], "samples": len(base),
                     "days": len({trade.ordinal for trade in base}), "baseline": summarize(base),
-                    "advisory_only": True, "flatten_proxy": "final M5 bar open, four minutes before the true exit"}
+                    "advisory_only": True, "entry_proxy": ENTRY_PROXY,
+                    "flatten_proxy": "final M5 bar open, four minutes before the true exit"}
     _log_replay(log, "lab_m5", "fixed 10% stop / close proxy", report["m5"]["baseline"])
     if scenario is not baseline:
         stressed = simulate_samples(collected["samples"], scenario, config, starting_cash=starting_cash)

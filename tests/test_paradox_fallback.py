@@ -170,7 +170,7 @@ def test_regular_entry_refreshes_funds_again_at_submission(tmp_path, monkeypatch
     (order,) = summary.entries
     expected_short = not bearish if fallback else bearish
     assert (order.side, order.quantity, order.order_type) == (
-        OrderSide.SHORT if expected_short else OrderSide.BUY, 1, OrderType.MARKET)
+        OrderSide.SHORT if expected_short else OrderSide.BUY, 1, OrderType.LIMIT)
     assert ledger.data["orders"][ledger.key(order)].get("fallback", False) == fallback
     assert next(funds, None) is None
 
@@ -467,7 +467,7 @@ def test_full_allocation_tries_next_eligible_fallback_or_stands_down(tmp_path, p
         assert any(e.kind == "fallback_no_pick" for e in summary.events)
     else:
         order, = summary.entries
-        assert (order.symbol, order.side, order.order_type) == (permitted, OrderSide.SHORT, OrderType.MARKET)
+        assert (order.symbol, order.side, order.order_type) == (permitted, OrderSide.SHORT, OrderType.LIMIT)
         assert ledger.data["orders"][ledger.key(order)]["fallback"] is True
 
 

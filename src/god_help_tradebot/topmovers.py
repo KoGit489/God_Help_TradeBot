@@ -389,7 +389,7 @@ def _study_day(path: Path, day: date, lists: dict[str, list[dict[str, Any]]], co
     from .backtest import _snapshot_from
 
     shorts = bool(getattr(config, "allow_shorts", False))
-    lead = int(getattr(config, "scan_lead_minutes", 5))
+    lead = config.scan_lead_minutes
     final = live_ranks({key: rows for key, rows in lists.items() if key.endswith(":DAY_1")})
     counts = {f"{list_level},{top3_level}": [0, 0, 0, 0] for list_level, top3_level in STUDY_COMBOS}  # steps, picks, list hits, top3 hits
     buckets = {side: {label: [0, 0] for *_, label in _RANK_BUCKETS} | {"unranked": [0, 0]} for side in SIDES}
@@ -459,7 +459,7 @@ def run_top_mover_study(data_dir: str | Path, config: BotConfig, *, now: datetim
     """Replay recorded main rosters against archived final lists for all 25 level combinations.
 
     Credential-free and streaming (one JSONL line at a time, sampled every 5
-    minutes, from the pre-open scan at 09:25 ET to the closing-minute exit,
+    minutes, from the pre-open scan to the closing-minute exit,
     graded against DAY_1). This measures roster ordering, not executable
     trades or confirmed peaks. The head under each
     (list, top3) level pair is graded against that day's final Top Gainer/Loser

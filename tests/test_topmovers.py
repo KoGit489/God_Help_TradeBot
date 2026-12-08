@@ -445,9 +445,9 @@ def _record_day(data_dir, day):
                  _at(day, 20, 30))
     steps = [{"time": _at(day, hour, minute).isoformat(), "quotes": [],
               "snapshots": [_snapshot("BBB", 40.0), _snapshot("AAA", 30.0, gainer_rank=4)]}
-             # only 09:25, 09:31 and 15:58 count: 09:20 precedes the pre-open scan, 09:27 is inside the 5-minute
+             # Only 09:00, 09:06 and 15:58 count: 08:59 precedes the pre-open scan, 09:02 is inside the 5-minute
              # sampling gap, and 15:59 (the closing-minute exit) and 21:00 are outside the scan window
-             for hour, minute in ((9, 20), (9, 25), (9, 27), (9, 31), (15, 58), (15, 59), (21, 0))]
+             for hour, minute in ((8, 59), (9, 0), (9, 2), (9, 6), (15, 58), (15, 59), (21, 0))]
     (data_dir / f"{day.isoformat()}.jsonl").write_text("".join(json.dumps(step) + "\n" for step in steps), encoding="utf-8")
 
 

@@ -26,13 +26,13 @@ or clear its ledger merely because the service is waiting or restarting.
 
 Discovery reads the live regular-session price, change and volume; the pre-open
 scan reads the pre-market lists. A screener estimate may nominate a candidate,
-but cannot authorize an entry, even a CORE market order. Both tiers refresh
+but cannot authorize a CORE limit entry. Both tiers refresh
 the timestamped Webull book (at most 30 seconds old), require positive bid,
 ask and displayed depth on both sides, and enforce their own spread limit.
 The final sizing check uses current account buying power. A quote isn't a
 promise that the full order will fill at the displayed price.
 
-## Regular-session strategy: 09:25 scan, main tier, fallback tier
+## Regular-session strategy: 09:00 scan, main tier, fallback tier
 
 The installed sandbox command, CLI replay and research worker use this strategy
 (ledger epoch `regular-close-v2`). Direct library callers can still select legacy bracket mode.
@@ -80,7 +80,7 @@ from future/incomplete bars or fabricated quotes. Recorded availability is not
 overwritten. The execution audit and promotion artifact must demonstrate both
 new input types; previous-rule evidence cannot certify this strategy.
 
-Lab v4 uses the same calculations for its daily opening proxy where M5 history
+The Strategy Lab uses the same calculations for its daily opening proxy where M5 history
 exists, and re-ranks its M5/M1 candidate sample pools at the relevant tier's entry
 time. Daily-only history leaves both inputs absent; M1 exit precision does not
 invent missing M5 selection evidence. These remain advisory sampled bar studies,
@@ -98,7 +98,7 @@ New `selection_signal_policy` and `lab_selection_signals` diagnostics are additi
 ### Trading rules
 
 - **The trading window is read from the exchange calendar every day.** The scan
-  starts five minutes before that day's open (09:25 normally), orders are permitted
+  starts 30 minutes before that day's open (09:00 ET normally), orders are permitted
   from the open (09:30:00) to the closing-minute exit, and anything still open is
   flattened in the last minute of that day's regular session: 15:59 on a normal day,
   12:59 on a 13:00 early close, 13:59 on a 14:00 close. Holidays, weekends, DST, early
@@ -106,7 +106,7 @@ New `selection_signal_policy` and `lab_selection_signals` diagnostics are additi
   handling below); no clock time is hard-coded. No order is placed before the open and
   there are no after-hours or night entries. At startup inside the window the first
   poll can scan.
-- **Main tier: confirmed read, broker-held stop, timed exit.** The 09:25 pre-pop scan
+- **Main tier: confirmed read, broker-held stop, timed exit.** The 09:00 pre-pop scan
   ranks four profiles from the live Webull lists, highest score first: pre-pop (most
   active), momentum (gainers), fade and loser (bearish reads). A candidate must clear
   the screening gates (relative volume, spread, a valid positive price,
@@ -115,14 +115,15 @@ New `selection_signal_policy` and `lab_selection_signals` diagnostics are additi
   chart patterns and order flow, with the SPY/QQQ tape and the broad news backdrop
   moving the bar. Pre-pop candidates need one confirmation pass; the other profiles
   need two consecutive passes. A confirmed bullish read buys and a confirmed bearish
-  read shorts. Before 09:30 the pick is only armed (`prepop_armed`); the CORE market
-  order goes out at the open. The gates are strict but bounded: losses and missed 4/5
+  read shorts. Before 09:30 the pick is only armed (`prepop_armed`); from the open
+  the bot can submit a CORE/DAY LIMIT if the pick still qualifies on a fresh book.
+  Neither submission exactly at the bell nor a fill is guaranteed. The gates are strict but bounded: losses and missed 4/5
   targets tighten them one bounded step at a time (see the review loggers).
 - **Fallback tier: weakest read, other direction, 10% broker stop, no target.** When the main
-  tier has nothing after the first hour of the session (10:30 on a normal day), the
+  tier finishes its review with no pick during order hours (as early as 09:30 ET), the
   bot takes the day's WEAKEST read and trades it the other way: a weak bullish read is
   shorted and a weak bearish read is bought. The quality check is deliberately loose
-  so that a trade happens every day: any affordable stock with a valid bid/ask, a price
+  but does not force a daily trade: an affordable stock with a valid bid/ask, a price
   move in either direction, at least 50,000 shares of volume and a spread under 5%
   qualifies, and the tape only breaks ties. The same broker-held 10% stop protects
   filled shares; otherwise the position leaves in the closing minute. There is no
@@ -136,7 +137,7 @@ New `selection_signal_policy` and `lab_selection_signals` diagnostics are additi
   and again for allocation chunks. Missing, non-finite or nonpositive funds block new
   entries rather than substituting a fixed budget. Both tiers require at least one
   affordable whole share at the current quote (using the ask conservatively for shorts).
-  Market sizing retains 2% headroom; a limit tail can use the remainder. Liquidity,
+  Limit sizing uses the buy limit (at least the ask for short sizing). Liquidity,
   spreads, borrow availability and broker restrictions still apply; a daily fill is
   not guaranteed.
 - **One trade per market day** (`max_trades_per_day=1`), main and fallback combined.
@@ -150,8 +151,11 @@ New `selection_signal_policy` and `lab_selection_signals` diagnostics are additi
   persist across restarts and never loosen; fallback losses do not teach the main
   gates. At the tightening limits the bot keeps trading and `loss_refinement` notes
   that the main gates are at their limits; it does not pause entries.
-- Regular-hours orders prefer market orders (entries, emergency exits and the closing-minute
-  flatten). A definite rejection stating that the order type is unsupported, or market
+- Both tiers enter, add shares and replace unfilled entries **only by LIMIT**. Each buy
+  limit is buffered above the live ask and each short limit below the live bid (default
+  0.5%, rounded to a valid tick); the final affordable share can use the touch.
+  Emergency exits and the closing-minute flatten still prefer CORE market orders.
+  For these exits, a definite rejection stating that the order type is unsupported, or market
   buying power insufficient, falls back to a freshly priced limit. Other rejections are
   not blindly retried. Orders outside the regular session (only the exit of a position
   carried across an outage or restart) are marketable limits with a 0.5% quote buffer
@@ -218,7 +222,13 @@ New `selection_signal_policy` and `lab_selection_signals` diagnostics are additi
   a promise of an exact timestamp. A triggered exit persists
   through restarts until fills reconcile, and a position carried from an earlier day
   (an outage or a restart that missed the close) is flattened at the first tradable
-  minute instead of being managed as a new trade.
+  minute instead of being managed as a new trade. A missed prior close is checked
+  per symbol; it cannot force an early exit on an unrelated same-day position.
+
+  To investigate an early exit, check the symbol's journal events and compare with
+  Webull's order and fill history: `broker_stop_fill` means the broker stop filled;
+  `exit_triggered` names a bot-initiated stop or protection failure. `eod_flatten`
+  is a timing/recovery decision, not proof of a fill.
 - Calendar handling includes DST, Good Friday, observed holidays, early closes
   and verified exceptional closures. Invalid local calendar overrides fail closed
   rather than silently reverting to normal hours. The scan window and the
@@ -324,7 +334,7 @@ Levels only reorder or filter the **main** roster by live list rank:
 
 The tightest active cutoff applies. If no main candidate qualifies, the main tier
 has no pick and the fallback tier, which these levels do not filter, takes over
-after the first hour. Startup logs
+from the open once the main review finishes without a pick. Startup logs
 `[top_mover_ready] list_level=…/4 top3_level=…/4 graded=… pending=… research_floor=…`.
 
 Research backtest: the research worker replays recorded main rosters (sampled
@@ -341,7 +351,7 @@ it holds about 10 trading days with picks.
 
 Live inputs:
 - **Discovery:** before 09:30, Webull's DAY_1 lists still show the previous
-  day's standings, so the 09:25 scan ranks live on the PRE_MARKET Top Gainers
+  day's standings, so the pre-open scan ranks live on the PRE_MARKET Top Gainers
   and Losers lists and switches to DAY_1 from the open. Final grading always
   uses DAY_1.
 - **Order flow** now accepts Webull's roughly 15-minute-delayed tick window.
@@ -370,8 +380,9 @@ The installed command enables `highest_score_priority`, `full_account_allocation
 (the compatibility field is still named `daily_peak_mode`; it no longer enables peak finding).
 Main candidates are sorted by their screening scores rather than price or profile
 priority. Affordability, quote, confirmation, and tape checks still apply. The
-fallback tier is the only relaxed tier and it opens after the first hour of the
-session (`fallback_after_minutes`, 60), so the main tier always gets the first look.
+fallback tier is the only relaxed tier. The installed policy pins `scan_lead_minutes=30`
+and `fallback_after_minutes=0` even on an upgrade from the older timing settings.
+Main always gets the first look.
 Neither tier is a proven optimum; a larger window allows more observations, not
 guaranteed better fills.
 
@@ -380,9 +391,9 @@ Main takes the first look at each scan. If the confirmation budget runs out,
 the next poll using current snapshots, not cached order prices. A main pick
 needing double confirmation must pass on **two consecutive polls**. A pending
 second check is not a rejection and cannot trigger the fallback. When the pass
-finishes without a pick, the bot waits for another scan and, once the first hour has
-passed, hands over to the fallback tier. Startup `fallback_policy` reports
-`enabled=True inverse=True starts=60m after the open; broker-held 10% stop, no target;
+finishes without a pick during order hours, the bot checks fallback on that scan.
+Startup `fallback_policy` reports
+`enabled=True inverse=True starts=0m after the open; broker-held 10% stop, no target;
 closing-minute exit` with the current volume and spread floors and the persistent
 fallback level. Legacy fallback code and historical attribution are retained for
 direct-library compatibility and recovery.
@@ -397,9 +408,8 @@ allocation campaign per selected ticker. It sends at most 199,999 shares per
 order, waits for priced fills and matching broker positions, refreshes buying
 power, and submits the next capped chunk or the exact affordable whole-share
 remainder. Limit sizing uses 100% of buying power at the limit price.
-Market orders retain the broker's 2% headroom on each submission; subsequent
-chunks consume the remainder. When headroom prevents the last affordable
-share, a limit order is used, at the executable ask if the normal buffer
+Each subsequent entry chunk is also a limit. The final affordable
+share can be ordered at the executable ask if the normal buffer
 would make it unaffordable. Whole-share dust, fees, broker restrictions and
 unavailable liquidity can prevent literal zero cash. The Webull sandbox
 balance response has no `buying_power` field: it reports USD `cash_balance`
@@ -519,24 +529,24 @@ collector keeps under `research/webull/bars` (targets: five years of daily bars 
 up to 180 days of M5/M1 bars, subject to actual coverage); the lab itself never downloads or buys data and has no
 credentials. Each run:
 
-1. Replays the main screens (momentum, pre-pop, fade, loser) and the loose fallback
-   (weakest read, inverse side), BOTH with a 10% stop and a hold to the close,
-   on every stored trading day. The open stands in for the 09:25 read. Win rate,
-   mean and median return, stop rate, a perfect-peak ceiling and the split by
-   side, profile and year are logged.
-   Both tiers ignore the fixed price band and skip unaffordable candidates in rank
-   order, including candidates beyond the former five-pick shortlist. Each scenario
-   starts with $100,000 of **simulated cash**, compounds whole-share P&L after each
-   closed trade, and uses the updated balance for the next selection. The standalone
-   fallback-on-every-day comparison has its own balance, separate from main plus fallback.
-   Modeled entry slippage and delayed-entry prices also affect affordability.
+1. Ranks the four main screens first, then the weakest inverse fallback if no
+   main candidate qualifies. The daily opening print is a selection proxy, not
+   a reconstruction of the 09:00 scan. Lab v5 reports `selected_days` for main,
+   fallback when needed, and the independent fallback comparison. Daily OHLC
+   cannot establish a later executable limit fill before the deadline, so these
+   are selections, not trades, win rates or compounded P&L. Affordability is
+   checked against a fixed $100,000 simulated starting budget.
 2. Replays ranked candidate samples with the fixed 10% stop and timed exit on M5,
    and separately on actual M1 RTH bars (`m1_precision`, `[lab_m1]`). Each sample
    uses the initial simulated cash budget, not a shared portfolio or live balance.
    Main/fallback directions come from their respective rosters; fallback samples
-   start at the configured delay (normally 10:30), not at the opening bell.
-   Missing entry minutes are skipped, never synthesized.
-   **Precision matters:** daily close is only a daily proxy. M5 cannot resolve
+   can start from the open, with no first-hour delay.
+   The decision bar's open proxies the limit reference; only the immediately
+   following bar's open strictly inside the limit, with modeled slippage still
+   inside or at the limit, can model an entry. A wick, missing bar or closing
+   bar is not evidence of an entry. A skipped sample is unresolved, not proof
+   that a live order would not have filled.
+   **Precision matters:** M5 cannot resolve
    15:59, so it exits at the final M5 bar's OPEN (normally 15:55), excluding the
    future range of that bar. M1 exits at the observed closing-minute OPEN
    (normally 15:59, 12:59 on a 13:00 early close), not that minute's eventual
@@ -563,7 +573,7 @@ Machine-readable results are in `research/strategy-lab.json` (report),
 `research/strategy-lab-error.json` and `research/worker.log` and never touches the bot.
 
 The bot reads `lab-findings.json` at startup and every 10 minutes and logs
-`strategy_lab_report` without applying any strategy parameter. Lab v4 archives
+`strategy_lab_report` without applying any strategy parameter. The lab archives
 old state/report/findings under `research/reports/` and starts new advisory
 history. Execution fingerprints and top-mover study fingerprints change as well,
 so old candidates or cached recommendations cannot be applied. Raw bars,
@@ -575,14 +585,14 @@ Known limits (also logged on every run): signals are rebuilt from bars only (no
 historical news, analytics, order book or quotes); daily prices are
 forward-adjusted (historical affordability is approximate) and the symbols were
 collected because they recently moved, which favors survivors; intraday history
-covers only about 180 days; the daily fallback proxy enters at the open while the live fallback
-waits about an hour. The archive is also a backfill that is never refreshed: a
+covers only about 180 days; the live fallback requires a completed main review and an
+executable book. The archive is also a backfill that is never refreshed: a
 symbol's newest bar is the day the collector first saw it (`lab_data` prints the
 archive's first and last dates), so the latest market days, and over months the
 180-day five-minute window, age until new symbols are collected. Treat it as
 advisory evidence, not a promise of profit.
-The cash model assumes full allocation including limit tails, and omits historical
-margin requirements, fees and partial fills. The credential-free worker never reads
+Bar studies do not model broker queues, limit chases, historical margin
+requirements, fees or partial fills. The credential-free worker never reads
 or trades the live account. Coverage keeps growing after deployment;
 `waiting_for_data` and `insufficient_data` are honest outcomes, not successful backtests.
 
@@ -985,7 +995,7 @@ it contains credentials. Systemd's journal is shared with other services;
 do **not** use a global journal vacuum to clear only bot logs. The invocation
 filter above shows just the fresh run without deleting unrelated history.
 Starting the service outside the trading window arms it for the next trading
-morning; it begins scanning five minutes before that day's open (09:25 on a
+morning; it begins scanning 30 minutes before that day's open (09:00 ET on a
 regular day) and trades from the open, but entries and fills still require valid
 data, eligibility and strategy gates.
 
@@ -1153,7 +1163,7 @@ chunks and a limit-order remainder, as described above.
 
 In this legacy mode the fallback retains its relaxed filters and first-hour/tape
 protections. (The installed daily strategy's fallback is described above: it opens
-after the first hour and uses the tape only to break ties.)
+from the regular open after a completed main review and uses the tape only to break ties.)
 With `paradox_fallback` enabled, the weakest eligible screen score takes
 priority across bullish and bearish reads, with higher price breaking equal
 scores in account-price-priority mode. Bullish fallback reads are shorted;
@@ -1228,7 +1238,7 @@ Live order submission remains disabled.
   Sub-dollar stocks can have poor liquidity and large spreads, while expensive stocks
   can concentrate the account in very few shares. The strategy retains pre-pop
   tie priority, momentum chase cap (+20% default), normal confirmation gates,
-  and opposite-direction weakest-score fallback after the first hour.
+  and opposite-direction weakest-score fallback when main finds nothing from the open.
   Pending second confirmations and unexamined budget-overflow candidates do
   not count as rejected signals and cannot trigger the paradox fallback.
 - The weakest screen score is a heuristic, not a calibrated probability of
@@ -1251,15 +1261,13 @@ Live order submission remains disabled.
   `cancel_pending` logs when reviewing paper runs. Do not treat entries submitted
   without displayed size as proof of available execution liquidity.
 
-### Market-only execution and scan capacity
+### Order execution and scan capacity
 
-- The monitor submits market orders rather than patient limit entries. Market
-  orders cross the spread and may slip or remain unfilled when executable
-  depth is absent. Existing spread, depth, sizing and direction gates remain.
-  The broker and paper simulator still support other order types for isolated
-  API testing, but the running strategy does not submit them.
-- Legacy `entry_limit_spread_fraction` and `entry_chase_polls` settings are
-  accepted for configuration compatibility but do not alter market-only entries.
+- Entries use marketable limits, not market orders. A buy never pays above its
+  working limit; a short never sells below it. A fast move can leave the order
+  unfilled. `entry_chase_polls` governs cancel/reprice attempts; a replacement
+  requires confirmed cancellation. Existing spread, depth, sizing and direction
+  gates remain in force. Protective stops and the closing-minute exit are separate.
 - SDK 3.0.2 documents 200 non-paginated rows per screener ranking. Discovery
   uses daily/3-minute/5-minute gainers and losers plus relative-volume, volume,
   turnover, turnover-rate and amplitude activity lists. With shorts enabled,
