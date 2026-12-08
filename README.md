@@ -16,14 +16,22 @@ calendar, so 15:59 on a normal day).
   working limit keeps its queue position while it still crosses the book. When the book
   moves beyond it, the bot can reprice the unfilled shares after confirmed cancellation.
   A limit may fill partially or not at all. After fills the bot places a broker-held 10% CORE/GTC stop.
+  Positions above 199,999 shares get several stops, each with a distinct share count,
+  because Webull rejects a second working order with identical details. A duplicate
+  rejection is retried with a new count (up to three times) before any emergency exit.
   Otherwise it holds until the closing-minute exit; no peak detector or profit target.
 - **Fallback tier.** At the open the bot refreshes discovery instead of recycling the
   premarket list. Once the opening main review finishes without a pick, fallback keeps
   scanning until an eligible candidate appears or entries close. This handoff survives
   a same-day restart; main gets first look again next trading day. Fallback takes
   the weakest eligible read on its current scan and trades it the other way
-  (weak bullish: short; weak bearish: buy). It has the same broker-held 10% stop,
-  no take-profit, and the same closing-minute exit.
+  (weak bullish: short; weak bearish: buy). To enter as early after the open as
+  possible it checks up to three pages of 12 live quotes per poll. Learned
+  tightening only ranks fallback picks (higher quality first); it never vetoes a
+  pick that clears the base floors, so a missed review cannot cost the day's trade.
+  It has the same broker-held 10% stop, no take-profit, and the same closing-minute
+  exit. Fallback maximizes the chance of a daily trade but cannot guarantee one: on a
+  day with no affordable, liquid, two-sided quote it stands down.
 - **No fixed share-price band on either tier.** The bot skips unaffordable picks for
   the next eligible candidate, refreshing buying power before scans, selection and
   submission. Sub-dollar and expensive stocks are eligible; valid quotes, whole-share

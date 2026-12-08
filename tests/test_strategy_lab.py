@@ -652,6 +652,7 @@ def test_intraday_pop_without_an_opening_read_does_not_invent_an_intraday_candid
     report = run(tmp_path, day + timedelta(days=1))
     assert report["data"]["daily"]["replayed_days"] == 1
     assert report["fallback"]["baseline"]["needed_days"]["selected_days"] == 0
+    assert report["coverage"]["baseline"] == {"days": 1, "selected_days": 0, "percent": 0.0}
     assert report["main"]["baseline"]["selected_days"] == report["m1_precision"]["candidate_samples"] == 0
     assert report["m5"]["candidate_samples"] == 0
     assert "Later live fresh scans" in report["entry_policy"]

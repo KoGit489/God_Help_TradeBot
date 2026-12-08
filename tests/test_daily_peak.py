@@ -1624,14 +1624,60 @@ def test_native_stops_are_persisted_not_chased_and_cancel_before_close_exit(tmp_
 
 
 @pytest.mark.parametrize("side", [OrderSide.BUY, OrderSide.SHORT])
-def test_native_stops_cover_large_positions_in_broker_sized_chunks(tmp_path, side):
-    broker, store, loop = _native_position(tmp_path, side, quantity=400001)
+@pytest.mark.parametrize("quantity, chunks", [(400001, [199999, 199998, 4]), (599997, [199999, 199998, 199997, 3])])
+def test_native_stops_cover_large_positions_in_distinct_broker_sized_chunks(tmp_path, side, quantity, chunks):
+    # HUHU: 599,997 shares became three identical 199,999-share stops; Webull rejected the
+    # second as a duplicate and the bot exited the whole position before 11:00.
+    broker, store, loop = _native_position(tmp_path, side, quantity=quantity)
     summary = loop.run_once()
     stops = loop._protection_orders()
-    assert [stop.quantity for stop in stops] == [199999, 199999, 3]
+    assert [stop.quantity for stop in stops] == chunks
     assert sum(stop.quantity for stop in stops) == abs(broker.positions["TEST"].quantity)
+    assert all(stop.broker_status == "SUBMITTED" for stop in stops)
     loop.run_once(summary)
-    assert loop._protection_orders() == stops and not summary.exits
+    assert loop._protection_orders() == stops and not summary.exits and not loop._pending_exits
+    assert not any(e.kind in ("protection_rejected", "exit_triggered") for e in summary.events)
+
+
+def test_duplicate_stop_rejection_retries_with_a_distinct_quantity_instead_of_exiting(tmp_path):
+    broker, store, loop = _native_position(tmp_path, quantity=10)
+    duplicate = RuntimeError("OPENAPI_SIM_REJECTION: Duplicate Order. You already have an existing order "
+                             "with the exact same order details.")
+    submit = broker.submit_order
+    calls = []
+
+    def first_rejected(*args, **kwargs):
+        calls.append(args[2])
+        if len(calls) == 1:
+            raise duplicate
+        return submit(*args, **kwargs)
+
+    broker.submit_order = first_rejected
+    summary = loop.run_once()
+    assert calls == [10, 9, 1]
+    assert [order.quantity for order in loop._protection_orders()] == [9, 1]
+    assert any(e.kind == "protection_retry" for e in summary.events)
+    assert not summary.exits and not loop._pending_exits
+    loop.run_once(summary)
+    assert [order.quantity for order in loop._protection_orders()] == [9, 1] and len(calls) == 3
+    assert not summary.exits and not loop._pending_exits
+    assert sorted(record["quantity"] for record in store.data["orders"].values()) == [1, 9]
+
+
+def test_repeated_duplicate_stop_rejections_still_end_in_the_emergency_exit(tmp_path):
+    from god_help_tradebot.backtest import ResearchBroker
+    broker, store, loop = _native_position(tmp_path, quantity=10)
+
+    def always_duplicate(*args, **kwargs):
+        if (args[3] if len(args) > 3 else kwargs.get("order_type")) is OrderType.STOP:
+            raise RuntimeError("OPENAPI_SIM_REJECTION: Duplicate Order.")
+        return ResearchBroker.submit_order(broker, *args, **kwargs)
+
+    broker.submit_order = always_duplicate
+    summary = loop.run_once()
+    assert sum(e.kind == "protection_retry" for e in summary.events) == 3
+    assert any(e.kind == "exit_triggered" and "protection_failure_exit" in e.detail for e in summary.events)
+    assert not loop._protection_orders()
 
 
 @pytest.mark.parametrize("side, gap", [(OrderSide.BUY, "8"), (OrderSide.SHORT, "12")])

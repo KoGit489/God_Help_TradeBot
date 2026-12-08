@@ -514,6 +514,57 @@ def test_fallback_keeps_searching_after_a_page_of_missing_quotes(tmp_path):
     assert chosen.candidate.snapshot.symbol == last
 
 
+def _tightened_fallback_loop(tmp_path, monkeypatch, level, quotes):
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.state import EquityPerformanceStore
+
+    monkeypatch.setattr(EquityPerformanceStore, "fallback_tightening_level", property(lambda self: level))
+    broker = PaperBroker(10_000)
+    broker.get_buying_power = lambda: broker.cash
+    for symbol, (bid, ask) in quotes.items():
+        broker.last_quotes[symbol] = Quote(symbol, Decimal(bid), Decimal(ask), Decimal("4"))
+    return MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_open_now, allow_entries=True,
+                       performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"),
+                       snapshot_provider=_two_bullish_survivors)
+
+
+@pytest.mark.parametrize("level, expected", [(0, "WEAK2"), (2, "WEAK2"), (4, "WEAK1")])
+def test_learned_fallback_tightening_prefers_the_higher_quality_rung(tmp_path, monkeypatch, level, expected):
+    # WEAK2 (the weaker read) clears rungs 1-2; WEAK1 clears all four.
+    loop = _tightened_fallback_loop(tmp_path, monkeypatch, level,
+                                    {"WEAK1": ("3.99", "4.01"), "WEAK2": ("3.99", "4.01")})
+    order, = loop.run_once().entries
+    assert (order.symbol, order.side, order.order_type) == (expected, OrderSide.SHORT, OrderType.LIMIT)
+
+
+def test_learned_fallback_tightening_never_vetoes_a_base_eligible_pick(tmp_path, monkeypatch):
+    # At full tightening (rung 4 wants >=150k volume and a <=2% spread) WEAK2's 120k volume and
+    # 4% spread clear only rung 1, which still qualifies: a learned preference must not cost the trade.
+    loop = _tightened_fallback_loop(tmp_path, monkeypatch, 4, {"WEAK2": ("3.92", "4.08")})
+    summary = loop.run_once()
+    order, = summary.entries
+    assert order.symbol == "WEAK2"
+    assert any(e.kind == "fallback_entry_candidate" and "rung 1/4" in e.detail for e in summary.events)
+
+
+def test_fallback_examines_several_pages_in_one_poll_for_an_early_entry(tmp_path):
+    from dataclasses import replace
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.monitor import FALLBACK_EXAMINE_LIMIT
+    from god_help_tradebot.state import EquityPerformanceStore
+
+    rows = [replace(_two_bullish_survivors()[0], symbol=f"T{i:02d}") for i in range(2 * FALLBACK_EXAMINE_LIMIT + 1)]
+    broker = PaperBroker(10_000)
+    broker.get_buying_power = lambda: broker.cash
+    last = rows[-1].symbol
+    broker.last_quotes[last] = Quote(last, *map(Decimal, ("3.99", "4.01", "4")))
+    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_open_now, allow_entries=True,
+                       performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"),
+                       snapshot_provider=lambda: rows)
+    order, = loop.run_once().entries
+    assert order.symbol == last
+
+
 def test_with_grain_fallback_keeps_the_strongest_conviction() -> None:
     broker = PaperBroker(10_000)
     loop = MonitorLoop(

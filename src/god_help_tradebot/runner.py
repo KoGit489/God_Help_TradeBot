@@ -21,7 +21,7 @@ from typing import Callable
 from .broker import WebullSandboxBroker, is_service_unavailable_error
 from .config import BotConfig
 from .confirm import confirm_candidate
-from .monitor import FALLBACK_MIN_VOLUME, LoopEvent, LoopSummary, MonitorLoop
+from .monitor import ENTRY_ATTEMPTS_PER_CYCLE, FALLBACK_MIN_VOLUME, LoopEvent, LoopSummary, MonitorLoop
 from .recorder import SessionRecorder, list_recorded_days
 from .state import StateStore, EquityPerformanceStore
 from .study import load_study_state, run_study, save_study_state, write_config_file
@@ -240,11 +240,11 @@ def run_bot(
     if config.daily_peak_mode:
         daily = performance_store.data["daily_reviews"]
         logger.info("[fallback_policy] enabled=%s inverse=%s starts=%sm after the open; broker-held 10%% stop, no target; closing-minute exit; "
-                    "floors volume>=%s spread<=%.1f%% (persistent tightening %s/4); shorts_enabled=%s main_checks_per_poll=%s; "
-                    "scan_until=eligible_pick_or_cutoff; retain_marketable_limits=True",
+                    "floors volume>=%s spread<=%.1f%% (persistent tightening %s/4 ranks picks, never vetoes); shorts_enabled=%s main_checks_per_poll=%s; "
+                    "scan_until=eligible_pick_or_cutoff; retain_marketable_limits=True; pages_per_poll=%s; stop_chunks=distinct",
                     loop.config.allow_fallback, loop.config.paradox_fallback, loop.config.fallback_after_minutes,
                     FALLBACK_MIN_VOLUME, loop.config.fallback_max_spread_percent, performance_store.fallback_tightening_level,
-                    loop.allow_shorts, loop.config.max_confirmations_per_cycle)
+                    loop.allow_shorts, loop.config.max_confirmations_per_cycle, ENTRY_ATTEMPTS_PER_CYCLE)
         logger.info("[daily_reviews_ready] strategy=%s epoch=%s new_completed=%s historical_carried=%s",
                     daily["strategy"],
                     daily["started_at"], len(performance_store.data["trades"]) - daily["trade_offset"],

@@ -98,7 +98,7 @@ for attempt in {1..30}; do
   logs=$(journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation" |
     sed -nE '/\[(account_ready|account_buying_power|regular_session_mode|fallback_policy|daily_reviews_ready|trade_review_ready|selection_signal_policy)\]/p')
   if [[ $logs == *"[account_ready]"* && $logs == *"[fallback_policy] enabled=True inverse=True starts=0m"* &&
-        $logs == *"scan_until=eligible_pick_or_cutoff; retain_marketable_limits=True"* &&
+        $logs == *"scan_until=eligible_pick_or_cutoff; retain_marketable_limits=True; pages_per_poll=3; stop_chunks=distinct"* &&
         $logs == *"scan starts 30 minutes before the open; CORE LIMIT entries"* &&
         $logs == *"[daily_reviews_ready] strategy=regular-close-v2"* && $logs == *"paused=False"* &&
         $logs == *"[selection_signal_policy] rules=matched-m5-volume-market-strength-v1"* ]] &&

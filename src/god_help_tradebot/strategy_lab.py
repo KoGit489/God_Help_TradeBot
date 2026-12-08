@@ -50,7 +50,7 @@ from .screen import (
 from .webull_history import MAX_M1_KEYS, M1_BUDGET, normalize_symbol
 from .selection_signals import SELECTION_RULES, SelectionArchive
 
-LAB_VERSION = 6
+LAB_VERSION = 7
 ENTRY_RULES = "opening-cohort-single-buffered-limit-next-open-v2"
 STARTING_CASH = 100_000.0
 REPORT_FILE = "strategy-lab.json"
@@ -1252,7 +1252,7 @@ def _evaluate(report: dict[str, Any], days: list[DayPicks], bars_dir: Path, conf
               first_m5: int, log: LabLog, budget: Budget,
               starting_cash: float) -> dict[str, Any]:
     baseline = SCENARIOS[0]
-    report["main"], report["fallback"] = {}, {}
+    report["main"], report["fallback"], report["coverage"] = {}, {}, {}
     by_selection: dict[tuple[float, bool], dict[str, dict[str, Any]]] = {}
     for stress in SCENARIOS:
         key = stress.borrow_denied, stress.recent_only
@@ -1266,10 +1266,18 @@ def _evaluate(report: dict[str, Any], days: list[DayPicks], bars_dir: Path, conf
         counts = by_selection[key]
         report["main"][stress.name] = counts["main"]
         report["fallback"][stress.name] = {"needed_days": counts["fallback_needed"], "all_days": counts["fallback_all"]}
+        # The fallback exists so a trade happens every market day: count the days either tier had a pick.
+        evaluated = len(days) - int(len(days) * .6) if stress.recent_only else len(days)
+        covered = counts["main"]["selected_days"] + counts["fallback_needed"]["selected_days"]
+        report["coverage"][stress.name] = {"days": evaluated, "selected_days": covered,
+                                           "percent": round(100 * covered / evaluated, 1) if evaluated else None}
         if stress in (baseline, scenario):
             log("lab_main", f"{stress.name}: {counts['main']['selected_days']} main opening selections; daily limit fills unknown")
             log("lab_fallback", f"{stress.name}: {counts['fallback_needed']['selected_days']} fallback opening selections when "
                                 f"needed, {counts['fallback_all']['selected_days']} independently; daily limit fills unknown")
+            log("lab_coverage", f"{stress.name}: main or fallback opening pick on {covered}/{evaluated} market days"
+                                + (f" ({report['coverage'][stress.name]['percent']}%)" if evaluated else "")
+                                + "; days without a pick are days the bot would stand down")
     budget.check()
 
     collected = collect_m5_samples(bars_dir, days, first_m5, budget, starting_cash=starting_cash, config=config)

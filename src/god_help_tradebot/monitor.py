@@ -102,6 +102,8 @@ FALLBACK_VOLUME_STEP = 25_000
 FALLBACK_RELATIVE_VOLUME_STEP = 0.25
 # Rejected entries retried within one cycle (for example "not easy to borrow") before waiting a poll.
 ENTRY_ATTEMPTS_PER_CYCLE = 3
+# Duplicate-detail stop rejections retried with a distinct quantity before the emergency exit.
+PROTECTION_DUPLICATE_RETRIES = 3
 
 
 def _subscribe_sandbox_events(api_key: str, api_secret: str, account_id: str, wake: Any) -> None:
@@ -218,6 +220,9 @@ class MonitorLoop:
         self._protection_order_ids: set[int] = set()
         self._protected_symbols: set[str] = set()
         self._protection_warning_day: date | None = None
+        # Duplicate-detail stop rejections per symbol; Webull refuses an exact copy of a working
+        # order, so stop chunks at one price must each carry a distinct quantity.
+        self._protection_duplicates: dict[str, int] = {}
         self._logged_fills: set[int] = set()
         self._entry_fills: dict[str, Decimal] = {}
         # Exit orders in flight per symbol; one at a time, fill-verified, and
@@ -904,8 +909,11 @@ class MonitorLoop:
             return False
         covered = sum(order.quantity - order.filled_quantity for order in orders)
         from .risk import MAX_ORDER_QUANTITY
+        sent = {order.quantity for order in orders}
         while covered < remaining:
             quantity = min(MAX_ORDER_QUANTITY, remaining - covered)
+            while quantity > 1 and quantity in sent:
+                quantity -= 1
             client_id = uuid.uuid4().hex
             intent = PaperOrder(0, symbol, side, quantity, OrderType.STOP, stop_price=stop,
                                 client_order_id=client_id, trading_session="CORE", time_in_force="GTC")
@@ -919,6 +927,16 @@ class MonitorLoop:
                     self.performance_store.data["orders"].pop(client_id)
                     self.performance_store.save()
                     summary.events.append(LoopEvent("protection_rejected", symbol, _error_summary(error)))
+                    sent.add(quantity)
+                    attempts = self._protection_duplicates.get(symbol, 0)
+                    if "DUPLICATE" in str(error).upper() and attempts < PROTECTION_DUPLICATE_RETRIES:
+                        # Nothing was placed; the software stop still guards this cycle, so
+                        # retry at once with a quantity no working stop already uses.
+                        self._protection_duplicates[symbol] = attempts + 1
+                        summary.events.append(LoopEvent("protection_retry", symbol,
+                                                        f"duplicate stop details; resubmitting with a distinct quantity "
+                                                        f"(attempt {attempts + 1}/{PROTECTION_DUPLICATE_RETRIES})"))
+                        continue
                     self._request_signal_exit(symbol, position, plan, "protection_failure_exit",
                                               "broker rejected protective stop; aborting allocation", summary)
                     return False
@@ -930,6 +948,7 @@ class MonitorLoop:
                 raise
             self._protection_order_ids.add(order.order_id)
             self._exit_order_ids.add(order.order_id)
+            sent.add(quantity)
             summary.events.append(LoopEvent("protective_stop_submitted", symbol,
                                             f"{side.value} {quantity}; stop={stop}; CORE GTC; acceptance must reconcile"))
             if isinstance(self.broker, WebullSandboxBroker):
@@ -955,6 +974,8 @@ class MonitorLoop:
             self._protection_warning_day = now.date()
             summary.events.append(LoopEvent("protection_session_warning", symbol,
                                             "broker stops trigger only in CORE; extended-hours emergency monitoring still requires this bot"))
+        if covered == remaining:
+            self._protection_duplicates.pop(symbol, None)
         return covered == remaining
 
     @staticmethod
@@ -1440,8 +1461,11 @@ class MonitorLoop:
             snapshots = checked
             self._record(snapshots)
 
+            fallback_offset = self._fallback_quote_offset
             chosen = self._select_candidate(snapshots, summary)
             if chosen is None:
+                if self.config.daily_peak_mode and self._fallback_quote_offset > fallback_offset:
+                    continue  # earlier fallback entry: examine the next page of the pool this poll
                 return
             if self._scan_started_preopen and self._core_session_open():
                 return  # the opening decision needs the regular session's roster
@@ -1869,35 +1893,39 @@ class MonitorLoop:
     ) -> tuple[ProfiledCandidate, bool] | None:
         """Regular-session fallback: the WEAKEST read of the day, traded the opposite way.
 
-        The quality bar is deliberately loose, but a trade is not required: an affordable,
-        tradable quote with some volume and a read in either direction qualifies. A weak
-        bullish read is shorted and a weak bearish read is bought. The live spread cap and
-        the buying-power ceiling are hard limits; the tape is only a tiebreak, never a veto.
+        The quality bar is deliberately loose so a trade happens on as many days as possible:
+        an affordable, tradable quote with some volume and a read in either direction
+        qualifies. A weak bullish read is shorted and a weak bearish read is bought. The base
+        floors, the live base spread cap and the buying-power ceiling are hard limits. Learned
+        tightening is a preference ladder, never a veto: a pick clearing more tightened rungs
+        wins, but a base-eligible pick still trades when nothing better is on offer. The tape
+        is only a tiebreak.
         """
         level = self.performance_store.fallback_tightening_level if self.performance_store is not None else 0
-        min_volume = FALLBACK_MIN_VOLUME + FALLBACK_VOLUME_STEP * level
-        min_relative_volume = FALLBACK_RELATIVE_VOLUME_STEP * level
+        base_cap = self.config.fallback_max_spread_percent
         paradox = self.config.paradox_fallback
-        pool: list[tuple[float, str, MarketSnapshot, str]] = []
+        pool: list[tuple[int, float, str, MarketSnapshot, str]] = []
         for snapshot in snapshots:
             if (
                 not snapshot.symbol.strip()
                 or snapshot.change_percent == 0
                 or not self.config.accepts_price(snapshot.price)
                 or not 0 < snapshot.bid <= snapshot.ask
-                or snapshot.volume < min_volume
-                or snapshot.relative_volume < min_relative_volume
+                or snapshot.volume < FALLBACK_MIN_VOLUME
+                or snapshot.live_quote_available and snapshot.spread_percent > base_cap
             ):
                 continue
+            tier = self._fallback_tier(snapshot, snapshot.spread_percent if snapshot.live_quote_available else None,
+                                      level, base_cap)
             if snapshot.change_percent > 0:
-                pool.append((explosive_score(snapshot, "long"), snapshot.symbol, snapshot, "fallback"))
+                pool.append((tier, explosive_score(snapshot, "long"), snapshot.symbol, snapshot, "fallback"))
             else:
-                pool.append((explosive_score(snapshot, "short"), snapshot.symbol, snapshot, "fallback_loser"))
-        pool.sort(key=lambda item: (item[0], item[1]))
+                pool.append((tier, explosive_score(snapshot, "short"), snapshot.symbol, snapshot, "fallback_loser"))
+        pool.sort(key=lambda item: (-item[0], item[1], item[2]))
         budget = self._selection_budget
-        picks: list[tuple[int, int, float, MarketSnapshot, str]] = []
+        picks: list[tuple[int, int, int, float, MarketSnapshot, str]] = []
         start = self._fallback_quote_offset if self._fallback_quote_offset < len(pool) else 0
-        for index, (score, symbol, snapshot, profile) in enumerate(pool[start:start + FALLBACK_EXAMINE_LIMIT]):
+        for index, (_, score, symbol, snapshot, profile) in enumerate(pool[start:start + FALLBACK_EXAMINE_LIMIT]):
             short = (profile == "fallback") if paradox else (profile == "fallback_loser")
             if short and (not self.allow_shorts or not self._short_entry_open()):
                 continue
@@ -1905,21 +1933,38 @@ class MonitorLoop:
                 continue
             if budget is not None and self._entry_quote is not None and self._entry_quote.ask > budget:
                 continue
+            live_spread = None
+            if self._entry_quote is not None:
+                bid, ask = self._entry_quote.bid, self._entry_quote.ask
+                live_spread = float((ask - bid) / ((ask + bid) / 2) * 100)
+            tier = self._fallback_tier(snapshot, live_spread, level, base_cap)
             rank = self._fallback_tape_rank(symbol, "short" if short else "long")
-            picks.append((rank, index, score, snapshot, profile))
-            if rank == 0:
+            picks.append((-tier, rank, index, score, snapshot, profile))
+            if tier == level and rank == 0:
                 break
         if not picks:
             self._fallback_quote_offset = start + FALLBACK_EXAMINE_LIMIT if start + FALLBACK_EXAMINE_LIMIT < len(pool) else 0
             return None
         self._fallback_quote_offset = 0
-        _, _, score, chosen, profile = min(picks, key=lambda item: (item[0], item[1]))
+        negative_tier, _, _, score, chosen, profile = min(picks, key=lambda item: item[:3])
         read = "bullish" if profile == "fallback" else "bearish"
         summary.events.append(LoopEvent(
             "fallback_entry_candidate", chosen.symbol,
-            f"weakest eligible {read} read (score {score}); inverse execution",
+            f"weakest eligible {read} read (score {score}; quality rung {-negative_tier}/{level}); inverse execution",
         ))
         return ProfiledCandidate(RankedCandidate(chosen, score), profile), True
+
+    @staticmethod
+    def _fallback_tier(snapshot: MarketSnapshot, spread: float | None, level: int, base_cap: float) -> int:
+        """Highest learned-tightening rung (0..level) this pick clears; an unknown spread clears none above 0."""
+        tier = 0
+        for rung in range(1, level + 1):
+            if (snapshot.volume < FALLBACK_MIN_VOLUME + FALLBACK_VOLUME_STEP * rung
+                    or snapshot.relative_volume < FALLBACK_RELATIVE_VOLUME_STEP * rung
+                    or spread is None or spread > max(1.0, base_cap - 0.75 * rung)):
+                break
+            tier = rung
+        return tier
 
     def _fallback_tape_rank(self, symbol: str, direction: str) -> int:
         """Tiebreak only: 0 = the tape agrees with the trade, 1 = flat or unknown, 2 = it runs against the trade."""
@@ -2597,9 +2642,15 @@ class MonitorLoop:
             summary.events.append(self._fallback_entry_event(snapshot.symbol))
 
     def _entry_spread_cap(self, fallback: bool) -> float | None:
-        """The fallback tier tolerates a far wider spread than the main tier (None = the main cap)."""
+        """The fallback tier tolerates a far wider spread than the main tier (None = the main cap).
+
+        In daily mode learned tightening only ranks fallback picks (see `_loose_fallback`), so the
+        base cap stays the hard limit through submission and limit chases.
+        """
         if not fallback:
             return None
+        if self.config.daily_peak_mode:
+            return self.config.fallback_max_spread_percent
         level = self.performance_store.fallback_tightening_level if self.performance_store is not None else 0
         return max(1.0, self.config.fallback_max_spread_percent - 0.75 * level)
 

@@ -128,8 +128,12 @@ New `selection_signal_policy` and `lab_selection_signals` diagnostics are additi
   move in either direction, at least 50,000 shares of volume and a spread under 5%
   qualifies, and the tape only breaks ties. The same broker-held 10% stop protects
   filled shares; otherwise the position leaves in the closing minute. There is no
-  profit target. Gaps can still lose more than 10%. Repeated fallback misses nudge its volume floor, relative-volume
-  floor and spread cap tighter, one persistent level at a time (up to four).
+  profit target. Gaps can still lose more than 10%. Repeated fallback misses raise a
+  persistent quality level (up to four) for volume, relative volume and spread. The level
+  ranks candidates, preferring picks that clear more of it; it never vetoes a pick that
+  clears the base floors above, so learning cannot cost the day's trade. Each poll checks
+  up to three pages of 12 live quotes so the entry comes as early as possible. A trade is
+  still not guaranteed on a day with no eligible quote.
 - **No fixed price band on either tier.** Sub-dollar and above-$20 shares are eligible;
   an older `min_symbol_price` / `max_symbol_price` setting does not restrict this strategy.
   Main ranks by signal quality, not price; fallback still ranks the weakest eligible
@@ -199,10 +203,14 @@ New `selection_signal_policy` and `lab_selection_signals` diagnostics are additi
   standalone Webull `STOP_LOSS` orders, `CORE`, `GTC`, so the broker API handles the
   stop rather than the bot: sell at 90% of the aggregate entry
   average for a long; buy-to-cover at 110% for a short. Tick rounding is toward
-  protection. Orders are capped at 199,999 shares each. Partial fills and
+  protection. Orders are capped at 199,999 shares each; larger positions get several
+  stops with distinct share counts (for example 199,999 + 199,998 + 199,997 + 3)
+  because Webull rejects an order identical to a working one ("Duplicate Order").
+  A duplicate rejection is retried with a new count up to three times
+  (`protection_retry`) before the emergency exit. Partial fills and
   changed average prices update coverage; cancel/rearm introduces a protection gap.
   HTTP 200 is not acceptance: broker working status must reconcile before
-  additional allocation/chasing. A rejected stop aborts allocation and requests
+  additional allocation/chasing. Any other rejected stop aborts allocation and requests
   an emergency exit; an unknown submission blocks further writes for reconciliation.
 - **Webull limitation:** stops only trigger during regular hours. The whole trading
   window is regular hours, so an accepted CORE stop keeps working on Webull's servers
@@ -407,7 +415,9 @@ staying flat. The ledger records the handoff date across restarts; it expires ne
 Startup `fallback_policy` reports
 `enabled=True inverse=True starts=0m after the open; broker-held 10% stop, no target;
 closing-minute exit` with the current volume and spread floors and the persistent
-fallback level. Legacy fallback code and historical attribution are retained for
+fallback level (which ranks picks and never vetoes them), ending
+`pages_per_poll=3; stop_chunks=distinct`; the deploy script requires that ending.
+Legacy fallback code and historical attribution are retained for
 direct-library compatibility and recovery.
 
 Full allocation uses current broker buying power without a profit deduction.
@@ -601,8 +611,10 @@ credentials. Each run:
 
 `strategy_lab.log` sits beside `bot.log` (the worker writes it; rotating 1 MB, three
 backups) and records every step in plain words with a tag: `lab_start`, `lab_affordability`,
-`lab_data`, `lab_main`, `lab_fallback`, `lab_recent`, `lab_m5`, `lab_m1`,
-`lab_stress`, `lab_decision` and `lab_limits`. When the archive has too little data
+`lab_data`, `lab_main`, `lab_fallback`, `lab_coverage`, `lab_recent`, `lab_m5`, `lab_m1`,
+`lab_stress`, `lab_decision` and `lab_limits`. `lab_coverage` reports on how many
+market days main or fallback had an affordable opening pick; the gap is the days the
+bot would have stood down. When the archive has too little data
 it says so (`waiting for data`) instead of guessing; an interrupted run is
 logged as a time-budget stop. Same-day launches normally skip archive inventory
 for six hours. A new Eastern day checks page paths, sizes and modification times;

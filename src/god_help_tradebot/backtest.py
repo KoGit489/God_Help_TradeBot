@@ -301,6 +301,16 @@ class _ReplayBroker(PaperBroker):
             raise RuntimeError("OPENAPI_SIM_REJECTION: stops require CORE")
         if trading_session == "NIGHT" and order_type is not OrderType.LIMIT:
             raise RuntimeError("OPENAPI_SIM_REJECTION: overnight orders must be limit orders")
+        details = (symbol.upper(), side, quantity, order_type, self._decimal_or_none(kwargs.get("limit_price")),
+                   self._decimal_or_none(kwargs.get("stop_price")), trading_session,
+                   kwargs.get("time_in_force", "DAY"))
+        if any(order.status is OrderStatus.OPEN and details == (
+            order.symbol, order.side, order.quantity, order.order_type, order.limit_price, order.stop_price,
+            order.trading_session, order.time_in_force,
+        ) for order in self.orders.values()):
+            # Webull refuses a second working order whose details match an existing one exactly.
+            raise RuntimeError("OPENAPI_SIM_REJECTION: Duplicate Order. You already have an existing order "
+                               "with the exact same order details.")
         order = super().submit_order(symbol, side, quantity, order_type, trading_session=trading_session, **kwargs)
         if order.time_in_force == "GTC":
             return order

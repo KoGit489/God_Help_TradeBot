@@ -20,7 +20,7 @@ from .schedule import EASTERN, order_window_open
 BOUNDS = {"max_limit_slippage_percent": (0.1, 0.5), "entry_chase_polls": (1, 4), "exit_chase_polls": (1, 4)}
 LAB_FINDINGS_VERSION = 3
 MINIMUMS = {"training": 100, "validation": 50, "holdout": 30, "shadow": 30}
-EXECUTION_RULES = "regular-close-v2-fresh-fallback-marketable-limit-v11"
+EXECUTION_RULES = "regular-close-v2-fresh-fallback-marketable-limit-distinct-stops-v12"
 # Every promotion must survive each scenario, including thin books while entries are open.
 STRESS_SCENARIOS = (
     ExecutionStress(spread_multiplier=2, slippage_bps=10),

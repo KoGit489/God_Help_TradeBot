@@ -553,6 +553,8 @@ def test_daily_startup_announces_the_regular_session_policy_and_opens_the_review
             "the closing minute (holidays and early closes come from the exchange calendar)") in caplog.text
     assert "BOTH tiers have a broker-held CORE 10% stop, no profit target, and a closing-minute exit" in caplog.text
     assert "[fallback_policy] enabled=True inverse=True starts=0m after the open; broker-held 10% stop, no target; closing-minute exit;" in caplog.text
+    # deploy-vps.sh refuses a deploy whose startup log lacks this exact ending.
+    assert "scan_until=eligible_pick_or_cutoff; retain_marketable_limits=True; pages_per_poll=3; stop_chunks=distinct" in caplog.text
     assert "[daily_reviews_ready] strategy=regular-close-v2 " in caplog.text and "historical_carried=0" in caplog.text
     assert "[review_logs] win_rate.log, top_mover.log, top3_mover.log" in caplog.text
     assert "[account_buying_power] sandbox: startup buying power $5000.00 " in caplog.text
