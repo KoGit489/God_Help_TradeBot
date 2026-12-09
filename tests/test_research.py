@@ -1,8 +1,11 @@
+import copy
+import json
 from dataclasses import asdict, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
+import recorded_days as rd
 
 from god_help_tradebot import BotConfig
 from god_help_tradebot.config import STRATEGY_EPOCH, regular_session_strategy
@@ -10,6 +13,7 @@ from god_help_tradebot.backtest import ExecutionStress, ResearchBroker, run_rese
 from god_help_tradebot.paper import OrderSide, OrderType, Quote, OrderStatus
 from god_help_tradebot.schedule import EASTERN
 from god_help_tradebot.research import BOUNDS, POLICY, EXECUTION_RULES, LAB_FINDINGS_VERSION, STRESS_SCENARIOS, ResearchPipeline, ExecutionController, acceptable, fixed_fingerprint, valid_promotion, write_json, read_json
+from god_help_tradebot.research import RECORDED_GATES, RECORDED_MINIMUMS
 from god_help_tradebot import MonitorLoop, PaperBroker
 from god_help_tradebot.monitor import LoopSummary
 from god_help_tradebot.state import EquityPerformanceStore
@@ -415,6 +419,13 @@ def test_improved_profit_cannot_promote_worse_win_or_timely_exit_rates(regressio
     assert not acceptable(metrics(), {**metrics(110), **regression}, 30)
 
 
+def test_improved_profit_cannot_promote_a_setting_that_fills_fewer_trades():
+    assert acceptable(metrics(trades=100), metrics(110, trades=100), 30)
+    assert acceptable(metrics(trades=100), metrics(110, trades=101), 30)
+    assert not acceptable(metrics(trades=100), metrics(110, trades=99), 30)
+    assert not acceptable(metrics(trades=100), metrics(110, trades=99), 30, improvement=False)
+
+
 def test_all_stress_scenarios_use_the_native_stop_strategy_without_errors(tmp_path):
     results = [run_research_backtest(sample_day(), BotConfig(), tmp_path / str(index), stress, starting_cash=1000)
                for index, stress in enumerate(STRESS_SCENARIOS)]
@@ -659,14 +670,29 @@ def test_restore_rejects_peak_findings_and_reports_an_unreadable_file(tmp_path, 
 
 
 def test_audit_blocks_missing_history_and_never_calls_evaluator(tmp_path):
-    pipeline = ResearchPipeline(tmp_path / "research", tmp_path / "data", evaluator=lambda *args: pytest.fail("must not replay missing data"))
+    pipeline = ResearchPipeline(tmp_path / "research", tmp_path / "data", evaluator=lambda *args, **options: pytest.fail("must not replay missing data"))
     pipeline.initialize(BotConfig())
+    (pipeline.root / "history").mkdir()  # an operator-supplied bundle that is not ready
     result = pipeline.run()
     assert result["status"] == "blocked_data"
+    assert result["tier"] == "recorded" and result["history_bundle"]["status"] == "not_ready"
     assert "five-year trading-day coverage unavailable" in result["audit"]["reasons"]
     assert result["audit"]["feature_export"] == {"status": "deferred_no_timeline"}
     assert result["work"]["replays"] == 0
     assert not (pipeline.root / "promotion.json").exists()
+
+
+def test_without_a_history_bundle_the_recorded_tier_says_what_is_missing(tmp_path):
+    pipeline = ResearchPipeline(tmp_path / "research", tmp_path / "data", evaluator=lambda *args, **options: pytest.fail("must not replay missing data"))
+    pipeline.initialize(BotConfig())
+    result = pipeline.run()
+    assert (result["status"], result["tier"]) == ("blocked_data", "recorded")
+    assert result["history_bundle"] == {"status": "not_supplied"} and "audit" not in result
+    assert "0 of 10 regular-session days" in result["reason"] and "10 more trading days" in result["reason"]
+    assert result["recorded"]["completed_days"] == 0 and result["recorded"]["directions"] == "long_only"
+    assert result["recorded"]["required_eligible_days"] == 10
+    assert result["progress"]["missing"] == 10 and result["work"]["replays"] == 0
+    assert read_json(pipeline.root / "report.json") == result
 
 
 def test_feature_work_tracks_real_replay_window_source_content_and_products(tmp_path):
@@ -675,6 +701,7 @@ def test_feature_work_tracks_real_replay_window_source_content_and_products(tmp_
     pipeline = ResearchPipeline(tmp_path / "research", tmp_path / "data")
     pipeline.initialize(BotConfig())
     root = pipeline.root
+    (root / "history").mkdir()
     now = datetime(2026, 11, 24, 10, tzinfo=EASTERN)
     archive = root / "webull"
     page = archive / "bars" / "TEST-M5" / "1000.json"
@@ -702,8 +729,9 @@ def test_feature_work_tracks_real_replay_window_source_content_and_products(tmp_
     (archive / "reconstructed-features.jsonl").write_text("truncated")
     assert work(later) == {"status": "rebuilt", "rows": 2}
     page.write_text("{broken")
-    with pytest.raises(ValueError):
-        work(later)
+    broken = pipeline.run(later)  # a damaged optional bundle is reported, and the recorded tier carries on
+    assert (broken["tier"], broken["history_bundle"]["status"]) == ("recorded", "error")
+    assert broken["history_bundle"]["error"].endswith("Error") and "audit" not in broken
 
 
 def test_unsupported_grid_reuses_only_error_free_results_on_same_data_and_config(tmp_path, monkeypatch):
@@ -720,6 +748,7 @@ def test_unsupported_grid_reuses_only_error_free_results_on_same_data_and_config
         return {**metrics(), "errors": int(error)}
     pipeline = ResearchPipeline(tmp_path / "research", tmp_path / "data", evaluator=evaluate)
     pipeline.initialize(BotConfig())
+    (pipeline.root / "history").mkdir()
     result = pipeline.run(now)
     assert result["status"] == "no_supported_refinement" and result["work"]["replays"] > 1
     assert result["training_search"]["tested"] > 0 and not result["training_search"]["improved_net_pnl"]
@@ -755,8 +784,9 @@ def test_sequential_pipeline_reaches_shadow_only_after_all_historical_gates(tmp_
         return metrics(110 if config.entry_chase_polls == 1 else 100, trades=1 if len(timeline) == 1 else 100)
     pipeline = ResearchPipeline(tmp_path / "research", tmp_path / "data", evaluator=evaluate)
     pipeline.initialize(BotConfig())
+    (pipeline.root / "history").mkdir()
     result = pipeline.run(now)
-    assert result["status"] == "awaiting_forward_shadow"
+    assert result["status"] == "awaiting_forward_shadow" and result["tier"] == "history"
     assert len(result["walk_forward"]) == 3
     assert len(result["stress"]) == len(STRESS_SCENARIOS) == 5
     assert result["stress"][-1]["scenario"]["entry_spread_multiplier"] == 3
@@ -1455,3 +1485,672 @@ def test_m1_research_bootstraps_off_hours_from_comparable_daily_history(tmp_path
     item = read_json(daily.state_path)["symbols"]["TEST-M1"]
     assert item["end_time"] == int(latest.replace(hour=0).timestamp() * 1000 + 24 * 3600 * 1000 - 1)
     assert item["start_time"] == int((now.astimezone(timezone.utc) - timedelta(days=180)).timestamp() * 1000)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Recorded tier: the bot's own recorder files are the dataset (scripted replays; the real replay has its own tests)
+# ---------------------------------------------------------------------------------------------------------------
+
+WINDOW_TRADES = RECORDED_MINIMUMS["training"] + 3 * RECORDED_MINIMUMS["validation"] + RECORDED_MINIMUMS["holdout"]
+
+
+def day_result(trades, per_trade, **overrides):
+    """One scripted day's replay result: the numbers are the test's, the shape is the real replay's."""
+    result = dict(
+        trades=trades, net_pnl=trades * per_trade, gross_pnl=trades * per_trade, fees=0.0, drawdown=0.01,
+        closed_drawdown=0.01, loss_severity=0.005, win_rate=1.0, wins=trades, on_time_exit_rate=1.0,
+        exit_attempts=trades, on_time_exits=trades, open_exposure=False, errors=0, missing_signals=0,
+        trade_keys=[f"TEST:long:{index}" for index in range(trades)], trade_returns=[per_trade / 100_000] * trades,
+        traded_notional=100_000.0 * trades, order_attempts=6, max_entry_waits=2, max_exit_waits=1,
+        entry_limits={}, fill_events=2 * trades)
+    result.update(overrides)
+    return result
+
+
+def candidate_edge(effect):
+    """Only the candidate under test (entry_chase_polls == 1) differs from the baseline: by effect(day, stress) a trade."""
+    return lambda day, config, stress: effect(day, stress) if config.entry_chase_polls == 1 else 0.0
+
+
+class ScriptedReplay:
+    """Stands in for the real replay of one recorded day: `edge(day, config, stress)` is extra dollars per trade."""
+
+    def __init__(self, edge=None, trades=3, on_call=None, fills=None):
+        self.edge = edge or candidate_edge(lambda day, stress: 100.0)
+        self.trades = trades
+        self.on_call = on_call
+        self.fills = fills
+        self.calls = []
+
+    def __call__(self, steps, config, directory, stress, **options):
+        assert options == {"recorded": True}
+        rows = list(steps)
+        day = rows[0]["time"][:10]
+        self.calls.append((day, config.entry_chase_polls, stress))
+        if self.on_call:
+            self.on_call()
+        return day_result(self.fills(day, config, stress) if self.fills else self.trades, 100.0 + self.edge(day, config, stress))
+
+
+def record_days(directory, days):
+    for day in days:
+        if not (directory / f"{day.isoformat()}.jsonl").exists():
+            rd.write_day(directory, day)
+
+
+def hourly_run(tmp_path, replay, days, *, now=None, **options):
+    """What each hourly worker process does: a fresh pipeline over the days recorded so far."""
+    data = tmp_path / "data"
+    record_days(data, days)
+    pipeline = ResearchPipeline(tmp_path / "research", data, replay, **options)
+    pipeline.initialize(regular_session_strategy(BotConfig()))  # the live bot's configuration, as research main() builds it
+    return pipeline.run(now or rd.after(days[-1]))
+
+
+def test_recorded_tier_waits_for_enough_eligible_days_and_says_how_many_more(tmp_path):
+    days = rd.trading_days(9)
+    replay = ScriptedReplay()
+    result = hourly_run(tmp_path, replay, days)
+    assert (result["status"], result["tier"]) == ("blocked_data", "recorded")
+    assert "9 of 10 regular-session days" in result["reason"] and "about 1 more trading day" in result["reason"]
+    recorded = result["recorded"]
+    assert (recorded["source"], recorded["coverage_mode"], recorded["directions"]) == ("bot-recorder", "recorded", "long_only")
+    assert "shorts cannot be validated" in recorded["directions_note"]
+    assert (recorded["completed_days"], recorded["eligible_days"], recorded["required_eligible_days"]) == (9, 9, 10)
+    assert result["progress"]["stage"] == "collecting_days" and result["progress"]["missing"] == 1
+    assert replay.calls == [] and result["work"]["replays"] == 0
+    assert not (tmp_path / "research" / "promotion.json").exists()
+    assert read_json(tmp_path / "research" / "report.json") == result
+
+
+def test_todays_partial_recorder_file_is_not_a_completed_day(tmp_path):
+    days = rd.trading_days(10)
+    replay = ScriptedReplay()
+    during = hourly_run(tmp_path, replay, days, now=rd.at(days[-1], "11:00:00"))
+    assert during["status"] == "blocked_data" and during["recorded"]["partial_days"] == 1
+    assert during["recorded"]["completed_days"] == during["recorded"]["eligible_days"] == 9
+    assert "9 of 10 regular-session days" in during["reason"] and replay.calls == []
+    done = hourly_run(tmp_path, replay, days)
+    assert done["recorded"]["eligible_days"] == 10 and done["recorded"]["partial_days"] == 0
+    assert done["status"] == "blocked_trades" and len(replay.calls) == 10
+
+
+def test_too_few_baseline_trades_stop_the_experiment_before_any_candidate_is_replayed(tmp_path):
+    days = rd.trading_days(10)
+    replay = ScriptedReplay()
+    result = hourly_run(tmp_path, replay, days)
+    assert result["status"] == "blocked_trades"
+    assert f"a window needs {WINDOW_TRADES} baseline trades" in result["reason"]
+    assert "30 found on 10 verified days" in result["reason"] and "more trading days" in result["reason"]
+    assert (result["progress"]["stage"], result["progress"]["have"], result["progress"]["required"]) == ("baseline_trades", 30, WINDOW_TRADES)
+    assert result["recorded"]["verified_days"] == 10 and result["recorded"]["baseline_trades"] == 30
+    assert {entry_polls for _, entry_polls, _ in replay.calls} == {BotConfig().entry_chase_polls}  # baseline only
+    assert "candidate" not in result and not (tmp_path / "research" / "promotion.json").exists()
+
+
+def test_unchanged_recorded_days_are_never_replayed_twice(tmp_path):
+    days = rd.trading_days(12)
+    replay = ScriptedReplay()
+    first = hourly_run(tmp_path, replay, days)
+    assert first["status"] == "blocked_trades" and first["work"]["replays"] == 12 and first["work"]["cache_hits"] == 0
+    second = hourly_run(tmp_path, replay, days)
+    assert second["status"] == "blocked_trades" and len(replay.calls) == 12
+    assert second["work"]["replays"] == 0 and second["work"]["cache_hits"] == 12
+    assert second["work"]["reuse"] == "cached_replays"
+    rd.write_day(tmp_path / "data", days[3], price=10.5)  # a corrected file is a different day: only it is replayed again
+    third = hourly_run(tmp_path, replay, days)
+    assert third["work"]["replays"] == 1 and third["work"]["cache_hits"] == 11 and len(replay.calls) == 13
+
+
+def test_a_spent_run_budget_stops_replays_and_later_runs_resume_from_the_cache(tmp_path):
+    days = rd.trading_days(12)
+    ticks = [0.0]
+    def spend():
+        ticks[0] += 10.0
+    replay = ScriptedReplay(on_call=spend)
+    results = [hourly_run(tmp_path, replay, days, clock=lambda: ticks[0], budget_seconds=25) for _ in range(4)]
+    assert [result["status"] for result in results] == ["blocked_replay_budget"] * 3 + ["blocked_trades"]
+    assert "run budget" in results[0]["reason"] and results[0]["progress"]["next"] == "continues on the next hourly run"
+    assert [result["work"]["replays"] for result in results] == [3, 3, 3, 3]  # a replay never starts past the deadline
+    assert [result["work"]["cache_hits"] for result in results] == [0, 3, 6, 9]
+    assert len(replay.calls) == 12  # each recorded day was replayed exactly once across all four runs
+
+
+DAYS = rd.trading_days(30)
+INDEX = {day.isoformat(): position for position, day in enumerate(DAYS)}
+LIVE_KNOBS = {key: getattr(BotConfig(), key) for key in BOUNDS}
+
+
+def iso(days):
+    return [day.isoformat() for day in days]
+
+
+def test_a_candidate_passing_every_gate_is_promoted_only_after_the_forward_shadow(tmp_path):
+    replay = ScriptedReplay()
+    selected = hourly_run(tmp_path, replay, DAYS[:22])
+    assert (selected["status"], selected["tier"]) == ("awaiting_forward_shadow", "recorded")
+    assert selected["candidate"]["parameters"] == {**LIVE_KNOBS, "entry_chase_polls": 1}
+    window = selected["window"]
+    assert window["training_days"] == iso(DAYS[:7])
+    assert window["fold_days"] == [iso(DAYS[7:11]), iso(DAYS[11:15]), iso(DAYS[15:19])]
+    assert window["holdout_days"] == iso(DAYS[19:22])
+    assert (window["first_day"], window["last_day"]) == (DAYS[0].isoformat(), DAYS[21].isoformat())
+    assert window["dataset_id"] == f"recorded-{window['fingerprint'][:16]}" and window["prior_holdout_end"] is None
+    assert len(selected["walk_forward"]) == 3 and len(selected["stress"]) == len(STRESS_SCENARIOS)
+    assert selected["shadow"]["paired_trades"] == 0 and "0 of 8 paired trades" in selected["reason"]
+    assert (selected["progress"]["stage"], selected["progress"]["required"]) == ("forward_shadow", 8)
+    assert not (tmp_path / "research" / "promotion.json").exists()
+    assert selected["tested_through"] == DAYS[21].isoformat()  # the holdout is burned from selection on
+
+    waiting = hourly_run(tmp_path, replay, DAYS[:24])  # two shadow days: 6 paired trades are not enough
+    assert waiting["status"] == "awaiting_forward_shadow" and "6 of 8 paired trades" in waiting["reason"]
+    assert waiting["shadow"]["days"] == iso(DAYS[22:24]) and waiting["work"]["replays"] == 4
+    assert not (tmp_path / "research" / "promotion.json").exists()
+
+    promoted = hourly_run(tmp_path, replay, DAYS[:25])
+    assert promoted["status"] == "promoted" and promoted["window"] == window
+    assert (promoted["work"]["replays"], promoted["work"]["cache_hits"]) == (2, 4)  # only the newest day is new
+    promotion = read_json(tmp_path / "research" / "promotion.json")
+    assert valid_promotion(promotion) and promotion["tier"] == "recorded"
+    assert promotion["parameters"] == {**LIVE_KNOBS, "entry_chase_polls": 1} and promotion["previous"] == LIVE_KNOBS
+    assert promotion["rollback_trades"] == RECORDED_MINIMUMS["shadow"] and promotion["policy"] == POLICY
+    evidence = promotion["evidence"]
+    assert (evidence["audit"]["source"], evidence["audit"]["coverage_mode"]) == ("bot-recorder", "recorded")
+    assert evidence["audit"]["day_hashes"] == window["days"] and evidence["audit"]["directions"] == "long_only"
+    assert evidence["shadow"]["days"] == iso(DAYS[22:25]) and evidence["shadow"]["paired_trades"] == 9
+    assert len(evidence["walk_forward"]) == 3 and len(evidence["stress"]) == len(STRESS_SCENARIOS)
+    assert evidence["significance"]["passed"] and evidence["significance"]["effect_bps"] >= RECORDED_GATES["min_effect_bps"]
+    assert "password" not in json.dumps(promotion).lower() and "account" not in json.dumps(promotion).lower()
+
+
+def test_new_days_extend_the_forward_shadow_without_touching_the_frozen_window(tmp_path):
+    replay = ScriptedReplay()
+    first = hourly_run(tmp_path, replay, DAYS[:22])
+    window, version = first["window"], first["candidate"]["version"]
+    second = hourly_run(tmp_path, replay, DAYS[:23])
+    assert second["status"] == "awaiting_forward_shadow"  # not blocked_dataset_changed
+    assert (second["window"]["fingerprint"], second["candidate"]["version"]) == (window["fingerprint"], version)
+    assert second["shadow"]["days"] == [DAYS[22].isoformat()] and second["shadow"]["paired_trades"] == 3
+    assert second["work"]["replays"] == 2 and second["work"]["cache_hits"] == 0  # baseline and candidate of the new day only
+    assert second["tested_through"] == DAYS[21].isoformat() and second["experiments"] == [window["dataset_id"]]
+    third = hourly_run(tmp_path, replay, DAYS[:23])  # nothing new: nothing replayed
+    assert third["status"] == "awaiting_forward_shadow" and third["work"]["replays"] == 0
+    assert third["shadow"]["paired_trades"] == 3
+
+
+def test_a_frozen_day_that_changes_discards_the_experiment_and_its_holdout_stays_burned(tmp_path):
+    replay = ScriptedReplay()
+    first = hourly_run(tmp_path, replay, DAYS[:22])
+    version = first["candidate"]["version"]
+    rd.write_day(tmp_path / "data", DAYS[20], price=11.0)  # a frozen holdout day is rewritten
+    changed = hourly_run(tmp_path, replay, DAYS[:22])
+    assert changed["status"] == "blocked_dataset_changed" and DAYS[20].isoformat() in changed["reason"]
+    assert "candidate" not in changed and changed["prior_holdout_end"] == DAYS[21].isoformat()
+    assert (tmp_path / "research" / "reports" / f"{version}-dataset-changed.json").is_file()
+    waiting = hourly_run(tmp_path, replay, DAYS[:22])
+    assert waiting["status"] == "blocked_new_holdout" and "0 of 8 baseline trades" in waiting["reason"]
+    assert waiting["progress"]["stage"] == "new_holdout" and waiting["work"]["replays"] == 0
+    fresh = hourly_run(tmp_path, replay, DAYS[:25])
+    assert fresh["status"] == "awaiting_forward_shadow"  # a new experiment, validated on days the old one never saw
+    assert fresh["window"]["holdout_days"] == iso(DAYS[22:25])
+    assert all(day > fresh["window"]["prior_holdout_end"] for day in fresh["window"]["holdout_days"])
+    assert fresh["window"]["fingerprint"] != first["window"]["fingerprint"]
+    assert fresh["experiments"] == [first["window"]["dataset_id"], fresh["window"]["dataset_id"]]
+
+
+def test_a_rejected_experiments_holdout_days_are_never_the_next_holdout(tmp_path):
+    def effect(day, stress):
+        return -1100.0 if stress is not None and STRESS_SCENARIOS.index(stress) == 2 else 100.0
+    replay = ScriptedReplay(candidate_edge(effect))
+    first = hourly_run(tmp_path, replay, DAYS[:22])
+    assert first["status"] == "rejected_stress"
+    calls = len(replay.calls)
+    waiting = hourly_run(tmp_path, replay, DAYS[:22])  # no day after the burned holdout: nothing to validate on
+    assert waiting["status"] == "blocked_new_holdout" and len(replay.calls) == calls
+    assert waiting["prior_holdout_end"] == DAYS[21].isoformat()
+    later = hourly_run(tmp_path, replay, DAYS[:25])
+    assert later["status"] == "rejected_stress"
+    burned = set(first["window"]["holdout_days"])
+    assert burned.isdisjoint(later["window"]["holdout_days"]) and later["window"]["holdout_days"] == iso(DAYS[22:25])
+    archived = read_json(tmp_path / "research" / "reports" / f"{first['candidate']['version']}.json")
+    assert archived["window"]["holdout_days"] == first["window"]["holdout_days"]
+    assert later["experiments"] == [first["window"]["dataset_id"], later["window"]["dataset_id"]]
+
+
+BOOTSTRAP_NOISE = {7: 800, 8: 14, 9: 14, 10: -400, 11: 800, 12: 14, 13: 14, 14: -400, 15: 800, 16: 14, 17: 14, 18: -400,
+                   19: 800, 20: 14, 21: -400}  # every fold and the holdout gain, driven by one lucky day in each
+
+
+@pytest.mark.parametrize("name, effect, status, fragment", [
+    ("fold", lambda day, stress: -1100.0 if INDEX[day] == 12 else 100.0, "rejected_validation", "walk-forward fold 2 of 3 failed"),
+    ("holdout", lambda day, stress: -1100.0 if INDEX[day] == 20 else 100.0, "rejected_holdout", "holdout failed"),
+    ("effect", lambda day, stress: 1.0, "rejected_significance", "effect 0.1 bps (needs 5)"),
+    ("bootstrap", lambda day, stress: BOOTSTRAP_NOISE.get(INDEX[day], 100.0), "rejected_significance", "bootstrap lower bound"),
+    ("stress", lambda day, stress: -1100.0 if stress is not None and STRESS_SCENARIOS.index(stress) == 2 else 100.0,
+     "rejected_stress", "stress scenario 3"),
+])
+def test_every_gate_alone_prevents_a_promotion(tmp_path, name, effect, status, fragment):
+    replay = ScriptedReplay(candidate_edge(effect))
+    result = hourly_run(tmp_path, replay, DAYS[:22])
+    assert result["status"] == status and fragment in result["reason"], result["reason"]
+    assert not (tmp_path / "research" / "promotion.json").exists()
+    assert result["candidate"]["parameters"]["entry_chase_polls"] == 1  # it was selected and then stopped by this gate
+    assert result["tested_through"] == DAYS[21].isoformat()
+    reached = {"fold": (2, False, 0), "holdout": (3, True, 0), "effect": (3, True, 0), "bootstrap": (3, True, 0),
+               "stress": (3, True, 3)}[name]  # (walk-forward folds run, holdout run, stress scenarios run)
+    assert (len(result["walk_forward"]), "holdout" in result, len(result.get("stress", []))) == reached
+    if name == "bootstrap":  # only the bootstrap bound fails: the effect size and the day counts alone would pass
+        evidence = result["significance"]
+        assert evidence["effect_bps"] >= evidence["required_effect_bps"] and evidence["improved_days"] > evidence["worsened_days"]
+        assert evidence["bootstrap"]["lower"] <= 0 < evidence["bootstrap"]["mean"]
+    if name == "effect":
+        assert result["significance"]["bootstrap"]["lower"] > 0  # consistent but too small to matter
+
+
+def test_a_failing_forward_shadow_rejects_the_candidate(tmp_path):
+    replay = ScriptedReplay(candidate_edge(lambda day, stress: -1100.0 if INDEX[day] > 21 else 100.0))
+    assert hourly_run(tmp_path, replay, DAYS[:22])["status"] == "awaiting_forward_shadow"
+    result = hourly_run(tmp_path, replay, DAYS[:25])
+    assert result["status"] == "rejected_shadow" and "forward shadow failed" in result["reason"]
+    assert result["shadow"]["paired_trades"] == 9 and not (tmp_path / "research" / "promotion.json").exists()
+
+
+def test_a_recent_execution_change_delays_a_promotion_until_the_minimum_interval(tmp_path):
+    replay = ScriptedReplay()
+    assert hourly_run(tmp_path, replay, DAYS[:22])["status"] == "awaiting_forward_shadow"
+    write_json(tmp_path / "research" / "rollback.json", {"version": "older-change", "at": rd.at(DAYS[21], "12:00:00").isoformat()})
+    waiting = hourly_run(tmp_path, replay, DAYS[:25])
+    assert waiting["status"] == "blocked_interval" and "3 of 5 recorded days" in waiting["reason"]
+    assert waiting["stage"] == "awaiting_forward_shadow" and waiting["last_change_day"] == DAYS[21].isoformat()
+    assert (waiting["progress"]["stage"], waiting["progress"]["missing"]) == ("interval", 2)
+    assert not (tmp_path / "research" / "promotion.json").exists()
+    ready = hourly_run(tmp_path, replay, DAYS[:27])
+    assert ready["status"] == "promoted"
+    promotion = read_json(tmp_path / "research" / "promotion.json")
+    assert promotion["evidence"]["interval"] == {"days_since_last_change": 5, "required": 5} and valid_promotion(promotion)
+
+
+def test_a_setting_that_fills_fewer_trades_than_the_baseline_is_never_selected(tmp_path):
+    # entry_chase_polls == 1 earns twice as much per trade but misses one entry on the first day: fills outrank profit
+    replay = ScriptedReplay(fills=lambda day, config, stress: 2 if config.entry_chase_polls == 1 and INDEX[day] == 0 else 3)
+    result = hourly_run(tmp_path, replay, DAYS[:22])
+    assert result["status"] == "no_supported_refinement" and "candidate" not in result
+    assert result["training_search"]["improved_net_pnl"] == 1 and result["training_search"]["with_minimum_trades"] > 0
+    assert not (tmp_path / "research" / "promotion.json").exists()
+
+
+def test_without_a_better_setting_nothing_changes_and_unchanged_data_is_not_searched_again(tmp_path):
+    replay = ScriptedReplay(edge=lambda day, config, stress: 0.0)
+    first = hourly_run(tmp_path, replay, DAYS[:22])
+    assert first["status"] == "no_supported_refinement" and "candidate" not in first
+    assert first["training_search"]["tested"] > 0 and first["training_search"]["improved_net_pnl"] == 0
+    assert "none beat the baseline" in first["reason"] and not (tmp_path / "research" / "promotion.json").exists()
+    calls = len(replay.calls)
+    again = hourly_run(tmp_path, replay, DAYS[:22])
+    assert again["status"] == "no_supported_refinement" and len(replay.calls) == calls
+    assert again["work"]["replays"] == 0 and again["work"]["reuse"] == "unchanged_training_no_match"
+    assert "5 more verified days" in again["reason"]
+    later = hourly_run(tmp_path, replay, DAYS[:27])  # five more verified days: worth searching again
+    assert later["status"] == "no_supported_refinement" and later["work"]["replays"] > 0 and len(replay.calls) > calls
+
+
+@pytest.fixture(scope="module")
+def recorded_promotion(tmp_path_factory):
+    """A real recorded-tier promotion: selected over 22 scripted days, then confirmed by the next three."""
+    base = tmp_path_factory.mktemp("recorded-promotion")
+    replay = ScriptedReplay()
+    assert hourly_run(base, replay, DAYS[:22])["status"] == "awaiting_forward_shadow"
+    assert hourly_run(base, replay, DAYS[:25])["status"] == "promoted"
+    return read_json(base / "research" / "promotion.json")
+
+
+def _no_effect(promotion):
+    for part in (*promotion["evidence"]["walk_forward"], promotion["evidence"]["holdout"]):
+        part["candidate"]["by_day"] = copy.deepcopy(part["baseline"]["by_day"])
+
+
+TAMPERS = {
+    "version": lambda p: p.update(version="0" * 16),
+    "out_of_bounds": lambda p: p["parameters"].update(entry_chase_polls=5),
+    "fractional_poll_count": lambda p: p["parameters"].update(entry_chase_polls=1.5),
+    "nothing_changes": lambda p: p.update(parameters=dict(p["previous"])),
+    "missing_fold": lambda p: p["evidence"]["walk_forward"].pop(),
+    "failed_fold": lambda p: p["evidence"]["walk_forward"][1]["candidate"].update(net_pnl=0.0),
+    "failed_holdout": lambda p: p["evidence"]["holdout"]["candidate"].update(net_pnl=-1.0),
+    "fewer_fills_on_the_holdout": lambda p: p["evidence"]["holdout"]["candidate"].update(
+        trades=p["evidence"]["holdout"]["baseline"]["trades"] - 1),
+    "no_effect_size": _no_effect,
+    "missing_stress": lambda p: p["evidence"]["stress"].pop(),
+    "other_stress_scenario": lambda p: p["evidence"]["stress"][0]["scenario"].update(slippage_bps=0),
+    "policy_version": lambda p: p["policy"].update(version=POLICY["version"] + 1),
+    "policy_minimum": lambda p: p["policy"]["recorded"]["minimum_trades"].update(holdout=1),
+    "forged_day_hash": lambda p: p["evidence"]["audit"]["day_hashes"].update({DAYS[0].isoformat(): "forged"}),
+    "shadow_inside_window": lambda p: p["evidence"]["shadow"]["days"].__setitem__(0, p["evidence"]["audit"]["last_day"]),
+    "inflated_pairs": lambda p: p["evidence"]["shadow"].update(paired_trades=p["evidence"]["shadow"]["paired_trades"] + 1),
+    "losing_shadow": lambda p: p["evidence"]["shadow"]["candidate"].update(net_pnl=-1.0),
+    "history_tier": lambda p: p.update(tier="history"),
+    "foreign_source": lambda p: p["evidence"]["audit"].update(source="vendor"),
+    "relabelled_as_history": lambda p: p["evidence"]["audit"].update(tier="history", coverage_mode="five_year", source="vendor"),
+    "rollback_window": lambda p: p.update(rollback_trades=30),
+    "rollback_drawdown": lambda p: p.update(rollback_drawdown=0.5),
+    "interval_policy": lambda p: p["evidence"]["interval"].update(required=1),
+    "recent_change": lambda p: p["evidence"]["interval"].update(days_since_last_change=2),
+}
+
+
+def test_a_pipeline_written_recorded_promotion_is_valid(recorded_promotion):
+    assert valid_promotion(recorded_promotion)
+    assert valid_promotion(json.loads(json.dumps(recorded_promotion)))
+
+
+@pytest.mark.parametrize("name", sorted(TAMPERS))
+def test_a_tampered_recorded_promotion_is_rejected(recorded_promotion, name):
+    promotion = copy.deepcopy(recorded_promotion)
+    TAMPERS[name](promotion)
+    assert promotion != recorded_promotion
+    assert not valid_promotion(promotion)
+
+
+def recorded_controller(tmp_path, promotion):
+    config = regular_session_strategy(BotConfig())
+    ledger = EquityPerformanceStore(tmp_path / "account.json", "account")
+    broker = PaperBroker(1000)
+    loop = MonitorLoop(broker, config, performance_store=ledger)
+    root = tmp_path / "research"
+    write_json(root / "policy.json", POLICY)
+    write_json(root / "promotion.json", promotion)
+    return loop, ledger, broker, ExecutionController(root), root
+
+
+def live_trades(count, pnl):
+    return [dict(realized_pnl_usd=str(pnl), entry_quantity=1, exit_quantity=1, entry_notional="100") for _ in range(count)]
+
+
+def test_the_controller_applies_a_recorded_promotion_only_while_flat_and_starts_probation(tmp_path, recorded_promotion):
+    from god_help_tradebot.paper import Position
+
+    loop, ledger, broker, controller, root = recorded_controller(tmp_path, recorded_promotion)
+    broker.positions["OTHER"] = Position(1, Decimal("10"))
+    controller.tick(loop, LoopSummary())
+    assert ledger.data["execution_refinements"]["active"] is None and loop.config.entry_chase_polls == 2
+    broker.positions.clear()
+    summary = LoopSummary()
+    controller.tick(loop, summary)
+    active = ledger.data["execution_refinements"]["active"]
+    assert loop.config.entry_chase_polls == 1 and loop.config.exit_chase_polls == LIVE_KNOBS["exit_chase_polls"]
+    assert active["version"] == recorded_promotion["version"] and active["probation"] is True
+    assert active["rollback_trades"] == RECORDED_MINIMUMS["shadow"] and active["previous"] == LIVE_KNOBS
+    assert active["baseline_drawdown"] == recorded_promotion["rollback_drawdown"]
+    assert any(event.kind == "research_promotion" for event in summary.events)
+
+
+def test_the_controller_skips_a_recorded_promotion_judged_against_other_settings(tmp_path, recorded_promotion):
+    loop, ledger, _, controller, _ = recorded_controller(tmp_path, recorded_promotion)
+    loop._base_config = replace(loop._base_config, exit_chase_polls=3)  # the live settings moved since the experiment
+    loop.config = ledger.effective_config(loop._base_config)
+    controller.tick(loop, LoopSummary())
+    assert ledger.data["execution_refinements"]["active"] is None
+    assert (loop.config.entry_chase_polls, loop.config.exit_chase_polls) == (2, 3)
+
+
+@pytest.mark.parametrize("trades, outcome", [
+    (live_trades(7, -1), "probation"),
+    (live_trades(8, 5), "confirmed"),
+    (live_trades(8, -1), "rolled_back"),
+    (live_trades(3, -3) + live_trades(1, 30) + live_trades(4, 0), "rolled_back"),  # net positive, drawdown beyond the baseline's
+], ids=["too-few-trades", "good", "losing", "drawdown"])
+def test_a_recorded_promotion_is_confirmed_or_rolled_back_after_its_first_live_trades(tmp_path, recorded_promotion, trades, outcome):
+    loop, ledger, _, controller, root = recorded_controller(tmp_path, recorded_promotion)
+    controller.tick(loop, LoopSummary())
+    assert loop.config.entry_chase_polls == 1
+    ledger.data["trades"] = trades
+    controller.tick(loop, LoopSummary())
+    refinements = ledger.data["execution_refinements"]
+    if outcome == "rolled_back":
+        assert loop.config.entry_chase_polls == 2 and refinements["active"] is None
+        assert recorded_promotion["version"] in refinements["rejected"]
+        assert read_json(root / "rollback.json")["version"] == recorded_promotion["version"]
+        controller.tick(loop, LoopSummary())  # the same promotion is never applied again
+        assert loop.config.entry_chase_polls == 2
+    else:
+        assert loop.config.entry_chase_polls == 1 and not (root / "rollback.json").exists()
+        assert bool(refinements["active"].get("confirmed")) is (outcome == "confirmed")
+
+
+def promoted_in(tmp_path):
+    """Hourly runs as on the VPS: the experiment is frozen over 22 days and promoted once three more have been shadowed."""
+    replay = ScriptedReplay()
+    assert hourly_run(tmp_path, replay, DAYS[:22])["status"] == "awaiting_forward_shadow"
+    promoted = hourly_run(tmp_path, replay, DAYS[:25])
+    assert promoted["status"] == "promoted"
+    return replay, promoted
+
+
+def live_settings(tmp_path, **knobs):
+    """The settings the bot reports running: ResearchWorker.tick rewrites active-baseline.json from the live config."""
+    write_json(tmp_path / "research" / "active-baseline.json", asdict(replace(regular_session_strategy(BotConfig()), **knobs)))
+
+
+def test_a_promotion_the_bot_rolled_back_is_reported_and_no_new_change_follows_immediately(tmp_path):
+    replay, promoted = promoted_in(tmp_path)
+    version = promoted["candidate"]["version"]
+    now = rd.after(DAYS[24], 12)
+    write_json(tmp_path / "research" / "rollback.json", {"action": "rollback", "version": version, "at": now.isoformat()})
+    rolled = hourly_run(tmp_path, replay, DAYS[:25], now=now)
+    assert rolled["status"] == "rolled_back" and rolled["rollback"]["version"] == version
+    assert "rolled the promotion back" in rolled["reason"]
+    waiting = hourly_run(tmp_path, replay, DAYS[:25], now=now)
+    assert waiting["status"] == "blocked_interval" and waiting["last_change_day"] == now.date().isoformat()
+    assert "0 of 5 recorded days" in waiting["reason"] and waiting["work"]["replays"] == 0
+    later = hourly_run(tmp_path, replay, DAYS[:30])  # five completed days after the rollback: a new experiment may start
+    assert later["status"] == "awaiting_forward_shadow" and later["candidate"]["version"] != version
+    assert later["window"]["holdout_days"] == iso(DAYS[27:30]) and later["prior_holdout_end"] == DAYS[21].isoformat()
+
+
+def test_a_promotion_the_bot_applied_starts_the_interval_clock_and_the_next_experiment_judges_the_live_settings(tmp_path):
+    replay, promoted = promoted_in(tmp_path)
+    live_settings(tmp_path, entry_chase_polls=1)
+    now = rd.after(DAYS[24], 12)
+    applied = hourly_run(tmp_path, replay, DAYS[:25], now=now)
+    assert applied["status"] == "blocked_interval" and applied["stage"] == "promoted"
+    assert applied["applied_at"] == now.isoformat() and applied["last_change_day"] == now.date().isoformat()
+    assert (tmp_path / "research" / "promotion.json").is_file()
+    later = hourly_run(tmp_path, replay, DAYS[:30])  # nothing beats the new baseline, which already has the candidate's setting
+    assert later["status"] == "no_supported_refinement"
+    assert read_json(tmp_path / "research" / "baseline.json")["entry_chase_polls"] == 1
+    assert later["training_search"]["tested"] > 0 and later["training_search"]["improved_net_pnl"] == 0
+
+
+def test_a_promotion_the_bot_never_applies_is_kept_for_a_while_and_then_withdrawn(tmp_path):
+    replay, promoted = promoted_in(tmp_path)
+    version = promoted["candidate"]["version"]
+    root = tmp_path / "research"
+    pending = hourly_run(tmp_path, replay, DAYS[:25])
+    assert pending["status"] == "blocked_promotion_pending" and "waiting for the bot to apply it" in pending["reason"]
+    assert (root / "promotion.json").is_file() and not (root / "reports" / f"{version}-unapplied-promotion.json").exists()
+    later = hourly_run(tmp_path, replay, DAYS[:30])
+    assert not (root / "promotion.json").exists()
+    assert read_json(root / "reports" / f"{version}-unapplied-promotion.json")["version"] == version
+    assert later["candidate"]["version"] != version  # the research went on with a new experiment
+
+
+def test_a_live_setting_change_during_the_experiment_cancels_it_and_the_next_one_starts_from_the_live_settings(tmp_path):
+    replay = ScriptedReplay()
+    first = hourly_run(tmp_path, replay, DAYS[:22])
+    live_settings(tmp_path, exit_chase_polls=3)  # the operator changed a setting while the forward shadow was running
+    cancelled = hourly_run(tmp_path, replay, DAYS[:25])
+    assert cancelled["status"] == "blocked_baseline_changed" and not (tmp_path / "research" / "promotion.json").exists()
+    assert (tmp_path / "research" / "reports" / f"{first['candidate']['version']}-baseline-changed.json").is_file()
+    assert cancelled["prior_holdout_end"] == DAYS[21].isoformat() and "candidate" not in cancelled
+    fresh = hourly_run(tmp_path, replay, DAYS[:25])
+    assert fresh["status"] == "awaiting_forward_shadow"
+    assert fresh["candidate"]["parameters"] == {**LIVE_KNOBS, "exit_chase_polls": 3, "entry_chase_polls": 1}
+    assert fresh["window"]["holdout_days"] == iso(DAYS[22:25])
+
+
+OLD_POLICY = {"version": 1, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
+              "minimum_trades": {"training": 100, "validation": 50, "holdout": 30, "shadow": 30},
+              "requires_positive_net_pnl": True, "no_worse_drawdown": True, "execution_only": True, "requires_flat_promotion": True}
+
+
+def old_installation(root, **state):
+    """The research directory of a VPS that ran the old pipeline: policy v1 and runs that ended blocked_data."""
+    config = regular_session_strategy(BotConfig())
+    old = {"version": 1, "experiments": [], "execution_rules": "regular-peak-v3-limit-exits-multi-signal-peak-v13",
+           "fixed_fingerprint": "old-fingerprint", "status": "blocked_data",
+           "audit": {"ready": False, "reasons": ["five-year trading-day coverage unavailable"],
+                     "feature_export": {"status": "deferred_no_timeline"}},
+           "work": {"checked_at": "2026-12-01T00:00:00+00:00", "replays": 0, "reuse": None}, **state}
+    write_json(root / "policy.json", OLD_POLICY)
+    write_json(root / "baseline.json", {**asdict(config), "retired_setting": 3})  # a key this version no longer has
+    write_json(root / "active-baseline.json", asdict(config))
+    write_json(root / "state.json", old)
+    write_json(root / "report.json", old)
+    write_json(root / "error.json", {"status": "error", "checked_at": "2026-12-01T00:00:00+00:00", "error": "MemoryError",
+                                     "detail": "", "companion_errors": {}})
+    return old
+
+
+def test_an_installation_from_the_old_rules_is_upgraded_instead_of_blocked_forever(tmp_path):
+    root = tmp_path / "research"
+    old = old_installation(root)
+    stale = {"version": "approved-under-v1", "policy": OLD_POLICY, "parameters": {"entry_chase_polls": 1}}
+    write_json(root / "promotion.json", stale)
+    pipeline = ResearchPipeline(root, tmp_path / "data", evaluator=lambda *args, **options: pytest.fail("no recorded days: nothing to replay"))
+    pipeline.initialize(regular_session_strategy(BotConfig()))
+    assert read_json(root / "policy.json") == POLICY and read_json(root / "reports" / "policy-v1.json") == OLD_POLICY
+    assert not (root / "promotion.json").exists()  # a promotion approved under the old gates can no longer be applied
+    assert read_json(root / "reports" / "promotion-approved-under-v1-old-policy.json") == stale
+    result = pipeline.run(rd.after(DAYS[0]))
+    assert (result["status"], result["tier"]) == ("blocked_data", "recorded") and "0 of 10 regular-session days" in result["reason"]
+    assert result["execution_rules"] == EXECUTION_RULES and "audit" not in result and result["work"]["replays"] == 0
+    assert read_json(root / "reports" / "unselected-previous-rules.json") == old
+    assert not (root / "error.json").exists()  # the old crash report no longer describes the pipeline
+    assert read_json(root / "report.json") == result
+
+
+def test_an_old_installation_goes_on_to_a_real_experiment_and_keeps_its_burned_holdout(tmp_path):
+    root = tmp_path / "research"
+    old_installation(root, candidate={"version": "old-candidate"}, stage="rejected_holdout", tested_through="2026-11-27",
+                     experiments=["old-dataset"])
+    replay = ScriptedReplay()
+    result = hourly_run(tmp_path, replay, DAYS[:30])
+    assert result["status"] == "awaiting_forward_shadow" and result["tier"] == "recorded"
+    assert result["prior_holdout_end"] == "2026-11-27" and result["window"]["prior_holdout_end"] == "2026-11-27"
+    assert all(day > "2026-11-27" for day in result["window"]["holdout_days"])
+    assert result["experiments"] == ["old-dataset", result["window"]["dataset_id"]]
+    assert read_json(root / "policy.json") == POLICY and not (root / "error.json").exists()
+    assert read_json(root / "reports" / "old-candidate-previous-rules.json")["candidate"] == {"version": "old-candidate"}
+
+
+def write_policy(root, policy):
+    root.mkdir(parents=True, exist_ok=True)
+    if isinstance(policy, str):
+        (root / "policy.json").write_text(policy, encoding="utf-8")
+    else:
+        write_json(root / "policy.json", policy)
+
+
+@pytest.mark.parametrize("policy", [
+    {**POLICY, "approved": False},
+    {**POLICY, "recorded": {**POLICY["recorded"], "minimum_trades": {**RECORDED_MINIMUMS, "holdout": 1}}},
+    {**POLICY, "version": POLICY["version"] + 1},
+    "{not json",
+], ids=["not-approved", "edited-gate", "newer-version", "unreadable"])
+def test_a_policy_this_pipeline_did_not_write_is_reported_and_never_overwritten(tmp_path, policy):
+    root = tmp_path / "research"
+    write_policy(root, policy)
+    before = (root / "policy.json").read_bytes()
+    pipeline = ResearchPipeline(root, tmp_path / "data")
+    pipeline.initialize(regular_session_strategy(BotConfig()))
+    result = pipeline.run(rd.after(DAYS[0]))
+    assert result["status"] == "blocked_policy" and "do not match" in result["reason"]
+    assert (root / "policy.json").read_bytes() == before and not (root / "reports").exists()
+
+
+def test_a_stale_error_file_is_removed_by_the_next_successful_run_but_not_while_another_worker_runs(tmp_path, monkeypatch):
+    root = tmp_path / "research"
+    pipeline = ResearchPipeline(root, tmp_path / "data")
+    pipeline.initialize(regular_session_strategy(BotConfig()))
+    write_json(root / "error.json", {"status": "error", "error": "MemoryError", "detail": ""})
+    lock = root / ".worker-lock"
+    lock.write_text("1")
+    assert pipeline.run(rd.after(DAYS[0])) == {"status": "worker_already_running"}
+    assert (root / "error.json").is_file() and lock.is_file()  # the other process still owns the directory
+
+    lock.unlink()
+    monkeypatch.setattr(pipeline, "_run", lambda now: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError):
+        pipeline.run(rd.after(DAYS[0]))
+    assert (root / "error.json").is_file() and not lock.exists()  # a crash keeps the report and always releases the lock
+
+    monkeypatch.undo()
+    assert pipeline.run(rd.after(DAYS[0]))["status"] == "blocked_data"
+    assert not (root / "error.json").exists() and not lock.exists()
+
+
+def invoke_main(monkeypatch, capsys, root, data):
+    """Run research.main() as the hourly worker does, with the two companion studies stubbed out."""
+    import os
+    import sys
+
+    import god_help_tradebot.research as research
+    import god_help_tradebot.strategy_lab as lab
+    import god_help_tradebot.topmovers as topmovers
+
+    monkeypatch.setattr(lab, "run_strategy_lab", lambda *args, **options: None)
+    monkeypatch.setattr(topmovers, "run_top_mover_study", lambda *args, **options: {"version": 0, "fingerprint": "study"})
+    if os.name == "posix":
+        import resource
+        monkeypatch.setattr(resource, "setrlimit", lambda *args: None)
+        monkeypatch.setattr(os, "nice", lambda increment: 0)
+    monkeypatch.setattr(sys, "argv", ["research", "--root", str(root), "--data", str(data), "--worker-summary"])
+    research.main()
+    output = capsys.readouterr().out
+    lines = [line for line in output.splitlines() if line.startswith("[execution_research]")]
+    assert len(lines) == 1
+    return json.loads(lines[0].split(" ", 1)[1]), output
+
+
+def test_the_worker_summary_says_where_the_recorded_research_stands_and_reuses_its_cache(tmp_path, monkeypatch, capsys):
+    for name in ("WEBULL_API_SECRET", "WEBULL_API_KEY", "WEBULL_ACCOUNT_ID", "ALPHAVANTAGE_API_KEY"):
+        monkeypatch.setenv(name, "must-not-appear")
+    root, data = tmp_path / "research", tmp_path / "data"
+    days = rd.trading_days(12, before=datetime.now(EASTERN).date())  # completed days whatever today's date is
+    for day in days:
+        rd.write_day(data, day)
+    summary, output = invoke_main(monkeypatch, capsys, root, data)  # the real replay, as on the VPS
+    assert summary["status"] == "blocked_trades" and summary["tier"] == "recorded"
+    recorded = summary["recorded"]
+    assert (recorded["completed_days"], recorded["eligible_days"], recorded["required_eligible_days"]) == (12, 12, 10)
+    assert recorded["directions"] == "long_only" and summary["history_bundle"] == {"status": "not_supplied"}
+    assert summary["progress"]["stage"] == "baseline_trades" and summary["progress"]["required"] == WINDOW_TRADES
+    assert summary["progress"]["have"] == recorded["baseline_trades"] and summary["progress"]["missing"] > 0
+    assert f"{WINDOW_TRADES} baseline trades" in summary["reason"] and "more trading days" in summary["reason"]
+    assert summary["work"]["replays"] == 12 and summary["work"]["cache_hits"] == 0 and summary["work"]["reuse"] is None
+    assert summary["trading_days"] == 12 and summary["companion_errors"] == {}
+    again, _ = invoke_main(monkeypatch, capsys, root, data)  # the next hourly run over unchanged days replays nothing
+    assert again["status"] == "blocked_trades" and again["work"]["replays"] == 0
+    assert again["work"]["cache_hits"] == 12 and again["work"]["reuse"] == "cached_replays"
+    assert again["recorded"]["baseline_trades"] == recorded["baseline_trades"]
+    saved = "".join(path.read_text(encoding="utf-8", errors="replace") for path in root.rglob("*.json"))
+    assert "must-not-appear" not in saved + output  # no credential or account id reaches the report or the log
+
+
+def test_main_records_a_crash_and_the_next_successful_run_clears_it(tmp_path, monkeypatch, capsys):
+    import god_help_tradebot.research as research
+
+    root, data = tmp_path / "research", tmp_path / "data"
+    run = research.ResearchPipeline.run
+
+    def crash(self, now=None):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(research.ResearchPipeline, "run", crash)
+    with pytest.raises(RuntimeError):
+        invoke_main(monkeypatch, capsys, root, data)
+    assert read_json(root / "error.json")["error"] == "RuntimeError"
+    assert capsys.readouterr().out.startswith('[execution_research] {"status": "error"')
+    monkeypatch.setattr(research.ResearchPipeline, "run", run)
+    summary, _ = invoke_main(monkeypatch, capsys, root, data)
+    assert summary["status"] == "blocked_data" and not (root / "error.json").exists()

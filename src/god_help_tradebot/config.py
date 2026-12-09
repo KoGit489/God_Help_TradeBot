@@ -1,15 +1,23 @@
 from dataclasses import dataclass, replace
 from math import isfinite
 
+from .peak import THRESHOLD_BOUNDS
+
 # Ledger epoch for the regular-session main + fallback strategy. A ledger carrying any other
-# label is archived and its reviews restarted once, so every logger starts from a clean slate.
-STRATEGY_EPOCH = "regular-close-v2"
+# label is archived and its win-rate reviews restarted once, so those loggers start from a clean slate.
+# Top Mover history carries over: it grades the picks, which the exit policy does not change.
+STRATEGY_EPOCH = "regular-peak-v3"
+# Labels still found on recorded trades; Top Mover grading treats them like the current epoch.
+EARLIER_EPOCHS = ("regular-v1", "regular-close-v2")
 REGULAR_SCAN_LEAD_MINUTES = 30
 
-# Bar research is advisory; it cannot publish strategy settings.
-LAB_BOUNDS: dict[str, tuple[float, float]] = {}
+# Exit settings the strategy lab may publish; a value is applied only inside these bounds
+# (see research.lab_parameters). Everything else about the peak exit is fixed or per-tier adaptive.
+LAB_BOUNDS: dict[str, tuple[float, float]] = {"peak_exit_score": (50.0, 80.0), "peak_min_run_percent": (1.0, 5.0)}
 LAB_PARAMETERS = tuple(LAB_BOUNDS)
-LEGACY_PEAK_PARAMETERS = ("peak_reversal_percent", "peak_review_tolerance_percent", "peak_review_range_fraction")
+# Every setting that only shapes exits; selection studies ignore them.
+PEAK_PARAMETERS = ("peak_reversal_percent", "peak_review_tolerance_percent", "peak_review_range_fraction",
+                   "peak_exit_score", "peak_confirm_polls", "peak_min_run_percent", "peak_news_weight")
 
 
 @dataclass(frozen=True)
@@ -82,10 +90,17 @@ class BotConfig:
     native_stop_orders: bool = False
     # Regular-session cap per Eastern market day, main and fallback combined; 0 disables the cap.
     max_trades_per_day: int = 1
-    # Read old saved configurations; these retired settings no longer affect trading or research.
+    # Peak exit (peak.py). reversal_percent scales the retracement signal when no bar data exists;
+    # tolerance and range fraction define how close to the day's extreme an exit must be to score as the peak.
     peak_reversal_percent: float = 1.0
     peak_review_tolerance_percent: float = 1.0
     peak_review_range_fraction: float = 0.20
+    # Score (0-100) a moment must reach, consecutive 5-second polls that must agree, the smallest run from entry
+    # (percent) that arms the detector, and how far news may sway it (0 turns news off, 1.5 is the cap).
+    peak_exit_score: float = 62.0
+    peak_confirm_polls: int = 2
+    peak_min_run_percent: float = 3.0
+    peak_news_weight: float = 1.0
     max_limit_slippage_percent: float = 0.5
     # The pre-open scan starts this many minutes before the 9:30 open; orders wait for the open.
     scan_lead_minutes: int = REGULAR_SCAN_LEAD_MINUTES
@@ -150,6 +165,14 @@ class BotConfig:
             raise ValueError("scan_lead_minutes must be between 0 and 30")
         if not isfinite(self.peak_review_range_fraction) or not 0 <= self.peak_review_range_fraction <= 0.5:
             raise ValueError("peak_review_range_fraction must be between 0 and 0.5")
+        if not isfinite(self.peak_exit_score) or not THRESHOLD_BOUNDS[0] <= self.peak_exit_score <= THRESHOLD_BOUNDS[1]:
+            raise ValueError(f"peak_exit_score must be between {THRESHOLD_BOUNDS[0]:g} and {THRESHOLD_BOUNDS[1]:g}")
+        if type(self.peak_confirm_polls) is not int or not 1 <= self.peak_confirm_polls <= 6:
+            raise ValueError("peak_confirm_polls must be an integer between 1 and 6")
+        if not isfinite(self.peak_min_run_percent) or not 0.3 <= self.peak_min_run_percent <= 10:
+            raise ValueError("peak_min_run_percent must be between 0.3 and 10")
+        if not isfinite(self.peak_news_weight) or not 0 <= self.peak_news_weight <= 1.5:
+            raise ValueError("peak_news_weight must be between 0 and 1.5")
         if not isfinite(self.fallback_max_spread_percent) or self.fallback_max_spread_percent <= 0:
             raise ValueError("fallback_max_spread_percent must be positive")
         if self.study_interval_days < 1:
@@ -163,8 +186,9 @@ def regular_session_strategy(config: BotConfig) -> BotConfig:
 
     Main: 9:00 pre-open scan, limit entries from the 9:30 open. Fallback: when
     main has no pick, trade the weakest eligible read the other way by limit.
-    Both have a broker-held 10% stop, no profit target, and
-    exit one minute before the exchange close (normally 15:59 Eastern).
+    Both have a broker-held 10% stop and no profit target. Each exits by marketable
+    limit at the multi-signal peak (peak.py), or in the closing minute (normally
+    15:59 Eastern) if no peak was called.
     Both tiers ignore the legacy price band and use current
     buying power; quality, not share price, determines ranking. Anything still open
     leaves in the closing minute.

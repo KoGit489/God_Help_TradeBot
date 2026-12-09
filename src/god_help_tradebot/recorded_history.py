@@ -1,0 +1,648 @@
+"""Recorded-data tier: the bot's own recorder files become verified, compact, replayable research days.
+
+A recorder file (data/YYYY-MM-DD.jsonl) holds one JSON object per monitor poll. One live entry attempt writes three
+lines in order: the candidate snapshots with placeholder quotes (T0), the confirmation reports (T1) and the
+executable book of the symbol the bot chose (T2). A replay can only enter when those are a single step, so the
+compactor rebuilds exactly that step; while a position is held the monitor writes one quote-only line per poll.
+Everything a replay cannot use (placeholder quotes, candidates without an executable book, the overnight table)
+is dropped and the minute bars the peak exit needs are pre-aggregated, so a recorded day of ~100 MB compacts to a
+few MB that the replay streams. Bad lines are counted and dropped, never fatal.
+
+The module also holds the pure helpers of the tier: the per-day index, the replay-result cache, window planning,
+result aggregation and the seeded paired bootstrap. It must not import research.py.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import random
+import time
+from collections import Counter
+from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping, Sequence
+
+from .backtest import MinuteTape, _snapshot_from
+from .execution_evidence import fresh, observed_quote, source_time
+from .schedule import EASTERN, get_trading_session, order_window_open
+
+COMPACT_VERSION = 1
+CHAIN_SECONDS = 120.0  # one entry attempt (snapshots -> confirmations -> execution quote) is far shorter
+CAPTURE_BEFORE_OPEN = timedelta(minutes=60)
+CAPTURE_AFTER_CLOSE = timedelta(minutes=5)
+MAX_LINE_BYTES = 4 * 1024 * 1024
+KEEP_CALENDAR_DAYS = 200
+MICROSECOND = timedelta(microseconds=1)
+SNAPSHOT_FIELDS = (
+    "symbol", "price", "change_percent", "volume", "average_volume", "bid", "ask", "day_low", "day_high",
+    "live_quote_available", "overnight_price", "overnight_change_ratio", "overnight_volume", "extended_price",
+    "extended_change_ratio", "extended_volume", "open_price", "previous_close", "gainer_rank", "loser_rank",
+    "same_time_relative_volume", "market_relative_strength", "selection_history_days", "selection_asof",
+    "selection_rules",
+)
+QUOTE_FIELDS = ("symbol", "bid", "ask", "last", "bid_volume", "ask_volume", "asof")
+
+
+def _write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _finite(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _clean_snapshot(raw: Any) -> dict[str, Any] | None:
+    """The recorder's own snapshot fields when `_snapshot_from` accepts them and every number is finite."""
+    if not isinstance(raw, dict):
+        return None
+    row = {key: raw[key] for key in SNAPSHOT_FIELDS if key in raw}
+    if any(isinstance(value, float) and not math.isfinite(value) for value in row.values()):
+        return None
+    if not (_finite(row.get("price")) and row["price"] > 0):
+        return None
+    try:
+        _snapshot_from(row)
+    except Exception:
+        return None
+    return row
+
+
+def _quote_problem(raw: Mapping[str, Any], when: datetime) -> str:
+    """Why a recorded quote row is not an executable book (for the day's drop counters)."""
+    if raw.get("reference_price_basis", "observed_trade") != "observed_trade":
+        return "non_trade_basis"
+    stamp = source_time(raw.get("asof"))
+    if stamp is None:
+        return "quote_without_time"
+    age = (when - stamp).total_seconds()
+    if age < 0:
+        return "future_quote"
+    if age > 30:
+        return "stale_quote"
+    try:
+        bid, ask, last = (Decimal(str(raw.get(key))) for key in ("bid", "ask", "last"))
+    except (InvalidOperation, ValueError):
+        return "bad_quote"
+    if not all(value.is_finite() and value > 0 for value in (bid, ask, last)) or bid > ask:
+        return "bad_quote"
+    return "no_depth"
+
+
+def _merge(target: dict[str, dict[str, Any]], more: Mapping[str, Mapping[str, Any]]) -> None:
+    for symbol, directions in more.items():
+        target.setdefault(symbol, {}).update(directions)
+
+
+class _Group:
+    """One replay step in the making: the lines of a single entry attempt, or a single hold-poll quote."""
+
+    __slots__ = ("start", "time", "snapshots", "quotes", "confirmations")
+
+    def __init__(self, when: datetime, snapshots: list[Any], quotes: list[dict[str, Any]]) -> None:
+        self.start = self.time = when
+        self.snapshots = snapshots
+        self.quotes = quotes
+        self.confirmations: dict[str, dict[str, Any]] = {}
+
+
+class _DayBuilder:
+    def __init__(self, day: date, out: Any) -> None:
+        session = get_trading_session(day)
+        self.day = day
+        self.out = out
+        self.low = None if session is None else session.market_open - CAPTURE_BEFORE_OPEN
+        self.high = None if session is None else session.market_close + CAPTURE_AFTER_CLOSE
+        self.drops: Counter[str] = Counter()
+        self.lines = self.steps = self.quotes = self.bars = self.entry_steps = self.placeholders = 0
+        self.symbols: set[str] = set()
+        self.first: datetime | None = None
+        self.last: datetime | None = None
+        self.previous: datetime | None = None
+        self.last_step: datetime | None = None
+        self.previous_text: bytes | None = None
+        self.group: _Group | None = None
+        self.pending: dict[str, dict[str, Any]] = {}
+        self.tapes: dict[str, MinuteTape] = {}
+        self.emitted: dict[str, int] = {}
+        self.books: dict[tuple[str, str], tuple[str, ...]] = {}
+
+    def drop(self, reason: str) -> None:
+        self.drops[reason] += 1
+
+    def feed(self, chunk: bytes | None) -> None:
+        if chunk is None:
+            self.lines += 1
+            self.drop("oversized")
+            return
+        text = chunk.strip()
+        if not text:
+            return
+        self.lines += 1
+        if text == self.previous_text:
+            self.drop("duplicate")
+            return
+        self.previous_text = text
+        try:
+            row = json.loads(text)
+        except (ValueError, RecursionError):
+            self.drop("unparseable")
+            return
+        if not isinstance(row, dict):
+            self.drop("unparseable")
+            return
+        when = source_time(row.get("time"))
+        if when is None:
+            self.drop("bad_time")
+            return
+        when = when.astimezone(EASTERN)
+        if when.date() != self.day:
+            self.drop("wrong_day")
+            return
+        if self.low is None or not self.low <= when <= self.high:
+            self.drop("outside_session")
+            return
+        if self.previous is not None and when < self.previous:
+            self.drop("out_of_order")
+            return
+        self.previous = when
+        snapshots = row.get("snapshots")
+        quotes = row.get("quotes")
+        confirmations = row.get("confirmations")
+        snapshots = snapshots if isinstance(snapshots, list) else []
+        quotes = [quote for quote in quotes if isinstance(quote, dict)] if isinstance(quotes, list) else []
+        if snapshots:
+            self._start(when, snapshots, quotes)
+        elif quotes:
+            self._quotes(when, quotes)
+        if isinstance(confirmations, dict) and confirmations:
+            self._confirm(when, confirmations)
+        elif not snapshots and not quotes:
+            self.drop("empty")
+
+    def finish(self) -> None:
+        self._close()
+
+    def _tape(self, symbol: str) -> MinuteTape:
+        key = symbol.upper()
+        tape = self.tapes.get(key)
+        if tape is None:
+            tape = self.tapes[key] = MinuteTape()
+        return tape
+
+    def _start(self, when: datetime, snapshots: list[Any], quotes: list[dict[str, Any]]) -> None:
+        self._close()
+        stamp = when.timestamp()
+        for raw in snapshots:
+            if not isinstance(raw, dict):
+                continue
+            symbol, price, volume = raw.get("symbol"), raw.get("price"), raw.get("volume")
+            if isinstance(symbol, str) and symbol.strip() and _finite(price):
+                self._tape(symbol).observe(stamp, float(price), float(volume) if _finite(volume) else None)
+        real = [quote for quote in quotes if quote.get("asof") is not None]  # placeholders carry no timestamp
+        self.placeholders += len(quotes) - len(real)
+        self.group = _Group(when, snapshots, real)
+
+    def _quotes(self, when: datetime, quotes: list[dict[str, Any]]) -> None:
+        stamp = when.timestamp()
+        for raw in quotes:
+            symbol, last = raw.get("symbol"), raw.get("last")
+            if (isinstance(symbol, str) and symbol.strip() and _finite(last)
+                    and raw.get("reference_price_basis", "observed_trade") == "observed_trade"
+                    and fresh(source_time(raw.get("asof")), when, 30)):
+                self._tape(symbol).observe(stamp, float(last))  # hold polls carry no volume: price-only bars
+        group = self.group
+        if group is not None and (when - group.start).total_seconds() <= CHAIN_SECONDS:
+            group.quotes.extend(quotes)  # the execution quote of this entry attempt completes it
+            group.time = when
+            self._close()
+        else:
+            self._close()
+            self.group = _Group(when, [], quotes)
+            self._close()
+
+    def _confirm(self, when: datetime, raw: dict[str, Any]) -> None:
+        clean: dict[str, dict[str, Any]] = {}
+        for symbol, directions in raw.items():
+            if not isinstance(symbol, str) or not symbol.strip() or not isinstance(directions, dict):
+                self.drop("bad_confirmation")
+                continue
+            for direction, report in directions.items():
+                stamp = source_time(report.get("asof")) if isinstance(report, dict) else None
+                if (stamp is None or stamp > when or type(report.get("passed")) is not bool
+                        or type(report.get("signals_present")) is not int or report["signals_present"] < 0
+                        or not _finite(report.get("score")) or not isinstance(direction, str)):
+                    self.drop("bad_confirmation")
+                    continue
+                clean.setdefault(symbol, {})[direction] = report
+        if not clean:
+            return
+        group = self.group
+        if group is not None and (when - group.start).total_seconds() <= CHAIN_SECONDS:
+            _merge(group.confirmations, clean)
+            group.time = when
+        else:
+            _merge(self.pending, clean)
+
+    def _close(self) -> None:
+        group, self.group = self.group, None
+        if group is not None:
+            self._emit(group)
+
+    def _executable(self, raw: dict[str, Any], when: datetime) -> dict[str, Any] | None:
+        try:
+            quote = observed_quote(raw, when)
+        except Exception:
+            quote = None
+        if quote is None:
+            self.drop(_quote_problem(raw, when))
+            return None
+        values = tuple(str(raw.get(name)) for name in ("bid", "ask", "last", "bid_volume", "ask_volume"))
+        if self.books.setdefault((quote.symbol, str(raw.get("asof"))), values) != values:
+            self.drop("conflicting_quote")
+            return None
+        return {name: raw.get(name) for name in QUOTE_FIELDS}
+
+    def _emit(self, group: _Group) -> None:
+        when = group.time
+        if self.last_step is not None and when <= self.last_step:
+            when = self.last_step + MICROSECOND
+        quotes = [kept for raw in group.quotes if (kept := self._executable(raw, when)) is not None]
+        if not quotes:
+            _merge(self.pending, group.confirmations)
+            return
+        symbols = {quote["symbol"] for quote in quotes}
+        rows: list[dict[str, Any]] = []
+        for raw in group.snapshots:
+            symbol = raw.get("symbol") if isinstance(raw, dict) else None
+            if symbol in symbols and all(row["symbol"] != symbol for row in rows):
+                row = _clean_snapshot(raw)
+                if row is None:
+                    self.drop("bad_snapshot")
+                else:
+                    rows.append(row)
+        minute = int(when.timestamp() // 60)
+        bars: list[list[Any]] = []
+        for symbol in sorted(symbols):
+            tape = self.tapes.get(symbol.upper())
+            if tape is None:
+                continue
+            for bar, known in tape.drain(self.emitted.get(symbol, -1), minute):
+                bars.append([symbol, bar.minute, bar.open, bar.high, bar.low, bar.close, bar.volume if known else None])
+                self.emitted[symbol] = bar.minute
+        confirmations = {symbol: dict(directions) for symbol, directions in self.pending.items()}
+        _merge(confirmations, group.confirmations)
+        step: dict[str, Any] = {"time": when.isoformat(), "snapshots": rows, "quotes": quotes, "bars": bars}
+        if confirmations:
+            step["confirmations"] = confirmations
+        try:
+            text = json.dumps(step, separators=(",", ":"), allow_nan=False)
+        except ValueError:
+            self.drop("unserializable")
+            _merge(self.pending, group.confirmations)
+            return
+        self.out.write(text + "\n")
+        self.pending = {}
+        self.last_step = when
+        self.first = self.first or when
+        self.last = when
+        self.steps += 1
+        self.quotes += len(quotes)
+        self.bars += len(bars)
+        self.symbols.update(symbols)
+        if rows and order_window_open(when):
+            self.entry_steps += 1
+
+    def summary(self) -> dict[str, Any]:
+        return {"day": self.day.isoformat(), "lines": self.lines, "steps": self.steps, "quotes": self.quotes,
+                "bars": self.bars, "entry_steps": self.entry_steps, "eligible": self.entry_steps > 0,
+                "symbols": sorted(self.symbols)[:40], "placeholders": self.placeholders,
+                "first": self.first.isoformat() if self.first else None,
+                "last": self.last.isoformat() if self.last else None, "drops": dict(self.drops)}
+
+
+def _lines(handle: BinaryIO, digest: Any) -> Iterator[bytes | None]:
+    """Raw lines (None for one over MAX_LINE_BYTES), hashing every byte read."""
+    while True:
+        chunk = handle.readline(MAX_LINE_BYTES + 1)
+        if not chunk:
+            return
+        digest.update(chunk)
+        if len(chunk) > MAX_LINE_BYTES and not chunk.endswith(b"\n"):
+            while chunk and not chunk.endswith(b"\n"):
+                chunk = handle.readline(1 << 20)
+                digest.update(chunk)
+            yield None
+        else:
+            yield chunk
+
+
+def compact_day(raw: Path, day: date, directory: Path) -> dict[str, Any]:
+    """Stream one completed recorder file into `directory` and describe what was kept (never loads the file whole)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    temporary = directory / f"{day.isoformat()}.compacting"
+    digest = hashlib.sha256()
+    try:
+        with Path(raw).open("rb") as source, temporary.open("w", encoding="utf-8", newline="\n") as out:
+            builder = _DayBuilder(day, out)
+            for chunk in _lines(source, digest):
+                builder.feed(chunk)
+            builder.finish()
+        meta = builder.summary()
+        meta["hash"] = digest.hexdigest()
+        meta["compact"] = f"{day.isoformat()}-{meta['hash'][:12]}-c{COMPACT_VERSION}.jsonl"
+        meta["compact_version"] = COMPACT_VERSION
+        os.replace(temporary, directory / meta["compact"])
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    return meta
+
+
+def read_compact(path: Path) -> Iterator[dict[str, Any]]:
+    with Path(path).open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                yield json.loads(line)
+
+
+class RecordedStore:
+    """Compact per-day copies of the completed recorder files plus an index of what each day contains."""
+
+    def __init__(self, root: Path, live_data: Path) -> None:
+        self.directory = Path(root) / "recorded"
+        self.live_data = Path(live_data)
+        self.index_path = self.directory / "index.json"
+        loaded = _read_json(self.index_path)
+        days = loaded.get("days") if isinstance(loaded, dict) else None
+        self.days_index: dict[str, dict[str, Any]] = {
+            key: value for key, value in (days or {}).items() if isinstance(value, dict) and "compact" in value}
+        self.today: date | None = None
+
+    def _save(self) -> None:
+        _write_json(self.index_path, {"version": COMPACT_VERSION, "days": self.days_index})
+
+    def _current(self, entry: dict[str, Any] | None, stat: os.stat_result) -> bool:
+        return (entry is not None and entry.get("compact_version") == COMPACT_VERSION
+                and entry.get("raw_size") == stat.st_size and entry.get("raw_mtime_ns") == stat.st_mtime_ns
+                and (self.directory / str(entry["compact"])).is_file())
+
+    def refresh(self, today: date, *, deadline: float | None = None, clock: Callable[[], float] = time.monotonic,
+                protect: Iterable[str] = ()) -> dict[str, Any]:
+        """Compact every completed trading day not yet compacted (oldest first) until the deadline."""
+        self.today = today
+        raws: dict[str, Path] = {}
+        if self.live_data.is_dir():
+            for path in self.live_data.glob("*.jsonl"):
+                try:
+                    raws[date.fromisoformat(path.stem).isoformat()] = path
+                except ValueError:
+                    continue
+        pending: list[str] = []
+        compacted = 0
+        partial = [key for key in raws if date.fromisoformat(key) >= today]
+        for key in sorted(raws):
+            day = date.fromisoformat(key)
+            if day >= today or get_trading_session(day) is None:
+                continue
+            stat = raws[key].stat()
+            entry = self.days_index.get(key)
+            if self._current(entry, stat):
+                continue
+            if deadline is not None and clock() >= deadline:
+                pending.append(key)
+                continue
+            meta = compact_day(raws[key], day, self.directory)
+            meta["raw_size"], meta["raw_mtime_ns"] = stat.st_size, stat.st_mtime_ns
+            if entry is not None and entry.get("compact") != meta["compact"]:
+                (self.directory / str(entry["compact"])).unlink(missing_ok=True)
+            self.days_index[key] = meta
+            self._save()
+            compacted += 1
+        self._prune(today, set(protect))
+        completed = self.days()
+        return {"raw_days": len(raws), "completed_days": len(completed), "compacted_now": compacted,
+                "pending_compaction": pending, "partial_days": sorted(partial),
+                "eligible_days": sum(bool(item["eligible"]) for item in completed)}
+
+    def _prune(self, today: date, protect: set[str]) -> None:
+        cutoff = today - timedelta(days=KEEP_CALENDAR_DAYS)
+        changed = False
+        for key in sorted(self.days_index):
+            if date.fromisoformat(key) < cutoff and key not in protect:
+                (self.directory / str(self.days_index.pop(key)["compact"])).unlink(missing_ok=True)
+                changed = True
+        referenced = {str(entry["compact"]) for entry in self.days_index.values()}
+        if self.directory.is_dir():
+            for path in self.directory.glob("*.jsonl"):
+                if path.name not in referenced:
+                    path.unlink(missing_ok=True)
+        if changed:
+            self._save()
+
+    def days(self) -> list[dict[str, Any]]:
+        """Compacted completed days, oldest first; each carries `fingerprint` (the raw file's sha256 prefix)."""
+        found = []
+        for key in sorted(self.days_index):
+            if self.today is not None and date.fromisoformat(key) >= self.today:
+                continue
+            entry = self.days_index[key]
+            if (self.directory / str(entry["compact"])).is_file():
+                found.append({**entry, "fingerprint": str(entry.get("hash", ""))[:16]})
+        return found
+
+    def steps(self, day: str) -> Iterator[dict[str, Any]]:
+        return read_compact(self.directory / str(self.days_index[day]["compact"]))
+
+
+class ReplayCache:
+    """Append-only JSONL of per-day replay results, keyed by everything that determines a replay."""
+
+    def __init__(self, path: Path, tag: str) -> None:
+        self.path = Path(path)
+        self.tag = tag
+        self.items: dict[str, dict[str, Any]] = {}
+        self.dirty = False
+        try:
+            handle = self.path.open("r", encoding="utf-8")
+        except OSError:
+            return
+        with handle:
+            for line in handle:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    self.dirty = True  # a torn final line from an interrupted run
+                    continue
+                if isinstance(entry, dict) and entry.get("v") == tag and isinstance(entry.get("r"), dict):
+                    self.items[str(entry["k"])] = entry
+                else:
+                    self.dirty = True
+
+    @staticmethod
+    def key(*parts: Any) -> str:
+        return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:24]
+
+    def get(self, key: str) -> dict[str, Any] | None:
+        entry = self.items.get(key)
+        return None if entry is None else entry["r"]
+
+    def put(self, key: str, day: str, result: dict[str, Any]) -> None:
+        entry = {"k": key, "day": day, "v": self.tag, "r": result}
+        if self.dirty:
+            self.rewrite(None)
+        self.items[key] = entry
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, separators=(",", ":")) + "\n")
+
+    def rewrite(self, days: set[str] | None) -> None:
+        """Drop results of other rules and, when `days` is given, of days no longer in the store."""
+        if days is not None:
+            self.items = {key: entry for key, entry in self.items.items() if entry["day"] in days}
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_name(self.path.name + ".tmp")
+        temporary.write_text("".join(json.dumps(entry, separators=(",", ":")) + "\n" for entry in self.items.values()),
+                             encoding="utf-8")
+        os.replace(temporary, self.path)
+        self.dirty = False
+
+
+SUM_KEYS = ("trades", "net_pnl", "fees", "gross_pnl", "errors", "missing_signals", "fill_events", "wins",
+            "exit_attempts", "on_time_exits", "traded_notional", "missed_exit_windows", "overnight_trades",
+            "overnight_gross_pnl", "profit_reserve", "order_attempts")
+
+
+def combine_days(items: Sequence[tuple[str, Mapping[str, Any]]]) -> dict[str, Any]:
+    """Aggregate per-day replay results (oldest first) into one result the `acceptable` gate understands."""
+    total: dict[str, Any] = {key: 0 for key in SUM_KEYS}
+    drawdown = severity = 0.0
+    exposed = False
+    equity = peak = 1.0
+    closed = 0.0
+    weighted_rate = weighted_wins = 0.0
+    keys: list[str] = []
+    by_day: dict[str, dict[str, Any]] = {}
+    limits: dict[str, dict[str, int]] = {}
+    for day, result in items:
+        for key in SUM_KEYS:
+            total[key] += result.get(key, 0)
+        trades = result.get("trades", 0)
+        drawdown = max(drawdown, float(result.get("drawdown", 0.0)))
+        severity = max(severity, float(result.get("loss_severity", 0.0)))
+        exposed = exposed or bool(result.get("open_exposure"))
+        weighted_rate += float(result.get("on_time_exit_rate", 0.0)) * trades
+        weighted_wins += float(result.get("win_rate", 0.0)) * trades
+        returns = result.get("trade_returns")
+        if returns is None:
+            closed = max(closed, float(result.get("closed_drawdown", 0.0)))
+        else:
+            for value in returns:
+                equity *= 1 + value
+                peak = max(peak, equity)
+                closed = max(closed, (peak - equity) / peak)
+        keys.extend(f"{day}:{key}" for key in result.get("trade_keys", []))
+        by_day[day] = {"net_pnl": float(result.get("net_pnl", 0.0)), "trades": trades}
+        for tier, counts in result.get("entry_limits", {}).items():
+            into = limits.setdefault(tier, {})
+            for name, count in counts.items():
+                into[name] = into.get(name, 0) + count
+    trades = total["trades"]
+    attempts = total["exit_attempts"]
+    have_attempts = all("exit_attempts" in result for _, result in items)
+    have_wins = all("wins" in result for _, result in items)
+    total.update(
+        drawdown=drawdown, loss_severity=severity, open_exposure=exposed, closed_drawdown=closed,
+        on_time_exit_rate=(total["on_time_exits"] / attempts if attempts else 0.0) if have_attempts
+        else (weighted_rate / trades if trades else 0.0),
+        win_rate=(total["wins"] / trades if trades else 0.0) if have_wins else (weighted_wins / trades if trades else 0.0),
+        trade_keys=keys, by_day=by_day, entry_limits=limits)
+    return total
+
+
+def window_fingerprint(hashes: Mapping[str, str]) -> str:
+    return hashlib.sha256(json.dumps(sorted(hashes.items())).encode()).hexdigest()[:24]
+
+
+def plan_window(days: Sequence[tuple[str, int]], quotas: Mapping[str, int], *, folds: int = 3,
+                after: str | None = None, max_training_days: int = 60) -> dict[str, Any]:
+    """Split verified days (oldest first, as (day, baseline trades)) newest-first into holdout, folds and training.
+
+    The holdout is the newest days holding `quotas["holdout"]` baseline trades and must lie strictly after `after`
+    (the previous experiment's holdout end), each fold takes the next older days holding `quotas["validation"]`
+    trades, and training takes up to `max_training_days` older days that must hold `quotas["training"]` trades.
+    """
+    ordered = list(days)
+    cursor = len(ordered)
+    required = {"holdout": quotas["holdout"], "validation": quotas["validation"], "folds": folds,
+                "training": quotas["training"]}
+    needed = quotas["holdout"] + folds * quotas["validation"] + quotas["training"]
+    available = sum(count for _, count in ordered)
+    plan: dict[str, Any] = {"ok": False, "holdout": [], "folds": [], "training": [], "required": required,
+                            "trades": {"holdout": 0, "folds": [], "training": 0}, "reason": "",
+                            "missing_trades": max(0, needed - available)}
+
+    def take(need: int, floor: str | None) -> tuple[list[str], int]:
+        nonlocal cursor
+        picked: list[str] = []
+        trades = 0
+        while cursor > 0 and trades < need:
+            day, count = ordered[cursor - 1]
+            if floor is not None and day <= floor:
+                break
+            cursor -= 1
+            picked.insert(0, day)
+            trades += count
+        return picked, trades
+
+    holdout, trades = take(quotas["holdout"], after)
+    plan["trades"]["holdout"] = trades
+    if trades < quotas["holdout"]:
+        plan["missing_trades"] = max(plan["missing_trades"], quotas["holdout"] - trades)
+        plan["reason"] = (f"the holdout needs {quotas['holdout']} baseline trades on days after the previous holdout"
+                          f"{f' (ended {after})' if after else ''}; {trades} so far")
+        return plan
+    plan["holdout"] = holdout
+    for index in range(folds):
+        picked, trades = take(quotas["validation"], None)
+        plan["folds"].insert(0, picked)
+        plan["trades"]["folds"].insert(0, trades)
+        if trades < quotas["validation"]:
+            plan["reason"] = (f"walk-forward fold {folds - index} needs {quotas['validation']} baseline trades; "
+                              f"{trades} available")
+            plan["folds"] = []
+            return plan
+    older = ordered[max(0, cursor - max_training_days):cursor]
+    training = [day for day, _ in older]
+    trades = sum(count for _, count in older)
+    plan["trades"]["training"] = trades
+    if trades < quotas["training"]:
+        plan["reason"] = f"training needs {quotas['training']} baseline trades; {trades} available"
+        return plan
+    plan.update(ok=True, training=training, missing_trades=0)
+    return plan
+
+
+def paired_bootstrap(differences: Sequence[float], seed: str, resamples: int = 2000) -> dict[str, Any]:
+    """Deterministic bootstrap of the mean paired difference (resampling whole days) with a 95% interval."""
+    n = len(differences)
+    mean = sum(differences) / n if n else 0.0
+    if not n:
+        return {"n": 0, "mean": 0.0, "lower": 0.0, "upper": 0.0, "resamples": 0}
+    rng = random.Random(int(hashlib.sha256(seed.encode()).hexdigest()[:16], 16))
+    means = sorted(sum(differences[int(rng.random() * n)] for _ in range(n)) / n for _ in range(resamples))
+    return {"n": n, "mean": mean, "lower": means[int(0.025 * resamples)], "upper": means[int(0.975 * resamples) - 1],
+            "resamples": resamples}

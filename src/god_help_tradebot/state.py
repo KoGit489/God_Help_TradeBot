@@ -16,9 +16,10 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from .config import STRATEGY_EPOCH, BotConfig
+from .config import EARLIER_EPOCHS, STRATEGY_EPOCH, BotConfig
 from .monitor import ExitPlan
 from .paper import PaperOrder, Position
+from .peak import SENSITIVITY_LIMIT, PeakParams
 from .schedule import EASTERN, get_trading_session
 
 DEFAULT_STATE_FILE = Path("bot_state.json")
@@ -27,6 +28,33 @@ LIMIT_PAUSE_REASONS = (
     "Four-of-five trade target missed at all tightening limits",
     "Loss refinement reached all tightening limits; manual review required",
 )
+PEAK_TIMINGS = ("peak", "early", "late", "unknown")
+
+
+def peak_allowed_percent(extreme: Decimal, high: Decimal, low: Decimal, tolerance: float, range_fraction: float) -> Decimal:
+    """How far (percent of the extreme) an exit may sit from the post-entry high/low and still count as the peak.
+
+    The wider of a fixed band and a share of the post-entry high-low range. The live grader and the
+    strategy lab both call this, so the lab tunes against exactly the rule the bot is judged by.
+    """
+    return max(Decimal(str(tolerance)), Decimal(str(range_fraction)) * (high - low) / extreme * 100)
+
+
+def _sensitivity_step(results: list[dict[str, Any]]) -> int:
+    """Direction and size of the sensitivity change after a missed batch.
+
+    Misses on the late side (the extreme had passed before we sold) call for earlier exits (+); misses on the
+    early side (price kept going after we left) call for later exits (-). A tie is broken by how much price
+    each side left on the table, and a batch with no timing evidence changes nothing.
+    """
+    late = [result for result in results if not result["win"] and result.get("timing") == "late"]
+    early = [result for result in results if not result["win"] and result.get("timing") == "early"]
+    lean = len(late) - len(early)
+    if lean == 0:
+        gap = (sum((Decimal(str(result.get("distance_percent", "0"))) for result in late), Decimal("0"))
+               - sum((Decimal(str(result.get("distance_percent", "0"))) for result in early), Decimal("0")))
+        return 0 if gap == 0 else 1 if gap > 0 else -1
+    return (2 if abs(lean) >= 3 else 1) * (1 if lean > 0 else -1)
 
 
 class StateStore:
@@ -256,13 +284,17 @@ class EquityPerformanceStore:
                     if not set(daily.get("peak_results", {})) <= eligible_ids:
                         raise ValueError("invalid graded trade IDs")
                     for result in daily.get("peak_results", {}).values():
-                        if not isinstance(result, dict) or type(result.get("win")) is not bool or result.get("strategy") not in ("main", "fallback"):
+                        if (not isinstance(result, dict) or type(result.get("win")) is not bool
+                                or result.get("strategy") not in ("main", "fallback")
+                                or result.get("timing", "unknown") not in PEAK_TIMINGS):
                             raise ValueError("invalid peak result")
                     for strategy in (("main", "fallback") if "peak_results" in daily else ()):
                         history = daily.get(strategy)
                         if not isinstance(history, list) or any(
                             not isinstance(review, dict) or type(review.get("wins")) is not int
                             or not 0 <= review["wins"] <= 5 or review.get("through_trade") != (index + 1) * 5
+                            or type(review.get("sensitivity", 0)) is not int
+                            or abs(review.get("sensitivity", 0)) > SENSITIVITY_LIMIT
                             for index, review in enumerate(history)
                         ):
                             raise ValueError("invalid peak review history")
@@ -291,11 +323,18 @@ class EquityPerformanceStore:
         return order.client_order_id or str(order.order_id)
 
     def start_daily_reviews(self, now: datetime) -> None:
-        """Archive obsolete reviews once, retaining the verified historical HIHO result by reference."""
+        """Archive obsolete reviews once, retaining the verified historical HIHO result by reference.
+
+        A ledger from the previous epoch keeps its Top Mover reviews (they grade the picks, which exits do not
+        change), its HIHO carry and its profit reserve; the win-rate reviews, the gates they tightened and the
+        execution refinement restart, because the exit policy they measured is gone.
+        """
         previous = self.data["daily_reviews"]
         if previous is not None and previous.get("strategy") == STRATEGY_EPOCH:
             return
         old_movers = self.data["top_movers"]
+        keep_movers = (previous is not None and previous.get("strategy") == EARLIER_EPOCHS[-1]
+                       and old_movers is not None)
         carried = []
         if previous is not None and previous.get("strategy") == "regular-v1" and old_movers is not None:
             for trade in reversed(_epoch_trades(self.data["trades"], previous)):
@@ -311,7 +350,8 @@ class EquityPerformanceStore:
             "loss_adaptive": self.data["loss_adaptive"],
             "loss_refinement_history": self.data["loss_refinement_history"],
             "take_profit_sessions": self.data["take_profit_sessions"],
-            "daily_reviews": previous, "top_movers": self.data["top_movers"],
+            "daily_reviews": previous, "top_movers": None if keep_movers else self.data["top_movers"],
+            "top_movers_retained": keep_movers,
             "profit_reserve_usd": self.data["profit_reserve_usd"],
             "execution_refinement": self.data["execution_refinements"]["active"],
             "paused": self.data["paused"], "pause_reason": self.data.get("pause_reason"),
@@ -320,23 +360,29 @@ class EquityPerformanceStore:
             "strategy": STRATEGY_EPOCH,
             "started_at": now.isoformat(), "trade_offset": len(self.data["trades"]),
             "carried_trade_ids": carried,
-            "carry_note": "Historical actual HIHO win and #22 list hit / Top-3 miss; not a replay of the new strategy.",
+            # Peak study: one graded result per trade, and one review list per tier. Each review stores the
+            # tier's peak sensitivity after it, so the adaptation survives restarts and resets only with the epoch.
+            "main": [], "fallback": [], "peak_results": {},
         }
+        if carried:
+            self.data["daily_reviews"]["carry_note"] = (
+                "Historical actual HIHO win and #22 list hit / Top-3 miss; not a replay of the new strategy.")
         self.data["reviews"] = []
         self.data["fallback_reviews"] = []
         self.data["adaptive"] = {}
         # Gate tightening learned under another strategy does not describe this one.
         self.data["loss_adaptive"] = {}
         self.data["loss_refinement_history"] = []
-        self.data["top_movers"] = None
-        if carried:
-            self.data["top_movers"] = {
-                "started_at": now.isoformat(), "trade_offset": len(self.data["trades"]),
-                "carried_trade_ids": carried,
-                "results": {key: dict(old_movers["results"][key]) for key in carried},
-                "list": [], "top3": [], "research_floor": {"list": 0, "top3": 0}, "floor_history": [],
-            }
-        self.data["profit_reserve_usd"] = "0.00"
+        if not keep_movers:
+            self.data["top_movers"] = None
+            if carried:
+                self.data["top_movers"] = {
+                    "started_at": now.isoformat(), "trade_offset": len(self.data["trades"]),
+                    "carried_trade_ids": carried,
+                    "results": {key: dict(old_movers["results"][key]) for key in carried},
+                    "list": [], "top3": [], "research_floor": {"list": 0, "top3": 0}, "floor_history": [],
+                }
+            self.data["profit_reserve_usd"] = "0.00"
         self.data["execution_refinements"]["active"] = None
         self.data["take_profit_sessions"] = {}
         self.data["reviewed_count"] = len(self.data["trades"])
@@ -537,6 +583,146 @@ class EquityPerformanceStore:
         if self.data["daily_reviews"] is not None:
             return min(4, sum(review.get("fallback_miss") is True for review in self.data["reviews"]))
         return min(4, sum(review["wins"] < 4 for review in self.data["fallback_reviews"]))
+
+    # --- Peak study: every daily trade, main and fallback, is graded against the extreme reached after entry ---
+
+    @staticmethod
+    def _is_peak_trade(trade: dict[str, Any]) -> bool:
+        return bool(trade.get("daily_peak"))
+
+    @staticmethod
+    def peak_tier(trade: dict[str, Any]) -> str:
+        return "fallback" if trade.get("fallback") else "main"
+
+    def peak_sensitivity(self, strategy: str) -> int:
+        """Persistent exit sensitivity of a tier: positive exits earlier, negative later, 0 until a review moves it."""
+        daily = self.data["daily_reviews"]
+        history = daily.get(strategy) if daily else None
+        return int(history[-1].get("sensitivity", 0)) if history else 0
+
+    def peak_params(self, strategy: str, config: BotConfig) -> PeakParams:
+        """The detector parameters a tier trades with: the configured (lab-tunable) base plus its learned sensitivity."""
+        return PeakParams(
+            exit_score=config.peak_exit_score, confirm_polls=config.peak_confirm_polls,
+            min_run_percent=config.peak_min_run_percent, reversal_percent=config.peak_reversal_percent,
+            sensitivity=self.peak_sensitivity(strategy), news_weight=config.peak_news_weight,
+        )
+
+    def note_exit_trigger(self, symbol: str, trigger: str, detail: str | None = None) -> None:
+        """Remember why an open trade started exiting (the first reason wins); the peak study reports it."""
+        trade = self.data["active"].get(symbol)
+        if trade is None or "exit_trigger" in trade:
+            return
+        trade["exit_trigger"] = trigger
+        if detail:
+            trade["exit_detail"] = detail[:600]
+        self.save()
+
+    def grade_peak(self, trade: dict[str, Any], now: datetime, high: Decimal, low: Decimal, tolerance: float,
+                   range_fraction: float = 0.0, *, extreme_at: datetime | None = None) -> list[dict[str, Any]]:
+        """Grade one trade's exit price against the extreme reached between entry and the closing minute.
+
+        A win is an exit within `tolerance` percent of the post-entry high (long) or low (short), or within
+        `range_fraction` of the post-entry high-low range of it, whichever band is wider. Only the price counts:
+        a peak call, the closing-minute backstop and a stop all earn a win if they sold (or covered) at the
+        extreme. A miss is labelled "early" (the price kept going after we left) or "late" (the extreme had
+        already passed), which drives the persistent sensitivity.
+        """
+        daily = self.data["daily_reviews"]
+        if daily is None or not self._is_peak_trade(trade) or trade["trade_id"] in daily["peak_results"]:
+            return []
+        opened = datetime.fromisoformat(trade["opened_at"]).astimezone(EASTERN)
+        closed = datetime.fromisoformat(trade.get("last_exit_fill_at", trade["closed_at"])).astimezone(EASTERN)
+        session = get_trading_session(opened.date())
+        if session is None or now.astimezone(EASTERN) < session.market_close:
+            return []
+        if closed.date() != opened.date():
+            return self.record_missed_peak(trade, now, tolerance, "closed_on_a_later_day")
+        if any(not value.is_finite() or value <= 0 for value in (high, low)) or low > high:
+            return []
+        exit_price = Decimal(trade["exit_average_price"])
+        on_time = closed < session.exit_time
+        if on_time and not low <= exit_price <= high:
+            return []
+        short = trade["direction"] == "short"
+        extreme = low if short else high
+        distance = max(Decimal("0"), ((exit_price - low) / low if short else (high - exit_price) / high) * 100)
+        allowed = peak_allowed_percent(extreme, high, low, tolerance, range_fraction)
+        win = distance <= allowed
+        if win:
+            timing = "peak"
+        elif extreme_at is None:
+            timing = "unknown"
+        else:
+            timing = "early" if closed < extreme_at.astimezone(EASTERN) else "late"
+        strategy = self.peak_tier(trade)
+        daily["peak_results"][trade["trade_id"]] = {
+            "strategy": strategy, "win": win, "on_time": on_time, "timing": timing,
+            "high": str(high), "low": str(low), "exit_price": str(exit_price),
+            "distance_percent": str(distance.quantize(Decimal("0.0001"))),
+            "allowed_percent": str(allowed.quantize(Decimal("0.0001"))),
+            "exit_trigger": trade.get("exit_trigger", "unknown"), "exit_detail": trade.get("exit_detail"),
+            "extreme_at": extreme_at.astimezone(EASTERN).isoformat() if extreme_at else None,
+            "exit_at": closed.isoformat(), "graded_at": now.isoformat(),
+        }
+        return self._peak_reviews(strategy, now, tolerance)
+
+    def record_missed_peak(self, trade: dict[str, Any], now: datetime, tolerance: float,
+                           reason: str = "unclosed_at_close") -> list[dict[str, Any]]:
+        """A trade that could not be graded against its own session (still open at the close, or closed on a later
+        day) counts as a miss with unknown timing."""
+        daily = self.data["daily_reviews"]
+        if daily is None or not self._is_peak_trade(trade) or trade["trade_id"] in daily["peak_results"]:
+            return []
+        session = get_trading_session(datetime.fromisoformat(trade["opened_at"]).astimezone(EASTERN).date())
+        if session is None or now.astimezone(EASTERN) < session.market_close:
+            return []
+        if reason == "unclosed_at_close" and trade["exit_quantity"] >= trade["entry_quantity"]:
+            return []
+        trade["peak_window_missed"] = True
+        strategy = self.peak_tier(trade)
+        daily["peak_results"][trade["trade_id"]] = {
+            "strategy": strategy, "win": False, "on_time": False, "timing": "unknown", "reason": reason,
+            "exit_trigger": trade.get("exit_trigger", "unknown"), "graded_at": now.isoformat(),
+        }
+        return self._peak_reviews(strategy, now, tolerance)
+
+    def _peak_reviews(self, strategy: str, now: datetime, tolerance: float) -> list[dict[str, Any]]:
+        daily = self.data["daily_reviews"]
+        reviews = []
+        eligible = sorted(
+            (item for item in self.data["trades"][daily["trade_offset"]:] + list(self.data["active"].values())
+             if self._is_peak_trade(item) and self.peak_tier(item) == strategy),
+            key=lambda item: (item["opened_at"], item["trade_id"]),
+        )
+        start = len(daily[strategy]) * 5
+        while len(eligible) - start >= 5:
+            window = eligible[start:start + 5]
+            if any(item["trade_id"] not in daily["peak_results"] for item in window):
+                break
+            results = [daily["peak_results"][item["trade_id"]] for item in window]
+            wins = sum(result["win"] for result in results)
+            before = self.peak_sensitivity(strategy)
+            after = before
+            if wins < 4:
+                after = max(-SENSITIVITY_LIMIT, min(SENSITIVITY_LIMIT, before + _sensitivity_step(results)))
+            review = {"strategy": strategy, "wins": wins, "trades": 5, "target_wins": 4,
+                      "through_trade": start + 5, "reviewed_at": now.isoformat(),
+                      "tolerance_percent": tolerance, "sensitivity_before": before, "sensitivity": after,
+                      "early": sum(result.get("timing") == "early" for result in results),
+                      "late": sum(result.get("timing") == "late" for result in results),
+                      "at_limit": wins < 4 and abs(after) == SENSITIVITY_LIMIT and after == before,
+                      "misses": [
+                          {"symbol": item["symbol"], "direction": item["direction"],
+                           **{key: result.get(key)
+                              for key in ("timing", "distance_percent", "allowed_percent", "exit_trigger", "reason")}}
+                          for item, result in zip(window, results) if not result["win"]
+                      ]}
+            daily[strategy].append(review)
+            reviews.append(review)
+            start += 5
+        self.save()
+        return reviews
 
     # --- Top Gainer / Top Loser reviews (main strategy only) -----------------------
 

@@ -17,24 +17,32 @@ Timeline input is JSON:
     }
   ]
 }
+
+Research replays (run_research_backtest) also feed the production peak exit: the replay brokers keep one-minute
+bars per symbol and answer `recent_minute_bars(symbol, now)` with completed minutes only. Bars are built from the
+price and cumulative volume of each step, or taken from an optional per-step "bars" list of
+[symbol, minute, open, high, low, close, volume-or-null] rows that the recorded-data compactor precomputes.
 """
 
 from __future__ import annotations
 
 import json
 import math
+from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, time, timedelta
 from decimal import Decimal
+from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 from .config import BotConfig, regular_session_strategy
 from .execution_evidence import align_observations, executable, fresh, observed_borrow, observed_quote, source_time
 from .monitor import LoopSummary, MonitorLoop
 from .paper import OrderSide, OrderStatus, OrderType, PaperOrder, PaperBroker, Position, Quote
+from .peak import PeakBar
 from .screen import MarketSnapshot, ProfiledCandidate
 from .schedule import EASTERN, equity_order_session, extended_close, get_trading_session, order_window_open, trading_period_day
 from .state import EquityPerformanceStore
@@ -263,6 +271,86 @@ class ExecutionStress:
     reject_stops: bool = False
 
 
+VOLUME_WINDOW = 13  # the peak detector's volume read looks at this many recent bars
+
+
+class MinuteTape:
+    """One symbol's completed one-minute bars, built from price and cumulative-day-volume observations.
+
+    A bar's volume is the sum of the cumulative-volume increases seen in its minute, so observations without a
+    volume (quote-only polls) make price-only bars. Minutes with observed volume but no trades are dropped, like
+    the live feed. Only completed minutes are ever returned.
+    """
+
+    __slots__ = ("bars", "known", "_open", "_volume")
+
+    def __init__(self, capacity: int = 480) -> None:
+        self.bars: deque[PeakBar] = deque(maxlen=capacity)
+        self.known: deque[bool] = deque(maxlen=capacity)
+        self._open: list[Any] | None = None  # [minute, open, high, low, close, volume, volume_known]
+        self._volume: float | None = None
+
+    def observe(self, stamp: float, price: float, volume: float | None = None) -> None:
+        if not (math.isfinite(price) and price > 0):
+            return
+        minute = int(stamp // 60)
+        delta = None
+        if volume is not None and math.isfinite(volume) and volume >= 0:
+            if self._volume is not None and volume >= self._volume:
+                delta = volume - self._volume  # a lower cumulative volume is a feed reset: no delta
+            self._volume = volume
+        bar = self._open
+        if bar is not None and minute < bar[0]:
+            return
+        if bar is None or minute > bar[0]:
+            self.settle(minute)
+            bar = self._open = [minute, price, price, price, price, 0.0, False]
+        else:
+            bar[2] = max(bar[2], price)
+            bar[3] = min(bar[3], price)
+            bar[4] = price
+        if delta is not None:
+            bar[5] += delta
+            bar[6] = True
+
+    def settle(self, before: int) -> None:
+        """Complete the open bar once its minute is earlier than minute `before`."""
+        bar = self._open
+        if bar is not None and bar[0] < before:
+            self._open = None
+            if not bar[6] or bar[5] > 0:
+                self.bars.append(PeakBar(bar[0], bar[1], bar[2], bar[3], bar[4], bar[5]))
+                self.known.append(bar[6])
+
+    def add(self, bar: PeakBar, known: bool) -> None:
+        """Append an already completed bar (from a precomputed day); older or repeated minutes are ignored."""
+        if not self.bars or bar.minute > self.bars[-1].minute:
+            self.bars.append(bar)
+            self.known.append(known)
+
+    def drain(self, after: int, before: int) -> list[tuple[PeakBar, bool]]:
+        """Completed bars with after < minute < before, oldest first, with their volume-known flags."""
+        self.settle(before)
+        found: list[tuple[PeakBar, bool]] = []
+        for bar, known in zip(reversed(self.bars), reversed(self.known)):
+            if bar.minute <= after:
+                break
+            if bar.minute < before:
+                found.append((bar, known))
+        found.reverse()
+        return found
+
+    def completed(self, now_minute: int) -> list[PeakBar] | None:
+        self.settle(now_minute)
+        pairs = [(bar, known) for bar, known in zip(self.bars, self.known) if bar.minute < now_minute]
+        if not pairs:
+            return None
+        if all(known for _, known in pairs[-VOLUME_WINDOW:]):
+            return [bar for bar, _ in pairs]
+        # Real and missing volumes must not mix in the detector's volume baseline: fall back to price only.
+        return [replace(bar, volume=0.0) if bar.volume else bar for bar, _ in pairs]
+
+
 class _ReplayBroker(PaperBroker):
     """Paper buying power and DAY order expiry on the simulated exchange clock."""
 
@@ -271,6 +359,7 @@ class _ReplayBroker(PaperBroker):
         self._now: datetime | None = None
         self._expirations: dict[int, datetime] = {}
         self.quote_times: dict[str, datetime] = {}
+        self._tapes: dict[str, MinuteTape] = {}
 
     @property
     def now(self) -> datetime:
@@ -345,6 +434,26 @@ class _ReplayBroker(PaperBroker):
                                 for position in self.positions.values() if position.quantity < 0), Decimal("0"))
         return max(Decimal("0"), self.cash - short_commitment)
 
+    def observe_trade(self, symbol: str, when: datetime, price: float, volume: float | None = None) -> None:
+        """Feed one observed price (and cumulative day volume) into the symbol's minute bars."""
+        key = symbol.upper()
+        tape = self._tapes.get(key)
+        if tape is None:
+            tape = self._tapes[key] = MinuteTape()
+        tape.observe(when.timestamp(), price, volume)
+
+    def load_minute_bar(self, symbol: str, bar: PeakBar, known: bool = True) -> None:
+        key = symbol.upper()
+        tape = self._tapes.get(key)
+        if tape is None:
+            tape = self._tapes[key] = MinuteTape()
+        tape.add(bar, known)
+
+    def recent_minute_bars(self, symbol: str, now: datetime) -> list[PeakBar] | None:
+        """Completed minutes strictly before `now`'s minute, oldest first; None until a minute has completed."""
+        tape = self._tapes.get(symbol.upper())
+        return None if tape is None else tape.completed(int(now.timestamp() // 60))
+
 
 class ResearchBroker(_ReplayBroker):
     def __init__(self, starting_cash: float, stress: ExecutionStress) -> None:
@@ -357,6 +466,7 @@ class ResearchBroker(_ReplayBroker):
         self.order_attempts = 0
         self.fill_events = 0
         self.outage = False
+        self.settling = False  # recorded days end at the last decision quote: see _settle_recorded_end
         self._entry_cutoffs: dict[int, datetime] = {}
         self._submitted_at: dict[int, datetime] = {}
 
@@ -382,7 +492,7 @@ class ResearchBroker(_ReplayBroker):
                 raise RuntimeError("OPENAPI_SIM_REJECTION: instrument not eligible for overnight trading")
         if trading_session != "CORE" and order_type is not OrderType.LIMIT:
             raise RuntimeError("OPENAPI_SIM_REJECTION: outside-hours market order")
-        if self.stress.reject_every and self.order_attempts % self.stress.reject_every == 0:
+        if self.stress.reject_every and self.order_attempts % self.stress.reject_every == 0 and not self.settling:
             raise RuntimeError("OPENAPI_SIM_REJECTION: modeled rejection")
         order = super().submit_order(symbol, side, quantity, order_type, trading_session=trading_session, **kwargs)
         self._submitted_at[order.order_id] = self.now
@@ -422,6 +532,8 @@ class ResearchBroker(_ReplayBroker):
         filled = []
         assert quote.ask_volume is not None and quote.bid_volume is not None
         depth_left = {True: int(quote.ask_volume), False: int(quote.bid_volume)}
+        if self.settling:
+            partial, depth_left = 1.0, {True: 10 ** 12, False: 10 ** 12}
         for order in list(self.orders.values()):
             if order.status is not OrderStatus.OPEN or order.symbol != quote.symbol:
                 continue
@@ -486,15 +598,102 @@ class _RecordedMonitor(MonitorLoop):
             return None
 
 
-def run_research_backtest(timeline: list[dict[str, Any]], config: BotConfig, directory: Path,
-                          stress: ExecutionStress | None = None, *, starting_cash: float = 100000) -> dict[str, Any]:
+def run_research_backtest(timeline: Iterable[dict[str, Any]], config: BotConfig, directory: Path,
+                          stress: ExecutionStress | None = None, *, starting_cash: float = 100000,
+                          recorded: bool = False) -> dict[str, Any]:
+    """Replay the production monitor over observed steps (a list or a lazily read chronological iterable).
+
+    `recorded` selects bot-recorder semantics: no borrow evidence exists so only longs are replayed, the latest
+    confirmation per symbol and direction stays in force until replaced, and an entry order still working when
+    the day's data ends is not exposure.
+    """
     return _run_observed_replay(timeline, regular_session_strategy(config), directory, stress or ExecutionStress(),
-                                starting_cash=starting_cash)
+                                starting_cash=starting_cash, recorded=recorded)
 
 
-def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, directory: Path, stress: ExecutionStress,
+def _chronological(timeline: Iterable[dict[str, Any]]) -> Iterator[tuple[datetime, dict[str, Any]]]:
+    previous = None
+    for step in timeline:
+        when = datetime.fromisoformat(str(step["time"]))
+        if when.tzinfo is None or (previous is not None and when <= previous):
+            raise ValueError("research timeline must be timezone-aware and strictly chronological")
+        previous = when
+        yield when.astimezone(EASTERN), step
+
+
+def _finite_volume(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        return None
+    return float(value)
+
+
+SETTLEMENT_ROUNDS = 4
+SETTLEMENT_STEP = timedelta(milliseconds=250)
+
+
+class _WaitCounter:
+    """Longest run of polls a working limit order rested unfilled (an upper bound on the watchdog's poll counts).
+
+    The chase knobs only act once an order has waited that many polls, so a replay whose orders never waited
+    `min(old, new)` polls cannot differ between the two settings.
+    """
+
+    __slots__ = ("polls", "entry", "exit", "sided")
+
+    def __init__(self, sided: bool) -> None:
+        self.polls: dict[int, int] = {}
+        self.entry = self.exit = 0
+        self.sided = sided  # long-only replays: BUY orders are entries and SELL orders exits
+
+    def observe(self, broker: PaperBroker) -> None:
+        for order in broker.orders.values():
+            if order.status is OrderStatus.OPEN and order.order_type is OrderType.LIMIT:
+                count = self.polls[order.order_id] = self.polls.get(order.order_id, 0) + 1
+                if not self.sided or order.side is OrderSide.BUY:
+                    self.entry = max(self.entry, count)
+                if not self.sided or order.side is OrderSide.SELL:
+                    self.exit = max(self.exit, count)
+
+
+def _settle_recorded_end(loop: MonitorLoop, broker: ResearchBroker, waits: _WaitCounter) -> int:
+    """Settle exits still working when a recorded day's data ends; returns the loop errors seen.
+
+    The recorder stops when the live position is closed, so the quote that triggered the live exit is the
+    day's last quote and the replayed exit has no later quote to fill against. Exit orders working at that
+    point fill once, in full, against that last observed book (limit, slippage and fees still apply, modeled
+    partial fills, rejections and outages do not); a limit that does not cross that book leaves the position open.
+    An exit the monitor holds back after a rejection (its cool-down is longer than any quote left to replay) is
+    released and retried at that book, so a modeled rejection of the day's final exit cannot leave a phantom position.
+    """
+    session = get_trading_session(broker.now.date())
+    errors = 0
+    broker.settling = True
+    broker.outage = False
+    loop.snapshot_provider = lambda: []
+    for symbol, position in broker.positions.items():
+        if position.quantity:
+            loop._exit_blocked.pop(symbol, None)
+            loop._exit_blocked_at.pop(symbol, None)
+            loop._exit_retry.pop(symbol, None)
+    for _ in range(SETTLEMENT_ROUNDS):
+        when = broker.now + SETTLEMENT_STEP
+        held = {symbol for symbol, position in broker.positions.items() if position.quantity}
+        if not held or session is None or when >= session.market_close:
+            break
+        broker.now = when
+        for symbol in held:
+            book = broker.last_quotes.get(symbol)
+            if book is not None:
+                broker.process_quote(replace(book, asof=when))
+        waits.observe(broker)
+        errors += sum(event.kind == "error" for event in loop.run_once().events)
+    broker.settling = False
+    return errors
+
+
+def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, directory: Path, stress: ExecutionStress,
                          *, starting_cash: float, confirmation_override: Callable[[str], Any] | None = None,
-                         allow_shorts: bool | None = None) -> dict[str, Any]:
+                         allow_shorts: bool | None = None, recorded: bool = False) -> dict[str, Any]:
     directory.mkdir(parents=True, exist_ok=True)
     ledger = EquityPerformanceStore(directory / "execution.json", "isolated-research")
     if ledger.data["trades"] or ledger.data["active"] or ledger.data["orders"] or ledger.data["fallback_scan_day"]:
@@ -502,21 +701,19 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
     broker = ResearchBroker(starting_cash, stress)
     entry_limits = {tier: {"submitted": 0, "any_fill": 0, "fully_filled": 0} for tier in ("main", "fallback")}
     limit_tiers: dict[int, str] = {}
-    ordered = []
-    previous = None
-    for step in timeline:
-        when = datetime.fromisoformat(str(step["time"]))
-        if when.tzinfo is None or (previous is not None and when <= previous):
-            raise ValueError("research timeline must be timezone-aware and strictly chronological")
-        ordered.append((when.astimezone(EASTERN), step))
-        previous = when
-    if not ordered:
+    if recorded and allow_shorts is None:
+        allow_shorts = False
+    steps = _chronological(timeline)
+    first = next(steps, None)
+    if first is None:
         return {"trades": 0, "net_pnl": 0.0, "drawdown": 0.0, "loss_severity": 0.0,
                 "open_exposure": False, "errors": 0, "missing_signals": 0, "fill_events": 0, "entry_limits": entry_limits,
                 "closed_drawdown": 0.0, "win_rate": 0.0, "fees": 0.0, "gross_pnl": 0.0, "trade_keys": [],
                 "on_time_exit_rate": 0.0, "missed_exit_windows": 0,
-                "overnight_trades": 0, "overnight_gross_pnl": 0.0, "profit_reserve": 0.0}
-    broker.now = ordered[0][0]
+                "overnight_trades": 0, "overnight_gross_pnl": 0.0, "profit_reserve": 0.0,
+                "wins": 0, "exit_attempts": 0, "on_time_exits": 0, "trade_returns": [], "traded_notional": 0.0,
+                "order_attempts": 0, "max_entry_waits": 0, "max_exit_waits": 0}
+    broker.now = first[0]
     current_signals: dict[str, Any] = {}
     missing = 0
 
@@ -545,10 +742,11 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
     drawdown = Decimal("0")
     intent_times = {}
     errors = 0
-    previous_day = ordered[0][0].date()
+    previous_day = first[0].date()
     income = Decimal("0")
     overnight_known: dict[str, bool] = {}
-    for index, (when, step) in enumerate(ordered):
+    waits = _WaitCounter(sided=recorded)
+    for index, (when, step) in enumerate(chain((first,), steps)):
         broker.now = when
         elapsed_days = (when.date() - previous_day).days
         if elapsed_days > 0:
@@ -557,7 +755,11 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
             broker.cash -= cost
             broker.costs += cost
             previous_day = when.date()
-        current_signals = step.get("confirmations", {})
+        if recorded:
+            for symbol, directions in step.get("confirmations", {}).items():
+                current_signals.setdefault(symbol, {}).update(directions)
+        else:
+            current_signals = step.get("confirmations", {})
         broker.shortable = {symbol for symbol, row in step.get("borrow", {}).items() if observed_borrow(row, when) is True}
         # Eligibility is an instrument attribute: keep it across steps that only carry held-position quotes.
         overnight_known.update({str(symbol).upper(): allowed is True for symbol, allowed in step.get("overnight", {}).items()})
@@ -610,11 +812,21 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
             if (latest := broker.get_latest_quote(quote.symbol)) is not None:
                 quotes.append(latest)
         quote_map = {quote.symbol: quote for quote in quotes}
+        rows = [raw for raw in step.get("snapshots", []) if raw.get("symbol") in quote_map]
+        bars = step.get("bars")
+        if bars is not None:
+            for symbol, minute, bar_open, bar_high, bar_low, bar_close, bar_volume in bars:
+                broker.load_minute_bar(symbol, PeakBar(minute, bar_open, bar_high, bar_low, bar_close,
+                                                       bar_volume or 0.0), bar_volume is not None)
+        else:
+            volumes = {raw["symbol"]: _finite_volume(raw.get("volume")) for raw in rows}
+            for symbol, quote in quote_map.items():
+                broker.observe_trade(symbol, when, float(quote.last), volumes.get(symbol))
         snapshots = [replace(snapshot, bid=float(quote_map[snapshot.symbol].bid), ask=float(quote_map[snapshot.symbol].ask))
-                     for snapshot in (_snapshot_from(raw) for raw in step.get("snapshots", []))
-                     if snapshot.symbol in quote_map and not broker.outage]
+                     for snapshot in map(_snapshot_from, rows) if not broker.outage]
         loop.snapshot_provider = lambda: snapshots
         if not broker.outage:
+            waits.observe(broker)
             poll = loop.run_once()
             for entry in poll.entries:
                 record = ledger.data["orders"][ledger.key(entry)]
@@ -633,6 +845,8 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
         peak_equity = max(peak_equity, equity)
         if peak_equity > 0:
             drawdown = max(drawdown, (peak_equity - equity) / peak_equity)
+    if recorded:
+        errors += _settle_recorded_end(loop, broker, waits)
     for order_id, tier in limit_tiers.items():
         order = broker.orders[order_id]
         counts = entry_limits[tier]
@@ -644,8 +858,10 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
     closed_equity = 1.0
     closed_peak = 1.0
     closed_drawdown = 0.0
+    trade_returns = []
     for trade in ledger.data["trades"]:
         net = float(Decimal(trade["realized_pnl_usd"]) - Decimal(str(stress.fee_per_share)) * (trade["entry_quantity"] + trade["exit_quantity"]))
+        trade_returns.append(net / float(trade["entry_notional"]))
         closed_equity *= 1 + net / float(trade["entry_notional"])
         closed_peak = max(closed_peak, closed_equity)
         closed_drawdown = max(closed_drawdown, (closed_peak - closed_equity) / closed_peak)
@@ -659,12 +875,19 @@ def _run_observed_replay(timeline: list[dict[str, Any]], config: BotConfig, dire
         timely = session is not None and completed_at is not None and datetime.fromisoformat(completed_at) < session.market_close
         on_time += int(timely)
         missed += int(not timely and session is not None and broker.now >= session.market_close)
+    wins = sum(trade["outcome"] == "win" for trade in ledger.data["trades"])
+    # Entry orders still working when a recorded day ends are DAY orders that lapse at the bell, not exposure.
+    exposed = (bool(ledger.data["active"]) or any(position.quantity for position in broker.positions.values())
+               if recorded else bool(ledger.data["active"] or ledger.data["orders"]))
     return {"trades": len(ledger.data["trades"]), "net_pnl": float(gross - broker.costs + income), "drawdown": float(drawdown),
             "on_time_exit_rate": on_time / len(attempts) if attempts else 0.0, "missed_exit_windows": missed,
             "closed_drawdown": closed_drawdown,
             "loss_severity": float(max((-value for value in returns if value < 0), default=Decimal("0"))),
-            "win_rate": sum(trade["outcome"] == "win" for trade in ledger.data["trades"]) / len(returns) if returns else 0.0,
-            "open_exposure": bool(ledger.data["active"] or ledger.data["orders"]),
+            "win_rate": wins / len(returns) if returns else 0.0,
+            "open_exposure": exposed,
+            "wins": wins, "exit_attempts": len(attempts), "on_time_exits": on_time, "trade_returns": trade_returns,
+            "order_attempts": broker.order_attempts, "max_entry_waits": waits.entry, "max_exit_waits": waits.exit,
+            "traded_notional": float(sum((Decimal(trade["entry_notional"]) for trade in ledger.data["trades"]), Decimal("0"))),
             "errors": errors, "missing_signals": missing,
             "fill_events": broker.fill_events, "entry_limits": entry_limits, "fees": float(broker.costs), "gross_pnl": float(gross),
             "overnight_trades": sum(trade.get("overnight_hold") is True for trade in ledger.data["trades"]),

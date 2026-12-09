@@ -454,18 +454,25 @@ def review_log_cleanup():
             review_logger.removeHandler(handler)
 
 
-def test_review_loggers_write_three_files_beside_the_main_log_and_leave_the_lab_log_alone(tmp_path, review_log_cleanup, caplog):
+def test_review_loggers_write_four_files_beside_the_main_log_and_leave_the_lab_log_alone(tmp_path, review_log_cleanup, caplog):
     loggers = runner._review_loggers(tmp_path / "bot.log")
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["top3_mover.log", "top_mover.log", "win_rate.log"]
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "peak_study.log", "top3_mover.log", "top_mover.log", "win_rate.log"]
     summary = runner.LoopSummary(events=[
         LoopEvent("trade_completed", "AAA", "P&L $5.00 [win]"), LoopEvent("main_peak_result", "AAA", "peak=hit"),
         LoopEvent("peak_bar_extremes", "AAA", "validated bar minutes"), LoopEvent("exit_delayed", "AAA", "pending 35s"),
+        LoopEvent("peak_news", "AAA", "cached headlines symbol=3"), LoopEvent("peak_news_wait", "AAA", "1 news source failing"),
         LoopEvent("top_mover_result", "AAA", "hit"), LoopEvent("top3_mover_result", "AAA", "miss"),
         LoopEvent("strategy_lab_report", "account", "lab ran"), LoopEvent("strategy_lab_applied", "account", "applied")])
     runner._log_events(logging.getLogger("test-review-files"), summary, 0, loggers)
     written = {name: (tmp_path / name).read_text(encoding="utf-8") for name in runner.REVIEW_LOGS.values()}
     assert "[trade_completed] AAA: P&L $5.00 [win]" in written["win_rate.log"]
-    assert not (tmp_path / "peak_study.log").exists()
+    assert "main_peak_result" not in written["win_rate.log"]
+    assert "[main_peak_result] AAA: peak=hit" in written["peak_study.log"]
+    assert "[peak_bar_extremes] AAA: validated bar minutes" in written["peak_study.log"]
+    assert "[peak_news] AAA: cached headlines symbol=3" in written["peak_study.log"]
+    assert "[peak_news_wait] AAA: 1 news source failing" in written["peak_study.log"]
+    assert "peak_news" not in written["win_rate.log"]
     assert any(r.levelno == logging.WARNING and r.getMessage() == "[exit_delayed] AAA: pending 35s" for r in caplog.records)
     assert "[top_mover_result] AAA: hit" in written["top_mover.log"]
     assert "[top3_mover_result] AAA: miss" in written["top3_mover.log"]
@@ -551,15 +558,18 @@ def test_daily_startup_announces_the_regular_session_policy_and_opens_the_review
         runner.run_bot(config=config, allow_entries=False, record_data=False, max_polls=0, log_file=tmp_path / "bot.log")
     assert ("[regular_session_mode] sandbox only; the pre-open scan starts 30 minutes before the open; CORE LIMIT entries run from the open until "
             "the closing minute (holidays and early closes come from the exchange calendar)") in caplog.text
-    assert "BOTH tiers have a broker-held CORE 10% stop, no profit target, and a closing-minute exit" in caplog.text
-    assert "[fallback_policy] enabled=True inverse=True starts=0m after the open; broker-held 10% stop, no target; closing-minute exit;" in caplog.text
+    assert ("BOTH tiers have a broker-held CORE 10% stop and no profit target, and exit into the peak (price, volume, momentum, "
+            "order flow and news read together) or in the closing minute (normally 15:59 ET) with a LIMIT order priced through the touch") in caplog.text
+    assert "[fallback_policy] enabled=True inverse=True starts=0m after the open; broker-held 10% stop, no target; peak exit or closing-minute LIMIT exit;" in caplog.text
     # deploy-vps.sh refuses a deploy whose startup log lacks this exact ending.
     assert "scan_until=eligible_pick_or_cutoff; retain_marketable_limits=True; pages_per_poll=3; stop_chunks=distinct" in caplog.text
-    assert "[daily_reviews_ready] strategy=regular-close-v2 " in caplog.text and "historical_carried=0" in caplog.text
-    assert "[review_logs] win_rate.log, top_mover.log, top3_mover.log" in caplog.text
+    assert "[daily_reviews_ready] strategy=regular-peak-v3 " in caplog.text and "historical_carried=0" in caplog.text
+    assert "[peak_study_ready] sensitivity main=+0 fallback=+0; reviews main=0 fallback=0; target=4/5 (persistent); exit_score=62.0 min_run=3.0%" in caplog.text
+    assert "exits are LIMIT orders; the closing minute and the 10% stop are the backstops" in caplog.text
+    assert "[review_logs] win_rate.log, peak_study.log, top_mover.log, top3_mover.log" in caplog.text
     assert "[account_buying_power] sandbox: startup buying power $5000.00 " in caplog.text
-    assert {"win_rate.log", "top_mover.log", "top3_mover.log"} <= {path.name for path in tmp_path.iterdir()}
-    assert not {"peak_study.log", "trade_accuracy.log", "main_peak.log", "fallback_peak.log", "strategy_lab.log"} & {path.name for path in tmp_path.iterdir()}
+    assert {"win_rate.log", "peak_study.log", "top_mover.log", "top3_mover.log"} <= {path.name for path in tmp_path.iterdir()}
+    assert not {"trade_accuracy.log", "main_peak.log", "fallback_peak.log", "strategy_lab.log"} & {path.name for path in tmp_path.iterdir()}
 
 
 def test_runner_gives_the_worker_the_log_directory_and_syncs_lab_findings_every_poll(
@@ -603,3 +613,196 @@ def test_runner_gives_the_worker_the_log_directory_and_syncs_lab_findings_every_
     # one forced adoption at startup, then one per poll; a failing sync never stops the loop
     assert syncs == [(False, True), (True, False), (True, False)]
     assert "[research_wait] ValueError: strategy-lab sync error; account execution continues" in caplog.text
+
+
+def _capture_loops(monkeypatch):
+    from god_help_tradebot import monitor
+
+    loops = []
+
+    class Capturing(monitor.MonitorLoop):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            loops.append(self)
+
+    monkeypatch.setattr(runner, "MonitorLoop", Capturing)
+    return loops
+
+
+def _daily_news_config(**changes):
+    import dataclasses
+    from god_help_tradebot.config import regular_session_strategy
+
+    return dataclasses.replace(regular_session_strategy(BotConfig()), research_enabled=False, **changes)
+
+
+def test_daily_startup_attaches_the_news_service_to_the_loop_and_says_what_it_reads(
+        monkeypatch, tmp_path, caplog, review_log_cleanup):
+    from datetime import datetime
+    from god_help_tradebot.peaknews import PeakNewsService
+    from god_help_tradebot.schedule import EASTERN
+
+    _daily_sandbox(monkeypatch, tmp_path, datetime(2026, 11, 24, 8, 0, tzinfo=EASTERN))
+    monkeypatch.setattr(runner, "_setup_logging", lambda path: logging.getLogger("test-news-startup"))
+    loops = _capture_loops(monkeypatch)
+    with caplog.at_level(logging.INFO):
+        runner.run_bot(config=_daily_news_config(), allow_entries=False, record_data=False, max_polls=0,
+                       log_file=tmp_path / "bot.log")
+    assert isinstance(loops[0].peak_news, PeakNewsService)
+    assert ("[peak_news_ready] Yahoo Finance headlines for the held stock plus Google News on the Fed and rates, inflation and jobs, "
+            "world events, market movers and the stock's sector; weight=1.00; refreshed in the background, never blocks an order; "
+            "news adds up to 12 points toward an exit when it threatens the position and takes up to 6 off when it supports the run, "
+            "only after price, volume or order flow already show strain, and never exits alone") in caplog.text
+
+
+@pytest.mark.parametrize("broken, weight, expected", [
+    (ImportError("no module"), 1.0,
+     "[peak_news_wait] ImportError: news unavailable; the peak read uses price, volume, momentum and order flow only"),
+    (None, 0.0, "[peak_news_ready] disabled (peak_news_weight=0); the peak read uses price, volume, momentum and order flow only"),
+])
+def test_news_that_cannot_start_or_is_switched_off_leaves_startup_and_the_other_evidence_alone(
+        monkeypatch, tmp_path, caplog, review_log_cleanup, broken, weight, expected):
+    from datetime import datetime
+    from god_help_tradebot import peaknews
+    from god_help_tradebot.schedule import EASTERN
+
+    if broken is not None:
+        def unavailable(*args, **kwargs):
+            raise broken
+
+        monkeypatch.setattr(peaknews, "PeakNewsService", unavailable)
+    _daily_sandbox(monkeypatch, tmp_path, datetime(2026, 11, 24, 8, 0, tzinfo=EASTERN))
+    monkeypatch.setattr(runner, "_setup_logging", lambda path: logging.getLogger("test-news-unavailable"))
+    loops = _capture_loops(monkeypatch)
+    with caplog.at_level(logging.INFO):
+        runner.run_bot(config=_daily_news_config(peak_news_weight=weight), allow_entries=False, record_data=False,
+                       max_polls=0, log_file=tmp_path / "bot.log")
+    assert loops[0].peak_news is None
+    assert expected in caplog.text
+    assert "[peak_study_ready]" in caplog.text and "[top_mover_ready]" in caplog.text
+
+
+def test_the_poll_loop_hands_the_held_symbols_to_the_news_status_on_every_poll(
+        monkeypatch, tmp_path, review_log_cleanup):
+    from datetime import datetime
+    from god_help_tradebot.schedule import EASTERN
+
+    seen = []
+
+    class Recorder:
+        def __init__(self, service, emit):
+            seen.append(type(service).__name__)
+
+        def tick(self, held):
+            seen.append(held)
+
+    monkeypatch.setattr(runner, "_NewsStatusLog", Recorder)
+    _daily_sandbox(monkeypatch, tmp_path, datetime(2026, 11, 24, 11, 0, tzinfo=EASTERN))
+    monkeypatch.setattr(runner, "_setup_logging", lambda path: logging.getLogger("test-news-polls"))
+    result = runner.run_bot(config=_daily_news_config(), allow_entries=False, record_data=False, max_polls=2,
+                            log_file=tmp_path / "bot.log")
+    assert result.polls == 2
+    assert seen == ["PeakNewsService", (), ()]
+
+
+class _NewsStatusStub:
+    """The only thing the status reporter asks of the news service."""
+
+    def __init__(self, **status):
+        self.status_value = {"headlines": {"symbol": 8, "macro": 21, "sector": 4},
+                             "refresh_age_s": {"yahoo:AAA": 4.0, "google:fed": 41.4}, "failing": {}, **status}
+        self.calls = 0
+
+    def status(self):
+        self.calls += 1
+        if isinstance(self.status_value, Exception):
+            raise self.status_value
+        return self.status_value
+
+
+def _news_log(service):
+    lines, clock = [], {"now": 1000.0}
+    return runner._NewsStatusLog(service, lambda *line: lines.append(line), lambda: clock["now"]), lines, clock
+
+
+def test_the_news_status_is_reported_after_a_minute_of_holding_then_every_quarter_hour_and_restarts_per_position():
+    log, lines, clock = _news_log(_NewsStatusStub())
+    for second in (0, 30, 59):
+        clock["now"] = 1000.0 + second
+        log.tick(("AAA",))
+    assert lines == []
+    clock["now"] = 1060.0
+    log.tick(("AAA",))
+    healthy = "cached headlines symbol=8 macro=21 sector=4; stalest refresh 41s ago; all sources healthy"
+    assert lines == [(logging.INFO, "peak_news", "AAA", healthy)]
+    clock["now"] = 1060.0 + 899.0
+    log.tick(("AAA",))
+    assert len(lines) == 1
+    clock["now"] = 1060.0 + 900.0
+    log.tick(("AAA",))
+    assert len(lines) == 2
+    log.tick(())  # flat: the next position gets its own first minute
+    clock["now"] = 5000.0
+    log.tick(("BBB",))
+    clock["now"] = 5059.0
+    log.tick(("BBB",))
+    assert len(lines) == 2
+    clock["now"] = 5060.0
+    log.tick(("BBB",))
+    assert lines[-1] == (logging.INFO, "peak_news", "BBB", healthy)
+
+
+def test_a_failing_news_source_is_reported_at_once_and_again_only_when_the_failing_set_changes():
+    service = _NewsStatusStub()
+    log, lines, clock = _news_log(service)
+    log.tick(("AAA",))
+    service.status_value["failing"] = {"google:world": "URLError: <urlopen error timed out>"}
+    clock["now"] = 1010.0  # no waiting for the first minute when something is wrong
+    log.tick(("AAA",))
+    assert lines == [(logging.WARNING, "peak_news_wait", "AAA",
+                      "1 news source failing: google:world (URLError); their headlines are ignored, the peak read continues on the "
+                      "other evidence and each source is retried after a back-off; cached headlines symbol=8 macro=21 sector=4; "
+                      "stalest refresh 41s ago")]
+    clock["now"] = 1020.0
+    log.tick(("AAA",))
+    assert len(lines) == 1
+    service.status_value["failing"]["yahoo:AAA"] = "Timeout: slow"
+    clock["now"] = 1030.0
+    log.tick(("AAA",))
+    assert lines[-1][:2] == (logging.WARNING, "peak_news_wait")
+    assert lines[-1][3].startswith("2 news sources failing: google:world (URLError), yahoo:AAA (Timeout); ")
+    service.status_value["failing"] = {}
+    clock["now"] = 1040.0
+    log.tick(("AAA",))
+    assert lines[-1][:3] == (logging.INFO, "peak_news", "AAA") and lines[-1][3].endswith("all sources healthy")
+    assert len(lines) == 3
+    service.status_value["failing"] = {f"google:s{number}": "URLError: x" for number in range(6)}
+    clock["now"] = 1050.0
+    log.tick(("AAA",))
+    assert ("6 news sources failing: google:s0 (URLError), google:s1 (URLError), google:s2 (URLError), google:s3 (URLError) "
+            "and 2 more; ") in lines[-1][3]
+
+
+def test_a_broken_news_status_is_reported_once_per_interval_and_a_flat_book_says_nothing():
+    service = _NewsStatusStub()
+    log, lines, clock = _news_log(service)
+    log.tick(())
+    assert service.calls == 0 and lines == []
+    service.status_value = RuntimeError("boom")
+    for second in range(0, 65, 5):
+        clock["now"] = 1000.0 + second
+        log.tick(("AAA",))
+    assert lines == [(logging.WARNING, "peak_news_wait", "AAA",
+                      "RuntimeError: news status unavailable; the peak read continues on the other evidence")]
+    clock["now"] = 1065.0
+    log.tick(("AAA",))
+    assert len(lines) == 1
+
+
+def test_a_news_status_with_no_completed_refresh_says_so():
+    log, lines, clock = _news_log(_NewsStatusStub(refresh_age_s={"yahoo:AAA": None}, headlines={}))
+    log.tick(("AAA",))
+    clock["now"] = 1060.0
+    log.tick(("AAA",))
+    assert lines == [(logging.INFO, "peak_news", "AAA",
+                      "cached headlines symbol=0 macro=0 sector=0; no refresh has completed yet; all sources healthy")]

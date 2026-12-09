@@ -1,8 +1,10 @@
+import math
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, NamedTuple
 
 from .broker import US_STOCK_CATEGORY, is_rate_limit_error
+from .peak import PeakBar
 from .schedule import EASTERN, get_trading_session, trading_period_start
 
 
@@ -154,3 +156,59 @@ def minute_extremes(broker: Any, symbol: str, day: date, since: datetime | None 
     high_at = min(valid, key=lambda stamp: (-valid[stamp].high, stamp))
     low_at = min(valid, key=lambda stamp: (valid[stamp].low, stamp))
     return MinuteExtremes(Decimal(str(valid[high_at].high)), Decimal(str(valid[low_at].low)), high_at, low_at)
+
+
+# One request reaches back over the whole regular session (390 minutes) plus the opening warm-up.
+RECENT_BAR_COUNT = 400
+
+
+def recent_minute_bars(broker: Any, symbol: str, now: datetime | None = None) -> list[PeakBar] | None:
+    """Completed one-minute bars of the current period, oldest first, for the live peak detector.
+
+    One request ends before the minute in progress, so a bar that is still forming never reaches the detector.
+    Pre-market bars are kept as indicator warm-up for early entries. Minutes without trades, malformed bars and
+    duplicates are dropped. Returns None when the payload is partial, belongs to another symbol or the request
+    fails; a rate limit is re-raised so the caller decides how to back off.
+    """
+    from .patterns import bars_from_response
+
+    current = (now or datetime.now(EASTERN)).astimezone(EASTERN).replace(second=0, microsecond=0)
+    if get_trading_session(current.date()) is None:
+        return None
+    start = trading_period_start(current.date())
+    cursor = int(current.timestamp() * 1000) - 1
+    try:
+        response = broker.session.data_client.market_data.get_batch_history_bar(
+            [symbol], US_STOCK_CATEGORY, "M1", count=RECENT_BAR_COUNT, real_time_required=True,
+            trading_sessions=["PRE", "RTH"], end_time=cursor,
+        )
+        if response.status_code != 200:
+            if response.status_code == 429:
+                raise RuntimeError("HTTP Status: 429; historical data rate limited")
+            return None
+        payload = response.json()
+        if isinstance(payload, dict) and (payload.get("partial") is True or payload.get("complete") is False):
+            return None
+        series = payload.get("result", []) if isinstance(payload, dict) else []
+        if isinstance(series, list) and any(
+            isinstance(item, dict) and item.get("symbol") and str(item["symbol"]).upper() != symbol.upper()
+            for item in series
+        ):
+            return None
+        bars: dict[int, PeakBar] = {}
+        for bar in bars_from_response(payload):
+            stamp = market_time(bar.time)
+            if stamp is None or not start <= stamp < current:
+                continue
+            values = (bar.open, bar.high, bar.low, bar.close)
+            if (any(not math.isfinite(value) or value <= 0 for value in values) or not math.isfinite(bar.volume)
+                    or bar.volume <= 0 or bar.low > bar.high or not bar.low <= bar.open <= bar.high
+                    or not bar.low <= bar.close <= bar.high):
+                continue
+            minute = int(stamp.timestamp() // 60)
+            bars[minute] = PeakBar(minute, bar.open, bar.high, bar.low, bar.close, bar.volume)
+        return [bars[minute] for minute in sorted(bars)]
+    except Exception as error:
+        if is_rate_limit_error(error):
+            raise
+        return None

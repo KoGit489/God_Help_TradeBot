@@ -426,7 +426,7 @@ def test_review_events_reach_their_own_log_files():
     _log_events(SimpleNamespace(info=lambda *args: None, warning=lambda *args: None), summary, 0, loggers)
     assert written["top_mover"] == ["top_mover_capture", "top_mover_result", "top_mover_investigation", "top_mover_research_floor"]
     assert written["top3"] == ["top3_mover_result", "top3_mover_review", "top3_mover_research_floor"]
-    assert written["peak"] == []
+    assert written["peak"] == ["main_peak_result"]  # the peak study owns its own grades
     assert written["win"] == ["trade_completed"]
 
 

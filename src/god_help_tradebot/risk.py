@@ -8,6 +8,7 @@ from .paper import OrderType
 # cost during regular hours, and a single order must stay below 200,000 shares.
 MARKET_ORDER_HEADROOM = Decimal("0.98")
 MAX_ORDER_QUANTITY = 199_999
+MIN_TICK = Decimal("0.0001")
 
 
 def buffered_limit_price(touch: Decimal, *, buy: bool, buffer_percent: float) -> Decimal:
@@ -16,6 +17,45 @@ def buffered_limit_price(touch: Decimal, *, buy: bool, buffer_percent: float) ->
     price = touch * (1 + buffer if buy else 1 - buffer)
     tick = Decimal("0.01") if price >= 1 else Decimal("0.0001")
     return price.quantize(tick, rounding=ROUND_CEILING if buy else ROUND_FLOOR)
+
+
+# Exits are limit orders priced through the far side of the book. A limit never fills worse than its
+# price and a marketable one still fills at the resting bids/asks, so the collar costs nothing in a
+# liquid book and only bounds the damage in a thin one. Each unfilled re-price doubles the collar.
+EXIT_COLLAR_PERCENT = 1.0
+FORCED_EXIT_COLLAR_PERCENT = 2.0
+MAX_EXIT_COLLAR_PERCENT = 8.0
+MAX_EXIT_ATTEMPTS = 6
+
+
+def exit_collar_percent(*, forced: bool = False, attempt: int = 0) -> float:
+    """Distance past the touch for an exit limit: doubles per attempt up to the cap."""
+    base = FORCED_EXIT_COLLAR_PERCENT if forced else EXIT_COLLAR_PERCENT
+    return min(MAX_EXIT_COLLAR_PERCENT, base * 2 ** min(max(int(attempt), 0), MAX_EXIT_ATTEMPTS))
+
+
+def exit_limit_price(bid: Decimal | None, ask: Decimal | None, last: Decimal | None, *, sell: bool,
+                     forced: bool = False, attempt: int = 0) -> Decimal:
+    """Marketable limit that crosses the book at once.
+
+    A sell is priced below the lower of bid and last trade, a cover above the higher of ask and
+    last trade, so a quote that lags the tape cannot leave the order resting. Raises ValueError when
+    no usable price exists.
+    """
+    side_touch = bid if sell else ask
+    candidates = [value for value in (side_touch, last)
+                  if value is not None and value.is_finite() and value > 0]
+    if not candidates:
+        raise ValueError("exit limit requires a positive bid/ask or last price")
+    touch = min(candidates) if sell else max(candidates)
+    collar = Decimal(str(exit_collar_percent(forced=forced, attempt=attempt))) / 100
+    price = touch * (1 - collar if sell else 1 + collar)
+    # Penny prices are valid on both sides of $1, so a market at or above $1 keeps the penny grid even when
+    # a sell crosses below it; sub-dollar markets use four decimals.
+    tick = Decimal("0.01") if touch >= 1 or price >= 1 else MIN_TICK
+    price = price.quantize(tick, rounding=ROUND_FLOOR if sell else ROUND_CEILING)
+    # A sub-tick sell would round to zero; the lowest placeable price still crosses every bid.
+    return max(price, MIN_TICK)
 
 
 def affordable_buy_limit(ask: Decimal, *, buffer_percent: float, buying_power: Decimal) -> Decimal | None:

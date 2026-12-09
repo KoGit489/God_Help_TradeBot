@@ -22,7 +22,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-from .config import LAB_PARAMETERS, LEGACY_PEAK_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
+from .config import EARLIER_EPOCHS, PEAK_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .schedule import (
     EASTERN, equity_order_session, extended_close, get_trading_session, last_trading_minute,
     scan_window_open, trading_period_day, trading_period_start,
@@ -30,7 +30,7 @@ from .schedule import (
 
 LIST_TYPES = ("DAY_1", "PRE_MARKET", "AFTER_MARKET")
 # Strategy epochs that grade a trade on the lists of the day it OPENED.
-OPENING_DAY_STRATEGIES = ("premarket-v1", "regular-v1", STRATEGY_EPOCH)
+OPENING_DAY_STRATEGIES = ("premarket-v1", *EARLIER_EPOCHS, STRATEGY_EPOCH)
 SIDES = {"gainers": "DESC", "losers": "ASC"}
 LIST_LIMIT = 200
 TOP_RANK = 3
@@ -142,7 +142,7 @@ def applicable_lists(trade: dict[str, Any]) -> tuple[str, ...]:
     opened = _trade_time(trade, "opened_at")
     day = trade_day(trade)
     session = get_trading_session(day)
-    if trade.get("strategy") in ("regular-v1", STRATEGY_EPOCH):
+    if trade.get("strategy") in (*EARLIER_EPOCHS, STRATEGY_EPOCH):
         return ("DAY_1",)
     if trade.get("strategy") == "premarket-v1":
         if session is not None and trading_period_start(day) <= opened < session.market_open:
@@ -448,7 +448,7 @@ def study_fingerprint(config: BotConfig, sample: timedelta = STUDY_SAMPLE) -> st
     import hashlib
 
     fields = {key: value for key, value in dataclasses.asdict(regular_session_strategy(config)).items()
-              if key not in LAB_PARAMETERS and key not in LEGACY_PEAK_PARAMETERS}
+              if key not in PEAK_PARAMETERS}
     payload = {"config": fields, "strategy_epoch": STRATEGY_EPOCH, "selection_rules": SELECTION_RULES, "study": STUDY_VERSION,
                "sample": sample.total_seconds(), "limit": LIST_LIMIT}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()

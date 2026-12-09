@@ -54,10 +54,13 @@ for file in bot_state.json bot_config.json study_state.json exchange_calendar.js
   if [[ -f $file ]]; then cp -p "$file" "$release/"; fi
 done
 mkdir "$release/research"
-for file in baseline.json policy.json report.json state.json promotion.json shadow.json \
-    strategy-lab.json strategy-lab-state.json lab-findings.json top-mover-study.json top-mover-study-cache.json; do
+# recorded/, replay-cache.jsonl and lab-cache/ are rebuilt from the recorder files and the archive, so they are not copied.
+for file in baseline.json active-baseline.json policy.json report.json state.json promotion.json shadow.json \
+    rollback.json error.json strategy-lab.json strategy-lab-state.json lab-findings.json strategy-lab-error.json \
+    top-mover-study.json top-mover-study-cache.json top-mover-study-error.json; do
   if [[ -f research/$file ]]; then cp -p "research/$file" "$release/research/"; fi
 done
+if [[ -d research/reports && ! -L research/reports ]]; then cp -a research/reports "$release/research/"; fi
 archive_logs=${TRADEBOT_ARCHIVE_LOGS:-auto}
 if [[ $archive_logs == auto ]]; then
   archive_logs=$("$py" - "$release/source" <<'PY'
@@ -96,11 +99,12 @@ for attempt in {1..30}; do
   systemctl is-active --quiet tradebot
   [[ $(systemctl show tradebot --no-pager -p InvocationID --value) == "$invocation" ]]
   logs=$(journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation" |
-    sed -nE '/\[(account_ready|account_buying_power|regular_session_mode|fallback_policy|daily_reviews_ready|trade_review_ready|selection_signal_policy)\]/p')
+    sed -nE '/\[(account_ready|account_buying_power|regular_session_mode|fallback_policy|daily_reviews_ready|peak_study_ready|peak_news_ready|peak_news_wait|trade_review_ready|selection_signal_policy)\]/p')
   if [[ $logs == *"[account_ready]"* && $logs == *"[fallback_policy] enabled=True inverse=True starts=0m"* &&
         $logs == *"scan_until=eligible_pick_or_cutoff; retain_marketable_limits=True; pages_per_poll=3; stop_chunks=distinct"* &&
         $logs == *"scan starts 30 minutes before the open; CORE LIMIT entries"* &&
-        $logs == *"[daily_reviews_ready] strategy=regular-close-v2"* && $logs == *"paused=False"* &&
+        $logs == *"[daily_reviews_ready] strategy=regular-peak-v3"* && $logs == *"paused=False"* &&
+        $logs == *"[peak_study_ready] sensitivity main="* && $logs == *"exits are LIMIT orders"* &&
         $logs == *"[selection_signal_policy] rules=matched-m5-volume-market-strength-v1"* ]] &&
       grep -Eq 'startup buying power \$[0-9,.]*[1-9][0-9,.]* ' <<<"$logs"; then
     printf '%s\n' "$logs"

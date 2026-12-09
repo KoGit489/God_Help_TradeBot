@@ -6,21 +6,30 @@ import json
 import math
 import os
 import tempfile
-from dataclasses import asdict, replace
+import time
+from dataclasses import asdict, fields, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from .backtest import ExecutionStress, _snapshot_from, load_timeline, merge_observations, run_research_backtest
-from .config import LEGACY_PEAK_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
+from .config import LAB_BOUNDS, LAB_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .execution_evidence import observed_borrow, observed_quote, source_time
 from .schedule import EASTERN, order_window_open
 
 
 BOUNDS = {"max_limit_slippage_percent": (0.1, 0.5), "entry_chase_polls": (1, 4), "exit_chase_polls": (1, 4)}
-LAB_FINDINGS_VERSION = 3
+LAB_FINDINGS_VERSION = 4
 MINIMUMS = {"training": 100, "validation": 50, "holdout": 30, "shadow": 30}
-EXECUTION_RULES = "regular-close-v2-fresh-fallback-marketable-limit-distinct-stops-v12"
+# The recorded tier works at roughly one trade a day, so its trade quotas are small but each stage is stricter
+# (every fold, the holdout and every stress scenario individually; effect size; seeded bootstrap; forward shadow).
+RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8}
+RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
+                  "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
+RUN_BUDGET_SECONDS = 240
+EXECUTION_RULES = "regular-peak-v3-limit-exits-multi-signal-peak-v14"
+TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
+                   "rejected_stress", "rejected_shadow", "promotion_unapplied")
 # Every promotion must survive each scenario, including thin books while entries are open.
 STRESS_SCENARIOS = (
     ExecutionStress(spread_multiplier=2, slippage_bps=10),
@@ -29,9 +38,14 @@ STRESS_SCENARIOS = (
     ExecutionStress(reject_stops=True, slippage_bps=10),
     ExecutionStress(entry_spread_multiplier=3, entry_partial_fraction=0.25, slippage_bps=10),
 )
-POLICY = {"version": 1, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
+POLICY = {"version": 2, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
           "minimum_trades": MINIMUMS, "requires_positive_net_pnl": True, "no_worse_drawdown": True,
-          "execution_only": True, "requires_flat_promotion": True}
+          "execution_only": True, "requires_flat_promotion": True,
+          "recorded": {"minimum_trades": RECORDED_MINIMUMS, **RECORDED_GATES, "folds": 3, "long_only": True}}
+
+
+class _BudgetExceeded(Exception):
+    """The run's replay time budget is spent; every finished replay is cached and the next run resumes."""
 
 
 def write_json(path: Path, payload: Any, *, compact: bool = False) -> None:
@@ -48,6 +62,28 @@ def read_json(path: Path, default: Any = None) -> Any:
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
 
 
+def _config_from(payload: Any, fallback: BotConfig | None = None) -> BotConfig:
+    """A BotConfig from a stored dict; keys this version no longer has (an older research directory) are ignored."""
+    if not isinstance(payload, dict):
+        return fallback if fallback is not None else BotConfig()
+    known = {field.name for field in fields(BotConfig)}
+    return BotConfig(**{key: value for key, value in payload.items() if key in known})
+
+
+def _archive_report(root: Path, name: str, payload: Any) -> Path:
+    """Keep `payload` under reports/ without ever overwriting a different earlier archive of the same name."""
+    path = root / "reports" / f"{name}.json"
+    try:
+        existing = read_json(path)
+    except ValueError:
+        existing = None
+    if path.exists() and existing != payload:
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:8]
+        path = path.with_name(f"{name}-{digest}.json")
+    write_json(path, payload)
+    return path
+
+
 def valid_parameters(parameters: Any) -> bool:
     return isinstance(parameters, dict) and set(parameters) == set(BOUNDS) and all(
         type(value) in (int, float) and math.isfinite(value) and BOUNDS[key][0] <= value <= BOUNDS[key][1]
@@ -57,7 +93,7 @@ def valid_parameters(parameters: Any) -> bool:
 
 def fixed_fingerprint(config: BotConfig) -> str:
     from .selection_signals import SELECTION_RULES
-    fixed = {key: value for key, value in asdict(config).items() if key not in BOUNDS and key not in LEGACY_PEAK_PARAMETERS}
+    fixed = {key: value for key, value in asdict(config).items() if key not in BOUNDS and key not in LAB_PARAMETERS}
     fixed["execution_rules"] = EXECUTION_RULES
     fixed["selection_rules"] = SELECTION_RULES
     return hashlib.sha256(json.dumps(fixed, sort_keys=True).encode()).hexdigest()
@@ -256,41 +292,157 @@ def acceptable(baseline: dict[str, Any], candidate: dict[str, Any], minimum: int
            or result.get("errors") or result.get("missing_signals") or result.get("open_exposure")
            or result.get("trades", 0) < minimum for result in (baseline, candidate)):
         return False
-    return (candidate["net_pnl"] > 0
+    # Fills outrank profit: a setting that gets fewer orders filled than the baseline is never an improvement.
+    return (candidate["net_pnl"] > 0 and candidate["trades"] >= baseline["trades"]
             and (candidate["net_pnl"] > baseline["net_pnl"] if improvement else candidate["net_pnl"] >= baseline["net_pnl"])
             and candidate["drawdown"] <= baseline["drawdown"] and candidate["loss_severity"] <= baseline["loss_severity"]
             and 0 <= baseline["on_time_exit_rate"] <= candidate["on_time_exit_rate"] <= 1
             and 0 <= baseline["win_rate"] <= candidate["win_rate"] <= 1)
 
 
+def _same_replay(reference: dict[str, Any], base: BotConfig, config: BotConfig) -> bool:
+    """Whether replaying `config` provably repeats the cached replay of `base`.
+
+    A chase knob only acts once an order has rested that many polls, and the slippage buffer only prices
+    orders, so a replay whose orders never reached the knobs' thresholds cannot differ. Anything unprovable replays.
+    """
+    knobs = {key: getattr(config, key) for key in BOUNDS}
+    if asdict(replace(base, **knobs)) != asdict(config):
+        return False
+    counters = [reference.get(key) for key in ("order_attempts", "max_entry_waits", "max_exit_waits")]
+    if not all(type(value) is int for value in counters):
+        return False
+    if reference["order_attempts"] == 0:
+        return True
+    if config.max_limit_slippage_percent != base.max_limit_slippage_percent:
+        return False
+    if config.exit_chase_polls != base.exit_chase_polls and min(config.exit_chase_polls, base.exit_chase_polls) <= reference["max_exit_waits"]:
+        return False
+    return config.entry_chase_polls == base.entry_chase_polls or min(
+        max(1, config.entry_chase_polls), max(1, base.entry_chase_polls)) > reference["max_entry_waits"]
+
+
 class ResearchPipeline:
     def __init__(self, root: str | Path, live_data: str | Path,
-                 evaluator: Callable = run_research_backtest) -> None:
+                 evaluator: Callable = run_research_backtest, *, clock: Callable[[], float] = time.monotonic,
+                 budget_seconds: float = RUN_BUDGET_SECONDS) -> None:
         self.root = Path(root).resolve()
         self.live_data = Path(live_data).resolve()
         if self.root == Path.cwd().resolve() or (self.root / "equity_performance.json").exists():
             raise ValueError("research state must be isolated from the account execution directory")
         self.root.mkdir(parents=True, exist_ok=True)
         self.evaluator = evaluator
+        self.clock = clock
+        self.budget_seconds = budget_seconds
+        self.started = clock()
+        self.deadline = float("inf")
+        self.activity = ""
+        self.history_audit: dict[str, Any] | None = None
         self.work: dict[str, Any] = {}
+        self._store: Any = None
+        self._cache: Any = None
+
+    @property
+    def store(self) -> Any:
+        if self._store is None:
+            from .recorded_history import RecordedStore
+            self._store = RecordedStore(self.root, self.live_data)
+        return self._store
+
+    @property
+    def cache(self) -> Any:
+        if self._cache is None:
+            from .recorded_history import ReplayCache
+            self._cache = ReplayCache(self.root / "replay-cache.jsonl", EXECUTION_RULES)
+        return self._cache
 
     def initialize(self, config: BotConfig) -> None:
-        if not (self.root / "policy.json").exists():
-            write_json(self.root / "policy.json", POLICY)
+        self._migrate_policy()
         config = regular_session_strategy(config)
-        previous = read_json(self.root / "baseline.json")
+        try:
+            previous = read_json(self.root / "baseline.json")
+        except ValueError:
+            previous = None
         # Preserve frozen execution knobs, not stale strategy parameters.
-        if previous is None or fixed_fingerprint(BotConfig(**previous)) != fixed_fingerprint(config):
+        if not isinstance(previous, dict) or fixed_fingerprint(_config_from(previous)) != fixed_fingerprint(config):
             write_json(self.root / "baseline.json", asdict(config))
+
+    def _migrate_policy(self) -> None:
+        """Write the approved policy; upgrade (archiving the old one) a policy.json from an older version.
+
+        Anything else that differs (unreadable, edited at the same version, newer) is left alone: `_run` then
+        reports blocked_policy instead of silently overwriting an operator's decision.
+        """
+        path = self.root / "policy.json"
+        if not path.exists():
+            write_json(path, POLICY)
+            return
+        try:
+            current = read_json(path)
+        except ValueError:
+            return
+        if current == POLICY or not isinstance(current, dict) or type(current.get("version")) is not int \
+                or current["version"] >= POLICY["version"]:
+            return
+        _archive_report(self.root, f"policy-v{current['version']}", current)
+        write_json(path, POLICY)
+        try:
+            promotion = read_json(self.root / "promotion.json")
+        except ValueError:
+            promotion = None
+        if isinstance(promotion, dict) and promotion.get("policy") != POLICY:
+            _archive_report(self.root, f"promotion-{promotion.get('version', 'unversioned')}-old-policy", promotion)
+            (self.root / "promotion.json").unlink(missing_ok=True)
 
     def evaluate(self, steps: list[dict[str, Any]], config: BotConfig, stress: ExecutionStress | None = None) -> dict[str, Any]:
         self.work["replays"] = self.work.get("replays", 0) + 1
         with tempfile.TemporaryDirectory(prefix="replay-", dir=self.root) as directory:
             return self.evaluator(steps, config, Path(directory), stress)
 
+    def _replay_key(self, entry: dict[str, Any], config: BotConfig, stress: ExecutionStress | None) -> str:
+        return self.cache.key(entry["hash"], entry.get("compact_version"), asdict(config), fixed_fingerprint(config),
+                              asdict(stress) if stress else None, "recorded")
+
+    def replay_day(self, day: str, config: BotConfig, stress: ExecutionStress | None = None,
+                   baseline: BotConfig | None = None) -> dict[str, Any]:
+        """One recorded day's replay result, from the cache when the same day/config/stress/rules ran before.
+
+        A candidate that differs from `baseline` only in settings the baseline's replay never reached (no order
+        waited long enough for the chase knob to act) cannot replay differently, so it reuses that result.
+        """
+        entry = self.store.days_index[day]
+        key = self._replay_key(entry, config, stress)
+        cached = self.cache.get(key)
+        if cached is not None:
+            self.work["cache_hits"] += 1
+            return cached
+        label = f"{day}:{str(entry['hash'])[:16]}"
+        if baseline is not None and baseline != config:
+            reference = self.cache.get(self._replay_key(entry, baseline, stress))
+            if reference is not None and _same_replay(reference, baseline, config):
+                self.work["skipped"] += 1
+                self.cache.put(key, label, reference)
+                return reference
+        if self.clock() >= self.deadline:
+            raise _BudgetExceeded(day)
+        self.work["replays"] += 1
+        with tempfile.TemporaryDirectory(prefix="replay-", dir=self.root) as directory:
+            result = self.evaluator(self.store.steps(day), config, Path(directory), stress, recorded=True)
+        self.cache.put(key, label, result)
+        return result
+
+    def prune_cache(self) -> None:
+        labels = {f"{item['day']}:{item['fingerprint']}" for item in self.store.days()}
+        if self.cache.dirty or any(entry["day"] not in labels for entry in self.cache.items.values()):
+            self.cache.rewrite(labels)
+
     def save(self, state: dict[str, Any], status: str, **details: Any) -> dict[str, Any]:
         if not status.startswith("blocked_"):
             state["stage"] = status
+        if "budget_seconds" in self.work:
+            self.work["seconds"] = round(self.clock() - self.started, 1)
+            if not self.work["replays"] and self.work.get("cache_hits") and not self.work.get("reuse"):
+                self.work["reuse"] = "cached_replays"
         state.update(status=status, work=self.work, **details)
         write_json(self.root / "state.json", state)
         write_json(self.root / "report.json", state)
@@ -306,41 +458,100 @@ class ResearchPipeline:
         os.write(descriptor, str(os.getpid()).encode())
         os.close(descriptor)
         try:
+            self.started = self.clock()
+            self.deadline = self.started + self.budget_seconds
+            self.activity = ""
+            self.history_audit = None
             self.work = {"checked_at": now.isoformat(), "replays": 0, "reuse": None}
-            return self._run(now)
+            report = self._run(now)
+            (self.root / "error.json").unlink(missing_ok=True)  # an earlier crash no longer describes the pipeline
+            return report
         finally:
             lock.unlink(missing_ok=True)
 
+    def _fresh_state(self, old: dict[str, Any], config: BotConfig, label: str) -> dict[str, Any]:
+        """Archive `old` and start over, keeping what must outlive any experiment: burned holdouts and the last change."""
+        previous = (old.get("candidate") or {}).get("version", "unselected")
+        _archive_report(self.root, f"{previous}-{label}", old)
+        return {"version": 1, "experiments": list(old.get("experiments", [])),
+                "prior_holdout_end": old.get("tested_through") or old.get("prior_holdout_end"),
+                "last_change_day": old.get("last_change_day")}
+
     def _run(self, now: datetime) -> dict[str, Any]:
-        config = regular_session_strategy(BotConfig(**read_json(self.root / "baseline.json")))
+        config = regular_session_strategy(_config_from(read_json(self.root / "baseline.json")))
         state = read_json(self.root / "state.json")
-        if state is None:
+        if not isinstance(state, dict):
             state = {"version": 1, "experiments": []}
         elif state.get("execution_rules") != EXECUTION_RULES or state.get("fixed_fingerprint") != fixed_fingerprint(config):
-            previous = (state.get("candidate") or {}).get("version", "unselected")
-            write_json(self.root / "reports" / f"{previous}-previous-rules.json", state)
-            state = {"version": 1, "experiments": state["experiments"],
-                     "prior_holdout_end": state.get("tested_through") or state.get("prior_holdout_end")}
+            state = self._fresh_state(state, config, "previous-rules")
         state["execution_rules"] = EXECUTION_RULES
         state["fixed_fingerprint"] = fixed_fingerprint(config)
         state.pop("reason", None)
-        if read_json(self.root / "policy.json") != POLICY:
+        try:
+            policy = read_json(self.root / "policy.json")
+        except ValueError:
+            policy = None
+        if policy != POLICY:
             return self.save(state, "blocked_policy", reason="approved execution bounds/gates do not match")
-        audit, steps = audit_dataset(self.root / "history", now, config, refresh_features=True)
+        # A running experiment finishes in its own tier; otherwise a ready history bundle wins and the bot's
+        # own recordings are the fallback.
+        in_flight = bool(state.get("candidate")) and state.get("stage") not in TERMINAL_STAGES
+        flight = (state.get("tier") or "history") if in_flight else None
+        history_dir = self.root / "history"
+        history: dict[str, Any] = {"status": "not_supplied"}
+        audit = steps = None
+        if flight == "recorded":
+            if history_dir.is_dir():
+                history = {"status": "not_checked", "reason": "a recorded-tier experiment is in flight"}
+        elif flight == "history" or history_dir.is_dir():
+            try:
+                audit, steps = audit_dataset(history_dir, now, config, refresh_features=True)
+                history = {"status": "ready" if audit["ready"] else "not_ready", "reasons": list(audit.get("reasons") or [])[:8]}
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                if flight == "history":
+                    raise
+                history = {"status": "error", "error": type(error).__name__, "detail": str(error)[:200]}
+        tier = "history" if flight == "history" or (audit is not None and audit["ready"]) else "recorded"
+        before = state.get("tier") or ("history" if "audit" in state or "candidate" in state else None)
+        if before not in (None, tier):
+            state = self._fresh_state(state, config, f"{before}-tier")
+            state["execution_rules"] = EXECUTION_RULES
+            state["fixed_fingerprint"] = fixed_fingerprint(config)
+        state["tier"] = tier
+        if tier == "history":
+            return self._run_history(state, config, now, audit, steps)
+        self.history_audit = audit
+        return self._run_recorded(state, config, now, history)
+
+    def _run_recorded(self, state: dict[str, Any], config: BotConfig, now: datetime, history: dict[str, Any]) -> dict[str, Any]:
+        from .recorded_research import run_recorded
+
+        self.work.update(cache_hits=0, skipped=0, budget_seconds=self.budget_seconds)
+        try:
+            return run_recorded(self, state, config, now, history)
+        except _BudgetExceeded:
+            return self.save(state, "blocked_replay_budget",
+                             reason=f"stopped after the {self.budget_seconds:g}s run budget while {self.activity or 'replaying'}; every "
+                                    "finished replay is cached and the next hourly run continues",
+                             progress={**(state.get("progress") or {}), "next": "continues on the next hourly run"})
+
+    def _run_history(self, state: dict[str, Any], config: BotConfig, now: datetime, audit: dict[str, Any],
+                     steps: list[dict[str, Any]]) -> dict[str, Any]:
         state["audit"] = audit
         if not audit["ready"]:
             return self.save(state, "blocked_data")
         selected = state.get("candidate")
         if selected and selected["dataset_fingerprint"] != audit["fingerprint"]:
-            terminal = state.get("stage", state["status"]) in ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_stress")
+            terminal = state.get("stage", state["status"]) in TERMINAL_STAGES
             if not terminal or audit["dataset_id"] in state["experiments"] or not state.get("tested_through") or audit["last_day"] <= state["tested_through"]:
                 return self.save(state, "blocked_dataset_changed", reason="freeze dataset through holdout/shadow validation; new experiments need new holdout data")
             write_json(self.root / "reports" / f"{selected['version']}.json", state)
             previous_holdout = state["tested_through"]
-            config = regular_session_strategy(BotConfig(**read_json(self.root / "active-baseline.json", asdict(config))))
+            config = regular_session_strategy(_config_from(read_json(self.root / "active-baseline.json"), config))
             write_json(self.root / "baseline.json", asdict(config))
             state = {"version": 1, "experiments": state["experiments"], "audit": audit, "prior_holdout_end": previous_holdout,
-                     "execution_rules": EXECUTION_RULES, "fixed_fingerprint": fixed_fingerprint(config)}
+                     "execution_rules": EXECUTION_RULES, "fixed_fingerprint": fixed_fingerprint(config), "tier": "history",
+                     "last_change_day": state.get("last_change_day")}
             selected = None
         elif selected and state["status"].startswith("blocked_") and state.get("stage"):
             state["status"] = state["stage"]
@@ -490,6 +701,11 @@ def valid_promotion(promotion: Any) -> bool:
             return False
         evidence = promotion["evidence"]
         audit = evidence["audit"]
+        if not isinstance(audit, dict):
+            return False
+        if "recorded" in (audit.get("tier"), audit.get("coverage_mode")) or audit.get("source") == "bot-recorder":
+            from .recorded_research import valid_recorded_promotion
+            return valid_recorded_promotion(promotion)
         minimum_days = 90 if audit.get("coverage_mode") == "maximum_available" else 1000
         if audit["ready"] is not True or audit["trading_days"] < minimum_days or audit.get("coverage_sufficient", minimum_days == 1000) is not True:
             return False
@@ -561,12 +777,26 @@ class ResearchWorker:
 
 
 def lab_parameters(findings: Any) -> dict[str, float] | None:
-    """The fixed-strategy bar lab is advisory; reject every attempted parameter publication."""
+    """The strategy lab's published parameters, or None unless the whole file is current and well formed."""
     if not (isinstance(findings, dict) and findings.get("version") == LAB_FINDINGS_VERSION
             and findings.get("strategy_epoch") == STRATEGY_EPOCH and isinstance(findings.get("parameters"), dict)):
         return None
     parameters = findings["parameters"]
-    return {} if not parameters else None
+    if not set(parameters) <= set(LAB_PARAMETERS):
+        return None
+    for key, value in parameters.items():
+        if type(value) not in (int, float) or not math.isfinite(value) or not LAB_BOUNDS[key][0] <= value <= LAB_BOUNDS[key][1]:
+            return None
+    return {key: float(value) for key, value in parameters.items()}
+
+
+def _confirmed_predecessor(active: dict[str, Any]) -> dict[str, Any] | None:
+    """The confirmed refinement a rolled-back one replaced, when it still describes the settings being restored."""
+    prior = active.get("prior_active")
+    if (isinstance(prior, dict) and valid_parameters(prior.get("parameters")) and valid_parameters(prior.get("previous"))
+            and prior["parameters"] == active["previous"]):
+        return prior
+    return None
 
 
 class ExecutionController:
@@ -575,9 +805,20 @@ class ExecutionController:
         self._mover_sync_at: float | None = None
         self._lab_sync_at: float | None = None
         self._lab_report_at: str | None = None
+        # The configured value of every setting the lab has changed, so a withdrawn publication restores it.
+        self._lab_defaults: dict[str, float] = {}
+
+    def configured_baseline(self, loop: Any) -> BotConfig:
+        """The configured settings without anything the lab applied: research always judges candidates against these."""
+        return replace(loop._base_config, **self._lab_defaults) if self._lab_defaults else loop._base_config
 
     def sync_lab_findings(self, loop: Any, summary: Any = None, *, force: bool = False) -> None:
-        """Report a current advisory lab run without changing the live strategy."""
+        """Adopt the exit settings the strategy lab published (its own gates already passed), only while flat.
+
+        `force` (startup) skips the throttle and the flat check, because nothing has traded yet. A missing,
+        stale or malformed findings file changes nothing. A current file that no longer publishes a setting
+        returns it to the configured value, so the lab can withdraw a setting as well as set one.
+        """
         import time
 
         from .monitor import LoopEvent
@@ -598,6 +839,27 @@ class ExecutionController:
         if summary is not None and generated != self._lab_report_at:
             self._lab_report_at = generated
             events.append(LoopEvent("strategy_lab_report", "account", str(findings.get("summary") or f"strategy lab ran at {generated}")))
+        wanted = {key: self._lab_defaults[key] for key in self._lab_defaults if key not in parameters}
+        wanted.update(parameters)
+        changed = {key: value for key, value in wanted.items() if getattr(loop._base_config, key) != value}
+        flat = not (loop.exit_plans or loop._pending_limit or loop._pending_exits or ledger.data.get("active")
+                    or ledger.data.get("orders") or ledger.data.get("allocation"))
+        if changed and (force or flat):
+            before = {key: getattr(loop._base_config, key) for key in changed}
+            for key in changed:
+                self._lab_defaults.setdefault(key, before[key])
+            loop._base_config = replace(loop._base_config, **changed)
+            loop.config = ledger.effective_config(loop._base_config)
+            for key in list(self._lab_defaults):
+                if getattr(loop._base_config, key) == self._lab_defaults[key]:
+                    del self._lab_defaults[key]
+            evidence = findings.get("evidence") if isinstance(findings.get("evidence"), dict) else {}
+            events.append(LoopEvent(
+                "strategy_lab_applied", "account",
+                "applied while flat: " + ", ".join(f"{key} {before[key]:g} -> {value:g}" for key, value in changed.items())
+                + f"; peak hit rate {evidence.get('baseline_hit_rate')}% -> {evidence.get('hit_rate')}%"
+                  f", mean return {evidence.get('baseline_mean_return')}% -> {evidence.get('mean_return')}%"
+                  f" over {evidence.get('samples')} samples on {evidence.get('days')} days"))
         if summary is not None:
             summary.events.extend(events)
 
@@ -668,13 +930,17 @@ class ExecutionController:
         if ledger.data["paused"] or ledger.data.get("submission_uncertain") or ledger.data["active"] or ledger.data["orders"] or ledger.data.get("allocation") or loop._pending_limit or loop._pending_exits:
             return
         active = refinements["active"]
-        if active is not None:
+        if active is not None and not active.get("confirmed"):
+            # A recorded-tier promotion is on probation for its first trades and then confirmed, so a later,
+            # separately validated one may follow; a history-tier promotion is watched over a rolling window.
+            size = active.get("rollback_trades")
+            size = size if type(size) is int and 1 <= size <= MINIMUMS["shadow"] else MINIMUMS["shadow"]
             trades = ledger.data["trades"][active["through_trade"]:]
-            if len(trades) >= MINIMUMS["shadow"]:
+            if len(trades) >= size:
                 equity = peak = 1.0
                 drawdown = 0.0
                 net = 0.0
-                for trade in trades[-MINIMUMS["shadow"]:]:
+                for trade in (trades[:size] if active.get("probation") else trades[-size:]):
                     pnl = float(trade["realized_pnl_usd"]) - 0.005 * (trade["entry_quantity"] + trade["exit_quantity"])
                     net += pnl
                     equity *= 1 + pnl / float(trade["entry_notional"])
@@ -688,13 +954,21 @@ class ExecutionController:
                     refinements["rejected"].append(active["version"])
                     refinements["history"].append({"action": "rollback", "version": active["version"], "at": loop._now().isoformat(),
                                                    "net_pnl_after_modeled_fees": net, "closed_drawdown": drawdown})
-                    refinements["active"] = None
+                    refinements["active"] = _confirmed_predecessor(active)
                     ledger.save()
                     write_json(self.root / "rollback.json", refinements["history"][-1])
                     summary.events.append(LoopEvent("research_rollback", "account", "execution refinement reverted after forward deterioration"))
+                elif active.get("probation"):
+                    active["confirmed"] = True
+                    active.pop("prior_active", None)
+                    ledger.save()
             return
         promotion = read_json(self.root / "promotion.json")
         if promotion is None or promotion.get("version") in refinements["rejected"]:
+            return
+        if (active is not None and promotion.get("version") == active.get("version")) or any(
+                isinstance(item, dict) and item.get("action") == "promotion" and item.get("version") == promotion.get("version")
+                for item in refinements["history"]):
             return
         if read_json(self.root / "policy.json") != POLICY or not valid_promotion(promotion) or promotion.get("fixed_fingerprint") != fixed_fingerprint(loop._base_config):
             summary.events.append(LoopEvent("research_promotion_blocked", "account", "approved execution bounds or validation evidence failed"))
@@ -704,9 +978,18 @@ class ExecutionController:
         if hasattr(loop.broker, "assert_no_remote_open_orders"):
             loop.broker.assert_no_remote_open_orders()
         previous = {key: getattr(loop._base_config, key) for key in BOUNDS}
+        recorded = promotion.get("tier") == "recorded"
+        if recorded and promotion.get("previous") != previous:
+            return  # judged against settings that are no longer the live ones
         refinements["active"] = {"version": promotion["version"], "parameters": promotion["parameters"], "previous": previous,
                                   "fixed_fingerprint": promotion["fixed_fingerprint"],
-                                  "through_trade": len(ledger.data["trades"]), "baseline_drawdown": promotion["evidence"]["shadow"]["baseline"]["closed_drawdown"]}
+                                  "through_trade": len(ledger.data["trades"]),
+                                  "baseline_drawdown": promotion["rollback_drawdown"] if recorded
+                                  else promotion["evidence"]["shadow"]["baseline"]["closed_drawdown"]}
+        if recorded:
+            refinements["active"].update(rollback_trades=promotion["rollback_trades"], probation=True)
+            if active is not None:
+                refinements["active"]["prior_active"] = {key: value for key, value in active.items() if key != "prior_active"}
         refinements["history"].append({"action": "promotion", "version": promotion["version"], "at": loop._now().isoformat(),
                                        "parameters": promotion["parameters"], "previous": previous})
         ledger.save()
@@ -739,7 +1022,7 @@ def main() -> None:
         resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
     pipeline = ResearchPipeline(args.root, args.data)
     from .botconfig import load_bot_config
-    config = regular_session_strategy(BotConfig(**read_json(pipeline.root / "active-baseline.json", asdict(load_bot_config()))))
+    config = regular_session_strategy(_config_from(read_json(pipeline.root / "active-baseline.json"), load_bot_config()))
     pipeline.initialize(config)
     companion_errors = {}
     if not (args.audit or args.export_features):
@@ -777,11 +1060,19 @@ def main() -> None:
         else:
             report = pipeline.run()
             audit = report.get("audit", {})
+            recorded = report.get("recorded") or {}
             if args.worker_summary:
                 print("[execution_research]", json.dumps({
-                    "status": report["status"], "work": report.get("work"), "reason": report.get("reason"),
+                    "status": report["status"], "tier": report.get("tier"), "reason": report.get("reason"),
+                    "progress": report.get("progress"), "work": report.get("work"),
+                    "recorded": {**{key: recorded.get(key) for key in (
+                        "completed_days", "eligible_days", "required_eligible_days", "verified_days", "baseline_trades",
+                        "trades_per_day", "pending_compaction", "directions")},
+                                 "unverifiable_days": len(recorded.get("unverifiable_days") or {})} if recorded else None,
+                    "history_bundle": report.get("history_bundle"),
                     "feature_export": audit.get("feature_export"), "audit_reasons": audit.get("reasons"),
-                    "trading_days": audit.get("trading_days"), "training_search": report.get("training_search"),
+                    "trading_days": audit.get("trading_days", recorded.get("completed_days")),
+                    "training_search": report.get("training_search"),
                     "shadow_reason": report.get("shadow", {}).get("reason"), "companion_errors": companion_errors,
                 }, allow_nan=False))
             else:

@@ -2,7 +2,7 @@
 
 `run_bot` wires the sandbox adapter to the monitoring loop with all research
 layers on by default, persists exit plans to disk, and logs to a rotating file.
-The daily strategy also keeps three review logs beside it (win rate,
+The daily strategy also keeps four review logs beside it (win rate, peak study,
 Top Gainer/Loser list, Top 3 list); the research worker adds `strategy_lab.log`.
 Ctrl+C stops the loop gracefully. Live mode remains locked off.
 """
@@ -34,18 +34,30 @@ LOG_FILE = Path("bot.log")
 # `strategy_lab.log` lives in the same directory but is written only by the worker process.
 REVIEW_LOGS = {
     "win": "win_rate.log",
+    "peak": "peak_study.log",
     "top_mover": "top_mover.log",
     "top3": "top3_mover.log",
 }
 WIN_RATE_EVENTS = frozenset({"trade_completed", "fallback_trade_completed", "loss_refinement",
                              "trade_performance_review", "fallback_performance_review"})
+# The peak study's live watch, its exit orders, and the grading of every exit against the best price of the day.
+PEAK_EVENTS = frozenset({
+    "peak_watch", "peak_bar_extremes", "peak_review_wait", "peak_window_missed", "peak_news", "peak_news_wait",
+    "main_peak_result", "fallback_peak_result", "main_peak_review", "fallback_peak_review",
+    "main_peak_investigation", "fallback_peak_investigation",
+})
 FAST_POLL_SECONDS = 5.0
-
+# News refreshes in the background while a position is held; the log shows a first status after a minute, then every
+# quarter hour, and a failing source at once.
+NEWS_FIRST_STATUS_SECONDS = 60.0
+NEWS_STATUS_SECONDS = 900.0
 
 def review_channel(kind: str, detail: str = "") -> str | None:
     """The review log an event belongs to, or None when it belongs to the main log only."""
     if kind in WIN_RATE_EVENTS or kind == "historical_trade_carried":
         return "win"
+    if kind in PEAK_EVENTS or (kind == "exit_triggered" and detail.startswith("peak_exit_order")):
+        return "peak"
     if kind.startswith("top3_mover_"):
         return "top3"
     if kind.startswith("top_mover_"):
@@ -121,6 +133,90 @@ def _log_events(logger: logging.Logger, summary: LoopSummary, seen: int,
             if channel in review_loggers:
                 review_loggers[channel].info("[%s] %s: %s", event.kind, event.symbol, event.detail)
     return len(summary.events)
+
+
+def _log_review_line(logger: logging.Logger, review_loggers: dict[str, logging.Logger] | None, level: int,
+                     kind: str, symbol: str, detail: str) -> None:
+    """One event-shaped line for the main log and, when the event has one, its review log."""
+    logger.log(level, "[%s] %s: %s", kind, symbol, detail)
+    channel = review_channel(kind, detail)
+    if review_loggers and channel in review_loggers:
+        review_loggers[channel].log(level, "[%s] %s: %s", kind, symbol, detail)
+
+
+def _start_peak_news(logger: logging.Logger, config: BotConfig):
+    """The news service behind the peak read, or None.
+
+    News is evidence, never a dependency: weight 0 switches it off, and a missing module or a constructor that fails
+    leaves the bot trading on price, volume, momentum and order flow.
+    """
+    if config.peak_news_weight <= 0:
+        logger.info("[peak_news_ready] disabled (peak_news_weight=0); the peak read uses price, volume, momentum and order flow only")
+        return None
+    try:
+        from .peak import NEWS_ADVERSE_POINTS, NEWS_SUPPORT_POINTS
+        from .peaknews import PeakNewsService
+        service = PeakNewsService()
+    except Exception as error:
+        logger.warning("[peak_news_wait] %s: news unavailable; the peak read uses price, volume, momentum and order flow only",
+                       type(error).__name__)
+        return None
+    logger.info("[peak_news_ready] Yahoo Finance headlines for the held stock plus Google News on the Fed and rates, inflation and jobs, "
+                "world events, market movers and the stock's sector; weight=%.2f; refreshed in the background, never blocks an order; "
+                "news adds up to %.0f points toward an exit when it threatens the position and takes up to %.0f off when it supports the run, "
+                "only after price, volume or order flow already show strain, and never exits alone",
+                config.peak_news_weight, NEWS_ADVERSE_POINTS, NEWS_SUPPORT_POINTS)
+    return service
+
+
+class _NewsStatusLog:
+    """Reports the news cache while a position is held: once after a minute, then every quarter hour, and at once
+    whenever the set of failing sources changes. A status call that fails is reported and never reaches the poll loop."""
+
+    def __init__(self, service, emit: Callable[[int, str, str, str], None],
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self._service = service
+        self._emit = emit
+        self._clock = clock
+        self._since: float | None = None
+        self._reported: float | None = None
+        self._failing: frozenset[str] = frozenset()
+
+    def tick(self, held) -> None:
+        if not held:
+            self._since = self._reported = None
+            return
+        now = self._clock()
+        if self._since is None:
+            self._since = now
+        symbol = ",".join(sorted(held))
+        wait, origin = ((NEWS_FIRST_STATUS_SECONDS, self._since) if self._reported is None
+                        else (NEWS_STATUS_SECONDS, self._reported))
+        due = now - origin >= wait
+        try:
+            status = self._service.status()
+            failing = {str(key): str(error) for key, error in (status.get("failing") or {}).items()}
+            if not due and frozenset(failing) == self._failing:
+                return
+            self._failing, self._reported = frozenset(failing), now
+            headlines = status.get("headlines") or {}
+            counts = " ".join(f"{scope}={headlines.get(scope, 0)}" for scope in ("symbol", "macro", "sector"))
+            ages = [age for age in (status.get("refresh_age_s") or {}).values() if isinstance(age, (int, float))]
+            refresh = f"stalest refresh {max(ages):.0f}s ago" if ages else "no refresh has completed yet"
+            if failing:
+                shown = ", ".join(f"{key} ({error.split(':', 1)[0]})" for key, error in sorted(failing.items())[:4])
+                more = f" and {len(failing) - 4} more" if len(failing) > 4 else ""
+                self._emit(logging.WARNING, "peak_news_wait", symbol,
+                           f"{len(failing)} news {'source' if len(failing) == 1 else 'sources'} failing: {shown}{more}; their headlines "
+                           f"are ignored, the peak read continues on the other evidence and each source is retried after a back-off; "
+                           f"cached headlines {counts}; {refresh}")
+            else:
+                self._emit(logging.INFO, "peak_news", symbol, f"cached headlines {counts}; {refresh}; all sources healthy")
+        except Exception as error:
+            if due:
+                self._reported = now
+                self._emit(logging.WARNING, "peak_news_wait", symbol,
+                           f"{type(error).__name__}: news status unavailable; the peak read continues on the other evidence")
 
 
 class _StartupStopped(Exception):
@@ -214,8 +310,9 @@ def run_bot(
             "[regular_session_mode] sandbox only; the pre-open scan starts %s minutes before the open; CORE LIMIT entries run from the open until "
             "the closing minute (holidays and early closes come from the exchange calendar); main = strongest read, bullish buys / "
             "bearish shorts, full available buying power; fallback = loosest weakest read traded inverse %s minutes after the open "
-            "when main found nothing; BOTH tiers have a broker-held CORE 10%% stop, no profit target, and a closing-minute exit "
-            "(normally 15:59 ET); execution time and stop fill prices are not guaranteed",
+            "when main found nothing; BOTH tiers have a broker-held CORE 10%% stop and no profit target, and exit into the peak "
+            "(price, volume, momentum, order flow and news read together) or in the closing minute (normally 15:59 ET) with a LIMIT "
+            "order priced through the touch; execution time and fill prices are not guaranteed",
             config.scan_lead_minutes, config.fallback_after_minutes)
         logger.info("[review_logs] %s in %s; the research worker writes strategy_lab.log there",
                     ", ".join(REVIEW_LOGS.values()), Path(log_file).resolve().parent)
@@ -237,36 +334,53 @@ def run_bot(
         max_polls=max_polls,
         mover_archive=MoverListArchive(Path(data_dir) / "top_movers") if config.daily_peak_mode else None,
     )
+    news_status = None
     if config.daily_peak_mode:
         daily = performance_store.data["daily_reviews"]
-        logger.info("[fallback_policy] enabled=%s inverse=%s starts=%sm after the open; broker-held 10%% stop, no target; closing-minute exit; "
+        logger.info("[fallback_policy] enabled=%s inverse=%s starts=%sm after the open; broker-held 10%% stop, no target; peak exit or closing-minute LIMIT exit; "
                     "floors volume>=%s spread<=%.1f%% (persistent tightening %s/4 ranks picks, never vetoes); shorts_enabled=%s main_checks_per_poll=%s; "
                     "scan_until=eligible_pick_or_cutoff; retain_marketable_limits=True; pages_per_poll=%s; stop_chunks=distinct",
                     loop.config.allow_fallback, loop.config.paradox_fallback, loop.config.fallback_after_minutes,
                     FALLBACK_MIN_VOLUME, loop.config.fallback_max_spread_percent, performance_store.fallback_tightening_level,
                     loop.allow_shorts, loop.config.max_confirmations_per_cycle, ENTRY_ATTEMPTS_PER_CYCLE)
+        movers = performance_store.ensure_top_movers(loop._now())
+        win_carried = set(daily["carried_trade_ids"])
+        mover_carried = set(movers.get("carried_trade_ids", []))
         logger.info("[daily_reviews_ready] strategy=%s epoch=%s new_completed=%s historical_carried=%s",
                     daily["strategy"],
                     daily["started_at"], len(performance_store.data["trades"]) - daily["trade_offset"],
-                    len(daily["carried_trade_ids"]))
-        movers = performance_store.ensure_top_movers(loop._now())
+                    len(win_carried | mover_carried))
+        peak = {tier: performance_store.peak_params(tier, loop.config) for tier in ("main", "fallback")}
+        logger.info("[peak_study_ready] sensitivity main=%+d fallback=%+d; reviews main=%d fallback=%d; target=4/5 (persistent); "
+                    "exit_score=%.1f min_run=%.1f%% confirm_polls=%d news_weight=%.2f; exits are LIMIT orders; "
+                    "the closing minute and the 10%% stop are the backstops",
+                    peak["main"].sensitivity, peak["fallback"].sensitivity,
+                    len(daily["main"]), len(daily["fallback"]), loop.config.peak_exit_score,
+                    loop.config.peak_min_run_percent, loop.config.peak_confirm_polls, loop.config.peak_news_weight)
+        loop.peak_news = _start_peak_news(logger, loop.config)
+        if loop.peak_news is not None:
+            news_status = _NewsStatusLog(
+                loop.peak_news,
+                lambda level, kind, symbol, detail: _log_review_line(logger, review_loggers, level, kind, symbol, detail))
         logger.info("[top_mover_ready] list_level=%s/4 top3_level=%s/4 graded=%s pending=%s research_floor=%s target=4/5 (persistent)",
                     performance_store.top_mover_level("list"), performance_store.top_mover_level("top3"),
                     sum(result["status"] == "graded" for result in movers["results"].values()),
                     len(performance_store.top_mover_pending()), movers["research_floor"])
-        carried = set(daily["carried_trade_ids"])
-        for trade in performance_store.review_trades():
-            if trade["trade_id"] in carried:
-                events = [
-                    LoopEvent("historical_trade_carried", trade["symbol"],
-                              f"P&L ${trade['realized_pnl_usd']} [{trade['outcome']}]; actual exit "
-                              f"{trade.get('last_exit_fill_at', trade['closed_at'])}; historical carry, not a new-policy replay"),
-                    LoopEvent("top_mover_historical_carried", trade["symbol"], "historical list hit #22; actual record retained"),
-                    LoopEvent("top3_mover_historical_carried", trade["symbol"], "historical Top-3 miss (#22); actual record retained"),
-                ]
+        for trade in performance_store.data["trades"]:
+            events = []
+            if trade["trade_id"] in win_carried:
+                events.append(LoopEvent(
+                    "historical_trade_carried", trade["symbol"],
+                    f"P&L ${trade['realized_pnl_usd']} [{trade['outcome']}]; actual exit "
+                    f"{trade.get('last_exit_fill_at', trade['closed_at'])}; historical carry, not a new-policy replay"))
+            if trade["trade_id"] in mover_carried:
+                events.append(LoopEvent("top_mover_historical_carried", trade["symbol"], "historical list hit #22; actual record retained"))
+                events.append(LoopEvent("top3_mover_historical_carried", trade["symbol"], "historical Top-3 miss (#22); actual record retained"))
+            if events:
                 _log_events(logger, LoopSummary(events=events), 0, review_loggers)
-        if not carried and any(archive.get("daily_reviews", {}).get("strategy") == "regular-v1"
-                               for archive in performance_store.data["review_archives"] if archive.get("daily_reviews")):
+        if not (win_carried or mover_carried) and any(archive.get("daily_reviews", {}).get("strategy") == "regular-v1"
+                                                      for archive in performance_store.data["review_archives"]
+                                                      if archive.get("daily_reviews")):
             logger.warning("[historical_carry_unavailable] no matching recorded HIHO win with verified #22 placement; "
                            "all history archived unchanged, no result invented")
 
@@ -318,7 +432,7 @@ def run_bot(
             if execution_controller is not None and not loop._account_recovery_required:
                 try:
                     execution_controller.tick(loop, summary)
-                    research_worker.tick(loop._base_config)
+                    research_worker.tick(execution_controller.configured_baseline(loop))
                 except Exception as error:
                     logger.warning("[research_wait] %s: research error; account execution continues", type(error).__name__)
                 try:
@@ -338,6 +452,8 @@ def run_bot(
                 except Exception as error:
                     logger.warning("[webull_history_wait] %s; account execution continues", type(error).__name__)
             seen_events = _log_events(logger, summary, seen_events, review_loggers)
+            if news_status is not None:
+                news_status.tick(tuple(loop.exit_plans))
             if performance_store is not None and max_polls is None and len(summary.events) > 1000:
                 del summary.events[:-1000]
                 seen_events = len(summary.events)

@@ -19,7 +19,8 @@ calendar, so 15:59 on a normal day).
   Positions above 199,999 shares get several stops, each with a distinct share count,
   because Webull rejects a second working order with identical details. A duplicate
   rejection is retried with a new count (up to three times) before any emergency exit.
-  Otherwise it holds until the closing-minute exit; no peak detector or profit target.
+  There is no profit target: the position leaves into a detected peak or in the closing
+  minute, always with a LIMIT order (below).
 - **Fallback tier.** At the open the bot refreshes discovery instead of recycling the
   premarket list. Once the opening main review finishes without a pick, fallback keeps
   scanning until an eligible candidate appears or entries close. This handoff survives
@@ -29,9 +30,31 @@ calendar, so 15:59 on a normal day).
   possible it checks up to three pages of 12 live quotes per poll. Learned
   tightening only ranks fallback picks (higher quality first); it never vetoes a
   pick that clears the base floors, so a missed review cannot cost the day's trade.
-  It has the same broker-held 10% stop, no take-profit, and the same closing-minute
-  exit. Fallback maximizes the chance of a daily trade but cannot guarantee one: on a
+  It has the same broker-held 10% stop, no take-profit, and the same peak and
+  closing-minute LIMIT exits. Fallback maximizes the chance of a daily trade but cannot guarantee one: on a
   day with no affordable, liquid, two-sided quote it stands down.
+- **Peak exit (main and fallback).** While a position is held the bot reads price, volume and
+  relative volume, RSI, candle patterns, trend, order flow (the book), momentum
+  deceleration, the retracement from the extreme and news together. After a run of at least
+  3% (and 1.5x the recent range) it exits into a peak only when at least three independent
+  signals agree on two consecutive polls (or at once when the reading is 15 points over the
+  bar); volume fading while price still climbs is one
+  of them. News (Yahoo Finance headlines for the stock plus Google News on the Fed and
+  rates, inflation and jobs, world events, market movers and the sector) adds up to 12
+  points toward an exit when it threatens the position and takes up to 6 off when it
+  supports the run. It never exits alone, is cached in the background and never delays an
+  order. The closing minute and the 10% stop remain the backstops. The detector is
+  calibrated by the peak logger below; no causal detector finds the day's high every time.
+- **Every exit is a LIMIT order priced to fill.** A sell is placed 1% below the bid, a
+  cover 1% above the ask (2% for forced exits: stop-loss, failed protection, the closing
+  minute, an overdue position), and the price widens each time an unfilled exit is
+  re-priced (about every ten seconds), capped at 8%. Without a current quote no order is
+  sent, the stop stays in place and a working exit is never cancelled without a price for
+  its replacement. This almost always fills but is not a guarantee. When
+  the broker rejects an exit limit, the 10% stop is re-placed on the next poll (on whatever
+  part of the position is still unsold) and the exit
+  is retried after 120 seconds, so a rejection can neither leave the position bare nor block
+  the closing-minute exit. The broker-held stop itself is a stop-market order.
 - **No fixed share-price band on either tier.** The bot skips unaffordable picks for
   the next eligible candidate, refreshing buying power before scans, selection and
   submission. Sub-dollar and expensive stocks are eligible; valid quotes, whole-share
@@ -51,37 +74,62 @@ calendar, so 15:59 on a normal day).
   If a stop cancellation is in progress, the bot polls it, accounts for racing
   fills and retries the remaining position in the same session. `exit_delayed`
   is a journal warning after 30 seconds, not a guarantee of execution.
-- **Three loggers, 4 of 5 each:** win rate, Top Gainer/Loser list and Top 3
-  list. A miss makes persistent adjustments and logs why. Each writes its own file
-  beside `bot.log`. Main picks remain eligible for both list reviews; placement
-  is a goal, not a guarantee. The peak logger is retired.
-- **New review epoch.** Old grades/adjustments are archived, not deleted. The
-  recorded historical HIHO win, #22 list hit and Top-3 miss are carried once into
-  the new review batches when verified in the existing ledger; its actual exit
-  time and P&L are never rewritten.
-- **Strategy lab.** The research worker tests opening selections and stop/close
-  outcomes on stored bars, reuses unchanged evidence, logs its work to `strategy_lab.log`,
-  and is advisory only: it cannot tune the fixed exit or stop.
-  Daily bars count affordable opening selections against a fixed $100,000
-  simulated budget. They cannot establish a limit fill or a return. M5 and M1
-  separately model entries using the next bar's opening print inside the limit,
-  then study the stop and timed exit. Only M1 resolves the closing minute.
-  Neither bar study reconstructs the live post-open fallback scanner or its fills.
-  New selection inputs use the same calculation against unadjusted M5 history,
-  including in M1 exit studies; daily-only history cannot reconstruct them.
-  Reports show coverage and old research results are archived before re-evaluation.
-- **Logs and history are retained.** This selection update does not reset review
-  batches, learned review levels, HIHO's history, or log files. It invalidates old
-  research recommendations/evidence and adds signal-coverage diagnostics.
-- **Execution backtester.** The separate worker needs point-in-time quotes and
-  depth, dated borrow, and evidence of universe and corporate-action coverage.
-  It can audit a local historical bundle; without verified data it reports
-  `blocked_data` rather than claiming that a candle or a screener price was a fill.
-  The hourly `[execution_research]` log reports the blocker, replay count, and any
-  reuse of a completed search. No timeline means no feature export for that run.
+- **Four loggers, 4 of 5 each:** win rate, Top Gainer/Loser list, Top 3 list and the
+  **peak logger**. A miss makes persistent adjustments and logs why. Each writes its own
+  file beside `bot.log` (`win_rate.log`, `top_mover.log`, `top3_mover.log`,
+  `peak_study.log`). After the close the peak logger grades every completed trade against
+  the day's best price after entry (the high for a long, the low for a short, from M1
+  bars): the exit passes when it was within the larger of 1% and 20% of that post-entry
+  range of the extreme. For each tier a batch of five needs four passes; fewer moves the
+  exit sensitivity (later exits when they were early, earlier when late), persistently
+  across restarts, and every miss is investigated in the log. Main picks remain eligible
+  for both list reviews; placement is a goal, not a guarantee.
+- **New review epoch (`regular-peak-v3`).** The older win-rate grades, the gates they
+  tightened and the execution refinement are archived, not deleted, and restart because
+  the exit policy they measured is gone. The Top Gainer/Loser and Top-3 histories and the
+  profit reserve carry over.
+- **Strategy lab (tunes the peak exit, within bounds).** The research worker replays the
+  stored five-minute (180-day) and one-minute bars through the same peak detector the bot runs,
+  grades every exit with the peak logger's rule, and tests the configured `peak_exit_score` and
+  `peak_min_run_percent` against bounded neighbours (score within 6 points, minimum run within
+  1.0). The earliest 60% of days only choose a candidate; it must then beat the configured
+  settings on the later, untouched days: 150+ samples over 30+ days, a gain of 1.5 peak
+  hit-rate points or 0.15% mean return without trailing on the other, within noise in every
+  walk-forward fold and the final holdout, a positive day-clustered bootstrap bound, and no
+  worse under slippage, late-entry, gap-through, borrow-denied and recent-regime stress. The
+  one-minute tape can only veto. The same candidate must qualify on two runs with new data,
+  changes are at least three days apart, and a published pair is withdrawn after two runs in
+  which it is no longer non-inferior. The bot applies a publication only while flat. The
+  default is no change. The lab logs to `strategy_lab.log` (`[lab_progress]` every 15 seconds,
+  resumable from `research/lab-cache`), and can never touch the stop, the closing minute or the
+  exit pricing. Its replays have no historical news or order book and read five-minute bars
+  where the live detector reads one-minute bars, so it is a calibrator, not proof. The opening
+  selection proxy does not reconstruct the live post-open fallback scanner or its fills.
+  Old research results are archived before re-evaluation.
+- **Logs and history are retained.** When the epoch changes, the deploy script moves the
+  previous logs into the release backup folder and the new epoch starts fresh ones;
+  nothing is deleted.
+- **Execution backtester.** A separate, credential-free worker tunes only the order-handling
+  knobs (`max_limit_slippage_percent`, `entry_chase_polls`, `exit_chase_polls`) inside fixed
+  bounds. Its dataset is the bot's own recorder files: completed days are compacted into
+  `research/recorded/` and replayed through the real order logic, including the peak exit and
+  LIMIT exits that fill only when the replayed quote crosses. It needs 10 completed days with an
+  executable entry quote and a 58-trade baseline window (20 training, three folds of 10, 8
+  holdout). A setting is promoted only if it fills at least as many trades as the baseline and
+  beats it on training, every fold, the holdout and every stress scenario, shows a 5 bps effect
+  with a positive day-clustered bootstrap bound, and then wins 8 more paired trades on days
+  after the window. The bot applies it only while flat and rolls it back if its first 8 live
+  trades lose money. Replays are long-only (no borrow data is recorded) and re-execute only the
+  symbols the bot evaluated, so at one or two trades a day a first promotion is months away and
+  most runs will honestly report no change. A verified vendor history bundle in
+  `research/history`, when supplied, is used instead under the stricter original gates, and
+  without either dataset it reports `blocked_data` rather than treating a candle or a screener
+  price as a fill. The hourly `[execution_research]` log reports the tier, days, trades,
+  replay and cache counts and the blocker.
 
-Neither a 10% loss ceiling, a profitable trade, nor an exact 15:59 fill is guaranteed.
-Stops can slip or gap, and exits require broker reconciliation. See
+Neither a 10% loss ceiling, a profitable trade, an exact 15:59 fill nor the day's peak
+is guaranteed. Stops can slip or gap, a LIMIT exit priced through the touch fills almost
+always but not certainly, and exits require broker reconciliation. See
 [deployment and strategy details](./DEPLOY.md) for the loggers, safe updater and
 recovery checks.
 

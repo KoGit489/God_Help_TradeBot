@@ -47,6 +47,8 @@ _TUNABLES = {
     "entry_limit_spread_fraction": float,
     "entry_chase_polls": int,
     "exit_chase_polls": int,
+    "peak_news_weight": float,
+    "peak_confirm_polls": int,
     "prepop_fast_trigger": lambda v: v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on"),
     "paradox_fallback": lambda v: v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on"),
     "fallback_after_minutes": int,
