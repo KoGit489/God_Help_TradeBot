@@ -1199,15 +1199,18 @@ Replace `FULL_COMMIT` with the full tested hash from local `main`:
 )
 ```
 
-The [updater](./scripts/deploy-vps.sh) builds the pinned wheel before stopping
-the service, checks for active or unresolved ledger state, backs up the ledger
-and configuration, fast-forwards local `main`, and installs that exact wheel.
+The [updater](./scripts/deploy-vps.sh) builds the pinned wheel and import-checks
+every module of the new release before stopping the service (a failure there
+leaves the running bot untouched), checks for active or unresolved ledger state,
+backs up the ledger and configuration, fast-forwards local `main`, and installs
+that exact wheel.
 It preserves recordings and accounting and backs up the small research state/report
 files. By default, an epoch change automatically archives the named application
 logs (`bot.log`, the four review logs, `strategy_lab.log` and the superseded
 `trade_accuracy.log`, `main_peak.log` and `fallback_peak.log`) and their numbered
 rotations to the release backup's `logs/` directory
-while the service is stopped; `research/worker.log` is archived too. Use
+while the service is stopped; `research/worker.log` is archived too. The epoch
+comparison is read from the new release's source before the service is stopped. Use
 `TRADEBOT_ARCHIVE_LOGS=1` to force a fresh operational log set or `=0` to retain
 the current files. The `regular-peak-v3` deploy changes the epoch, so the default
 archives the previous epoch's logs and the new logs start clean. The system journal, raw research data and order/fill records are never

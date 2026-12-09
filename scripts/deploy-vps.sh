@@ -39,6 +39,40 @@ git archive "$rev" | tar -x -C "$release/source"
 "$py" -m pip wheel --no-deps --wheel-dir "$release/wheels" "$release/source"
 wheels=("$release"/wheels/*.whl)
 [[ ${#wheels[@]} == 1 && -f ${wheels[0]} ]]
+# Everything that can fail on the new release runs before the service is stopped.
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$release/source/src" "$py" - "$release/source/src" <<'PY' ||
+import importlib
+import pkgutil
+import sys
+from pathlib import Path
+
+import god_help_tradebot
+
+if not Path(god_help_tradebot.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve()):
+    raise SystemExit("The import check did not load the new release.")
+for module in pkgutil.iter_modules(god_help_tradebot.__path__):
+    importlib.import_module(f"god_help_tradebot.{module.name}")
+PY
+  { echo "The new release does not import cleanly. Nothing was stopped." >&2; exit 1; }
+archive_logs=${TRADEBOT_ARCHIVE_LOGS:-auto}
+if [[ $archive_logs == auto ]]; then
+  # config.py has package-relative imports, so read the epoch from its source instead of running it.
+  archive_logs=$("$py" - "$release/source" <<'PY'
+import ast
+import json
+import sys
+from pathlib import Path
+
+config = ast.parse((Path(sys.argv[1]) / "src/god_help_tradebot/config.py").read_text(encoding="utf-8"))
+(epoch,) = [ast.literal_eval(node.value) for node in config.body if isinstance(node, ast.Assign)
+            and [target.id for target in node.targets if isinstance(target, ast.Name)] == ["STRATEGY_EPOCH"]]
+daily = json.loads(Path("equity_performance.json").read_text()).get("daily_reviews") or {}
+print(int(daily.get("strategy") != epoch))
+PY
+  ) || { echo "Could not compare the strategy epoch with the ledger. Nothing was stopped." >&2; exit 1; }
+fi
+[[ $archive_logs == 0 || $archive_logs == 1 ]] ||
+  { echo "TRADEBOT_ARCHIVE_LOGS must be auto, 0 or 1. Nothing was stopped." >&2; exit 1; }
 preflight
 was_active=false
 if systemctl is-active --quiet tradebot; then was_active=true; fi
@@ -61,22 +95,6 @@ for file in baseline.json active-baseline.json policy.json report.json state.jso
   if [[ -f research/$file ]]; then cp -p "research/$file" "$release/research/"; fi
 done
 if [[ -d research/reports && ! -L research/reports ]]; then cp -a research/reports "$release/research/"; fi
-archive_logs=${TRADEBOT_ARCHIVE_LOGS:-auto}
-if [[ $archive_logs == auto ]]; then
-  archive_logs=$("$py" - "$release/source" <<'PY'
-import json
-import runpy
-import sys
-from pathlib import Path
-
-epoch = runpy.run_path(str(Path(sys.argv[1]) / "src/god_help_tradebot/config.py"))["STRATEGY_EPOCH"]
-daily = json.loads(Path("equity_performance.json").read_text()).get("daily_reviews") or {}
-print(int(daily.get("strategy") != epoch))
-PY
-)
-fi
-[[ $archive_logs == 0 || $archive_logs == 1 ]] ||
-  { echo "TRADEBOT_ARCHIVE_LOGS must be auto, 0 or 1." >&2; exit 1; }
 if [[ $archive_logs == 1 ]]; then
   mkdir "$release/logs"
   for log in bot.log win_rate.log peak_study.log top_mover.log top3_mover.log strategy_lab.log \
