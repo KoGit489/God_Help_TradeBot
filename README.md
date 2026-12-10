@@ -79,7 +79,8 @@ calendar, so 15:59 on a normal day).
   spread/depth deterioration, volatility expansion, sampled options gamma/open-interest concentration,
   prior-day time-of-day reversals, and 9/21 EMA studies supplement the existing detector.
   Correlated studies share budgets (at most +8/-4 score points altogether); they cannot arm
-  the detector, add independent votes or bypass confirmation. The 3% arming floor is unchanged.
+  the detector, add independent votes or bypass confirmation. The default 3% arming setting
+  and the existing persistent sensitivity adjustments are unchanged.
   `peak_watch` reports the readings even when unarmed, including unavailable sources.
   Unknown sectors, delayed tape, absent options permissions and thin history stay unavailable,
   not invented. Options concentration is not known dealer inventory; ETF breadth is a proxy.

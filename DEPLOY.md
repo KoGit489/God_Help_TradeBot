@@ -264,8 +264,9 @@ archives and restarts the win-rate reviews.
   options, EMA) share a total +8/-4-point budget. They cannot create technical votes,
   bypass the existing arming/minimum-evidence requirements, or make a reading decisive.
   `peak_watch` includes study values and `unavailable=...` even when the detector is not armed.
-  **The configured 3% minimum run remains unchanged**; extra studies alone would not have
-  armed AVGO's 1.61% run.
+  **The default 3% minimum-run setting remains unchanged**, including its existing
+  sensitivity adjustments; extra studies alone would not have armed AVGO's 1.61% run
+  at the zero-sensitivity settings used that day.
 
   The background collector makes at most one refresh batch per minute for the held symbol.
   Prior-session and time-of-day history is cached daily (failed reads retry hourly); the bounded options sample refreshes
