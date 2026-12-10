@@ -81,6 +81,11 @@ def confirm_peak_forward(root: Any, config: BotConfig, proposal: dict[str, Any],
     result: dict[str, Any] = {"status": "waiting", "rules": STUDY_RULES, "since": proposal["since"],
                               "days": days, "required_days": minimum_days,
                               "note": "prospective, long-only recorded confirmation; no later-window retries"}
+    coverage: Counter[str] = Counter()
+    for day in days:
+        coverage.update(available[day].get("peak_source_polls", {}))
+    result["observed_source_polls"] = dict(coverage)
+    result["recorded_peak_steps"] = sum(available[day].get("peak_steps", 0) for day in days)
     if len(days) < minimum_days:
         return result
     candidate = replace(config, peak_exit_score=proposal["peak_exit_score"],

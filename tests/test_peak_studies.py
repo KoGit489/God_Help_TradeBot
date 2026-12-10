@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 from god_help_tradebot.peak import BookSample, PeakAnalysis, PeakBar, PeakParams, PeakTracker, judge_peak
-from god_help_tradebot.peakcontext import PeakContextService, SECTOR_ETFS, options_observation, seasonality, tape_observation
+from god_help_tradebot.peakcontext import (PeakContextService, SECTOR_ETFS, market_comparisons, options_observation,
+                                           release_times, seasonality, tape_observation, tape_studies)
 from god_help_tradebot.peakstudies import STUDIES, STUDY_RULES, clean_context, clean_peak_input, study_peak
 from god_help_tradebot.schedule import EASTERN
 
@@ -36,13 +37,13 @@ def bars():
     return result
 
 
-def test_all_studies_are_computed_with_dated_inputs_and_bounded_grouped_evidence():
+def test_studies_distinguish_measured_evidence_from_missing_history_and_sources():
     series = bars()
     book = [BookSample(101.9, 102, 1000, 1000)] * 6 + [BookSample(101, 102, 100, 1000)]
     reading = study_peak(direction="long", price=101, extreme=110, bars=series, book=book,
                          session_start_minute=series[0].minute, context=context(), now=NOW.timestamp())
-    assert not reading.missing
-    assert set(reading.signals) == set(STUDIES)
+    assert {"ema50", "iv_change", "large_prints", "displayed_refill"} <= set(reading.missing)
+    assert set(reading.signals) == set(STUDIES) - set(reading.missing)
     assert 0 < reading.points <= 8
     assert reading.signals["market_breadth"] > 0 and reading.signals["sector_strength"] > 0
     assert reading.signals["trade_tape"] > 0 and reading.signals["options_positioning"] > 0
@@ -50,6 +51,92 @@ def test_all_studies_are_computed_with_dated_inputs_and_bounded_grouped_evidence
     assert reading.signals["liquidity"] > 0 and reading.signals["volatility"] > 0
     assert reading.signals["time_of_day"] > 0 and reading.signals["ema_9_21"] > 0
     assert reading.values["ema9"] < reading.values["ema21"]
+
+
+@pytest.mark.parametrize("direction", ["long", "short"])
+def test_momentum_distribution_and_anchored_level_on_two_confirmed_advances(direction):
+    prices = [100 + i * .15 for i in range(50)] + [108, 109, 108, 107, 106, 108, 109.5, 108.2, 107, 106]
+    series = []
+    for i, close in enumerate(prices):
+        opened = prices[max(0, i - 1)]
+        high, low = max(opened, close) + (.28 if close > opened else .2), min(opened, close) - .1
+        volume = 3000 if i > 51 and close < opened else 400
+        if direction == "short":
+            opened, high, low, close = 200 - opened, 200 - low, 200 - high, 200 - close
+        series.append(PeakBar(MINUTE - 60 + i, opened, high, low, close, volume))
+    kwargs = dict(direction=direction, price=105.5 if direction == "long" else 94.5,
+                  extreme=110 if direction == "long" else 90, now=NOW.timestamp())
+    r = study_peak(bars=series, **kwargs)
+    for name in ("macd", "ema50", "anchored_vwap", "distribution", "mfi_divergence", "ad_divergence", "obv_divergence"):
+        assert r.signals[name] > 0, name
+    assert r.values["giveback_atr"] > 1 and r.values["range_ratio"] > 1
+    m5 = [replace(b, minute=MINUTE - 1 - (59 - i) * 5) for i, b in enumerate(series)]
+    assert "multiframe" in study_peak(bars=m5, **kwargs).missing
+    stale = [replace(b, minute=b.minute - 2) for b in series]
+    assert "ema_9_21" in study_peak(bars=stale, **kwargs).missing
+
+
+def test_tape_flow_and_refill_require_matched_print_side_price_and_time():
+    from decimal import Decimal
+    from god_help_tradebot.paper import Quote
+
+    def at(age):
+        return NOW - timedelta(seconds=age)
+    rows = [{"time": at(age).isoformat(), "side": "BUY", "volume": size, "price": price}
+            for age, size, price in [(55, 10, 99), (50, 10, 100), (45, 10, 100), (40, 10, 99), (35, 10, 99),
+                                     (25, 10, 101), (20, 10, 101), (18, 60, 101), (12, 10, 100), (8, 60, 101)]]
+    books = [Quote("A", Decimal(100), Decimal(101), Decimal(101), Decimal(100), Decimal(size), asof=at(age))
+             for age, size in [(20, 100), (16, 50), (12, 100), (6, 50), (3, 100)]]
+    observed = tape_studies(rows, NOW, books)
+    assert observed["displayed_refill"]["values"] == [0, 2]
+    assert observed["persistent_tape"]["values"] == [1, 1]
+    assert observed["volume_zone"]["values"] == [101]
+    assert observed["large_prints"]["values"] == [2, 0]
+    assert observed["tape_activity"]["values"] == [1, 3]
+    wrong_price = [{**r, "price": 98} for r in rows]
+    assert "displayed_refill" not in tape_studies(wrong_price, NOW, books)
+    assert "tape_activity" not in tape_studies(rows * 20, NOW)
+
+
+def test_market_comparison_requires_completed_paired_prices_and_nonconstant_returns():
+    end = MINUTE - 1
+    stock, spy, peer = {}, {}, {}
+    a = b = 100
+    for i in range(21):
+        shock = .001 if i % 2 else -.001
+        a *= 1 + .002 + shock
+        b *= 1 + (shock if i <= 10 else -shock * 3)
+        stock[end - 20 + i], spy[end - 20 + i], peer[end - 20 + i] = a, b, 100 - i * .2
+    result = market_comparisons(stock, {"SPY": spy, "SMH": peer}, "SMH", NOW)
+    assert result["benchmark_regime"]["values"] == pytest.approx([3, 1, -1])
+    assert result["peer_divergence"]["values"][0] > 0 > result["peer_divergence"]["values"][1]
+    del stock[end - 3]
+    assert not market_comparisons(stock, {"SPY": spy, "SMH": peer}, "SMH", NOW)
+
+
+def test_failed_range_retest_and_fast_rollover_against_completed_five_minute_trend():
+    prices = [100 + i * .08 for i in range(25)] + [103] * 7 + [102.5, 102.8, 102.4]
+    series = [PeakBar(MINUTE - len(prices) + i, c, c + .25, c - .1, c, 500) for i, c in enumerate(prices)]
+    reading = study_peak(direction="long", price=102.4, extreme=103.3, bars=series, now=NOW.timestamp())
+    assert reading.signals["structure_failure"] > 0 and reading.signals["multiframe"] > 0
+    with_gap = series[:-10] + series[-9:]
+    assert "multiframe" in study_peak(direction="long", price=102.4, extreme=103.3, bars=with_gap,
+                                      now=NOW.timestamp()).missing
+
+
+def test_scheduled_release_uses_published_clock_and_expires_without_predicting_direction():
+    calendar = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART;TZID=US-Eastern:20261209T111500\nEND:VEVENT\n"
+                "BEGIN:VEVENT\nDTSTART:20261209T160500Z\nSTATUS:CANCELLED\nEND:VEVENT\nEND:VCALENDAR")
+    release, = release_times(calendar)
+    assert release == (NOW + timedelta(minutes=15)).timestamp()
+    ctx = {"scheduled_release": observation([release])}
+    for direction, extreme in (("long", 110), ("short", 90)):
+        r = study_peak(direction=direction, price=100, extreme=extreme, bars=[], now=NOW.timestamp(), context=ctx)
+        assert r.signals["scheduled_release"] == .25 and r.values["minutes_to_bls_release"] == 15
+    assert clean_context(ctx, release + 1) == {}
+    assert "scheduled_release" not in clean_context({"scheduled_release": observation([release], -1)}, NOW.timestamp())
+    with pytest.raises(ValueError):
+        release_times("no calendar supplied")
 
 
 def test_context_missing_future_and_stale_are_not_neutral_observations():
@@ -135,6 +222,7 @@ def test_time_of_day_uses_only_prior_sessions_and_requires_both_direction_sample
 
 def test_collector_is_nonblocking_caches_and_reports_failures_without_error_payloads(caplog):
     import threading
+    from unittest.mock import Mock
 
     entered, release = threading.Event(), threading.Event()
     class Market:
@@ -146,7 +234,8 @@ def test_collector_is_nonblocking_caches_and_reports_failures_without_error_payl
             raise RuntimeError("secret-like provider payload must not be logged")
 
     market = Market()
-    service = PeakContextService(SimpleNamespace(market_data=market))
+    peak_log = Mock()
+    service = PeakContextService(SimpleNamespace(market_data=market), review_logger=peak_log)
     try:
         assert service.snapshot("AVGO", NOW, 313) == {}
         assert entered.wait(2)
@@ -158,6 +247,7 @@ def test_collector_is_nonblocking_caches_and_reports_failures_without_error_payl
     assert not service._thread.is_alive()
     assert "[peak_context_wait] AVGO:" in caplog.text
     assert "secret-like" not in caplog.text
+    peak_log.warning.assert_any_call("[peak_context_wait] %s: %s unavailable (%s)", "AVGO", "market/sector", "RuntimeError")
 
 
 def test_sector_breadth_is_fixed_universe_and_an_unknown_sector_stays_absent():
@@ -212,6 +302,11 @@ def test_collector_successfully_combines_sdk_sources_and_bounds_expensive_reques
 
         def get_batch_history_bar(self, symbols, category, span, **kwargs):
             calls[span] += 1
+            if span == "M1":
+                assert symbols == ["SPY", "SMH"] and category == "US_ETF"
+                return response({"result": [{"symbol": symbol, "result": [
+                    {"time": (clock[0] - timedelta(minutes=i)).isoformat(), "close": 100 + i + i % 3}
+                    for i in range(1, 25)]} for symbol in symbols]})
             assert symbols == ["AVGO"] and category == "US_STOCK"
             if span == "D":
                 rows = [{"time": day, "open": 100, "high": high, "low": 90, "close": 101, "volume": 1000}
@@ -233,20 +328,25 @@ def test_collector_successfully_combines_sdk_sources_and_bounds_expensive_reques
         calls["options"] += 1
         assert category == "US_OPTION" and len(symbols) == 20 and set(symbols) <= set(codes)
         return response([{"symbol": code, "strike_price": int(code[-8:]) / 1000,
+                          "imp_vol": .3 if clock[0] == NOW else (.49 if i else "n/a"),
                           "open_interest": 100, "gamma": 0.1, "quote_time": clock[0].isoformat()}
-                         for code in symbols])
+                         for i, code in enumerate(symbols)])
 
     service = PeakContextService(SimpleNamespace(
         market_data=Market(), instrument=SimpleNamespace(list_option_contracts=contracts),
         option_market_data=SimpleNamespace(get_option_snapshot=options)))
-    service._refresh("AVGO", NOW, 100)
+    service._refresh("AVGO", NOW, 100, bars())
     observed = clean_context(service._context, NOW.timestamp())
-    assert set(observed) == set(context())
+    assert set(observed) == set(context()) | {"peer_divergence", "benchmark_regime"}
     assert observed["prior_levels"]["values"] == [110, 90, 101]  # not today's incomplete D bar
     assert observed["time_of_day"]["values"] == [1, 1, 12, 12]
     clock[0] += timedelta(minutes=1)
     service._refresh("AVGO", clock[0], 100)
-    assert calls == {"market": 2, "tape": 2, "D": 1, "M5": 2, "contracts": 1, "options": 1}
+    assert calls == {"market": 2, "tape": 2, "D": 1, "M1": 1, "M5": 2, "contracts": 1, "options": 1}
+    clock[0] += timedelta(minutes=4)
+    service._refresh("AVGO", clock[0], 100)
+    assert service._context["iv_change"]["values"] == pytest.approx([.19])
+    assert "options_positioning" in service._context
     service.close()
 
 

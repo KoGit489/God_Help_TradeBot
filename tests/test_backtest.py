@@ -330,7 +330,7 @@ def test_compact_day_rebuilds_each_entry_attempt_as_one_executable_step(tmp_path
     assert (meta["lines"], meta["steps"], meta["entry_steps"], meta["eligible"], meta["drops"], meta["placeholders"]) == (
         19, 13, 1, True, {}, 3)
     assert meta["hash"] == hashlib.sha256(raw.read_bytes()).hexdigest()
-    assert meta["compact"] == f"{day.isoformat()}-{meta['hash'][:12]}-c2.jsonl"
+    assert meta["compact"] == f"{day.isoformat()}-{meta['hash'][:12]}-c3.jsonl"
     entry = steps[2]  # the 09:30 attempt: snapshots, confirmations and the executable quote are one step
     assert entry["time"] == rd.at(day, "09:30:02").isoformat() and [row["symbol"] for row in entry["snapshots"]] == ["TEST"]
     assert entry["quotes"][0]["asof"] == entry["time"] and entry["confirmations"]["TEST"]["bullish"]["passed"] is True
@@ -555,6 +555,7 @@ def test_paired_bootstrap_is_deterministic_and_reports_a_lower_bound():
 
 
 def test_live_peak_bars_context_and_news_survive_recording_and_compaction(tmp_path):
+    from types import SimpleNamespace
     from test_daily_peak import _PeakRun, momentum, _NewsStub
     from god_help_tradebot.peak import NewsSignal
     from god_help_tradebot.recorder import SessionRecorder, load_recorded_day
@@ -563,6 +564,10 @@ def test_live_peak_bars_context_and_news_survive_recording_and_compaction(tmp_pa
     from god_help_tradebot.backtest import ResearchBroker, ExecutionStress
 
     live = _PeakRun(tmp_path, momentum, news=_NewsStub(NewsSignal(0.5, 0.8)))
+    def snapshot(symbol, now, price, *, bars, quote):
+        assert symbol == quote.symbol == "TEST" and bars == live.bars
+        return {"peer_divergence": {"asof": now.timestamp(), "values": [0.8, -0.3]}}
+    live.loop.peak_context = SimpleNamespace(snapshot=snapshot)
     live.loop.recorder = SessionRecorder(tmp_path / "data")
     live.poll()
     live.poll()
@@ -574,6 +579,7 @@ def test_live_peak_bars_context_and_news_survive_recording_and_compaction(tmp_pa
     assert recorded[0]["news"] == {"direction": "long", "pressure": 0.5, "freshness": 0.8}
     meta = compact_day(source, live.clock.date(), tmp_path / "compact")
     assert meta["peak_steps"] == 2 and not meta["drops"]
+    assert meta["peak_source_polls"] == {"peer_divergence": 2}
     replay = ResearchBroker(1000, ExecutionStress())
     for step in read_compact(tmp_path / "compact" / meta["compact"]):
         replay.now = datetime.fromisoformat(step["time"])
@@ -583,6 +589,26 @@ def test_live_peak_bars_context_and_news_survive_recording_and_compaction(tmp_pa
             replay.peak_inputs[symbol] = {**replay.peak_inputs.get(symbol, {}), **clean}
     assert replay.recent_minute_bars("TEST", replay.now) == live.bars
     assert replay.peak_inputs["TEST"]["news"] == recorded[0]["news"]
+    assert replay.peak_inputs["TEST"]["context"] == recorded[-1]["context"]
+
+
+def test_cli_merge_preserves_bars_and_rejects_conflicting_or_unfinished_observations():
+    from god_help_tradebot.backtest import merge_observations
+    from god_help_tradebot.peakstudies import STUDY_RULES
+
+    now = _clock(10, 0, 0)
+    minute = int(now.timestamp() // 60)
+    row = ["TEST", minute - 1, 100, 102, 99, 101, None]
+    evidence = {"rules": STUDY_RULES, "asof": now.timestamp(), "context": {},
+                "news": {"direction": "long", "pressure": -.4, "freshness": 1}}
+    first = {"time": now.isoformat(), "bars": [row], "peak_inputs": {"TEST": evidence}}
+    merged, = merge_observations([first, first])
+    assert merged["bars"] == [row] and merged["peak_inputs"]["TEST"] == evidence
+    for bad in ([*row[:5], 100, None], [row[0], minute, *row[2:]]):
+        with pytest.raises(ValueError, match="compact minute bar"):
+            merge_observations([first, {**first, "bars": [bad]}])
+    with pytest.raises(ValueError, match="conflicting peak"):
+        merge_observations([first, {**first, "peak_inputs": {"TEST": {**evidence, "asof": now.timestamp() - 1}}}])
 
 
 def test_compaction_does_not_attach_later_peak_inputs_to_a_pending_earlier_step(tmp_path):
@@ -605,6 +631,15 @@ def test_compaction_does_not_attach_later_peak_inputs_to_a_pending_earlier_step(
     steps = list(read_compact(tmp_path / "compact" / meta["compact"]))
     assert len(steps) == 2 and "peak_inputs" not in steps[0]
     assert clean_peak_input(steps[1]["peak_inputs"]["TEST"], later.timestamp()) == evidence
+
+    # A withheld (non-executable) quote must not carry its old context into a later executable poll.
+    lines[0]["peak_inputs"] = {"TEST": {**evidence, "bars": [], "asof": first.timestamp()}}
+    lines[0]["quotes"] = []
+    del lines[1]["peak_inputs"]
+    source = rd.write_lines(tmp_path / "stale", day, lines)
+    meta = compact_day(source, day, tmp_path / "compact")
+    assert meta["drops"]["stale_peak_input"] == 1 and meta["peak_steps"] == 0
+    assert all("peak_inputs" not in step for step in read_compact(tmp_path / "compact" / meta["compact"]))
 
 
 @pytest.mark.parametrize("age, expected", [(0, 0.7), (91, 0)])

@@ -74,7 +74,8 @@ def test_research_replays_real_monitor_without_account_calls(tmp_path):
 
 def test_recorded_replay_supplies_the_real_peak_inputs_and_missing_inputs_veto_promotion(tmp_path, monkeypatch):
     from god_help_tradebot.peak import PeakTracker
-    from god_help_tradebot.peakstudies import STUDY_RULES
+    from god_help_tradebot.peakstudies import PREVIOUS_RULES, STUDY_RULES
+    from god_help_tradebot.backtest import run_backtest
 
     steps = sample_day()
     for step in steps:
@@ -97,12 +98,19 @@ def test_recorded_replay_supplies_the_real_peak_inputs_and_missing_inputs_veto_p
     assert calls and all(row["bars"][-1].volume == 2000 for row in calls)
     assert all(row["context"]["trade_tape"]["values"] == [0.2] and row["news"].pressure == 0.3 for row in calls)
     assert result["peak_input_gaps"] == 0 and result["truncated_peak_replay"] == 0
+    calls.clear()
+    assert run_backtest(steps, config, starting_cash=1000).total_trades >= 1
+    assert calls and all(row["context"]["trade_tape"]["values"] == [0.2] for row in calls)
     old = run_research_backtest(sample_day(), config, tmp_path / "missing", starting_cash=1000, recorded=True)
     assert old["peak_input_gaps"] > 0
     assert not acceptable(old, {**old, "net_pnl": old["net_pnl"] + 100}, 1)
     cut = run_research_backtest(steps[:-2], config, tmp_path / "truncated", starting_cash=1000, recorded=True)
     assert cut["truncated_peak_replay"] == 1
     assert not acceptable(cut, {**cut, "net_pnl": cut["net_pnl"] + 100}, 1)
+    for step in steps:
+        step["peak_inputs"]["TEST"]["rules"] = PREVIOUS_RULES
+    diagnostic = run_research_backtest(steps, config, tmp_path / "previous", starting_cash=1000, recorded=True)
+    assert diagnostic["trades"] >= 1 and diagnostic["peak_input_gaps"] > 0
 
 
 @pytest.mark.parametrize("veto", [None, "peak_input_gaps", "truncated_peak_replay", "fewer_fills", "stress"])
@@ -113,7 +121,8 @@ def test_peak_forward_confirmation_requires_untouched_days_and_robust_replays(tm
     dates = rd.trading_days(22)
     since = dates[0].isoformat()
     config = regular_session_strategy(BotConfig())
-    rows = [{"day": day.isoformat(), "peak_steps": 10, "eligible": True, "fingerprint": day.isoformat()}
+    rows = [{"day": day.isoformat(), "peak_steps": 10, "peak_source_polls": {"trade_tape": 6},
+             "eligible": True, "fingerprint": day.isoformat()}
             for day in dates]
     calls = []
     class Pipeline:
@@ -135,6 +144,7 @@ def test_peak_forward_confirmation_requires_untouched_days_and_robust_replays(tm
     result = recorded_research.confirm_peak_forward(tmp_path / "research", config, proposal,
                                                     rd.after(dates[-1]), float("inf"))
     assert result["status"] == ("passed" if veto is None else "rejected")
+    assert result["observed_source_polls"] == {"trade_tape": 120} and result["recorded_peak_steps"] == 200
     assert len(result["days"]) == 20 and dates[-1].isoformat() not in result["days"]
     rows[1]["fingerprint"] = "rewritten"
     assert recorded_research.confirm_peak_forward(tmp_path / "research", config, proposal,

@@ -28,10 +28,10 @@ from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping, Sequenc
 
 from .backtest import MinuteTape, _snapshot_from
 from .execution_evidence import fresh, observed_quote, source_time
-from .peakstudies import clean_peak_input
+from .peakstudies import STUDY_RULES, clean_peak_input
 from .schedule import EASTERN, get_trading_session, order_window_open
 
-COMPACT_VERSION = 2
+COMPACT_VERSION = 3
 CHAIN_SECONDS = 120.0  # one entry attempt (snapshots -> confirmations -> execution quote) is far shorter
 CAPTURE_BEFORE_OPEN = timedelta(minutes=60)
 CAPTURE_AFTER_CLOSE = timedelta(minutes=5)
@@ -142,6 +142,7 @@ class _DayBuilder:
         self.books: dict[tuple[str, str], tuple[str, ...]] = {}
         self.peak_inputs: dict[str, dict[str, Any]] = {}
         self.peak_steps = 0
+        self.peak_sources: Counter[str] = Counter()
 
     def drop(self, reason: str) -> None:
         self.drops[reason] += 1
@@ -194,7 +195,8 @@ class _DayBuilder:
             if peak is None:
                 self.drop("bad_peak_input")
             else:
-                self.peak_inputs[symbol] = {**self.peak_inputs.get(symbol, {}), **peak}
+                prior = self.peak_inputs.get(symbol, {})
+                self.peak_inputs[symbol] = {**(prior if prior.get("rules") == peak["rules"] else {}), **peak}
         if snapshots:
             self._start(when, snapshots, quotes)
         elif quotes:
@@ -317,10 +319,16 @@ class _DayBuilder:
         confirmations = {symbol: dict(directions) for symbol, directions in self.pending.items()}
         _merge(confirmations, group.confirmations)
         step: dict[str, Any] = {"time": when.isoformat(), "snapshots": rows, "quotes": quotes, "bars": bars}
-        peak_inputs = {symbol: self.peak_inputs.pop(symbol) for symbol in sorted(symbols) if symbol in self.peak_inputs}
+        peak_inputs: dict[str, dict[str, Any]] = {}
+        for symbol in sorted(symbols):
+            item = self.peak_inputs.pop(symbol, None)
+            if item is not None:
+                if 0 <= when.timestamp() - item["asof"] <= 90:
+                    peak_inputs[symbol] = item
+                else:
+                    self.drop("stale_peak_input")
         if peak_inputs:
             step["peak_inputs"] = peak_inputs
-            self.peak_steps += 1
         if confirmations:
             step["confirmations"] = confirmations
         try:
@@ -330,6 +338,11 @@ class _DayBuilder:
             _merge(self.pending, group.confirmations)
             return
         self.out.write(text + "\n")
+        current = [item for item in peak_inputs.values() if item["rules"] == STUDY_RULES]
+        if current:
+            self.peak_steps += 1
+            for item in current:
+                self.peak_sources.update(item["context"].keys())
         self.pending = {}
         self.last_step = when
         self.first = self.first or when
@@ -347,7 +360,7 @@ class _DayBuilder:
                 "symbols": sorted(self.symbols)[:40], "placeholders": self.placeholders,
                 "first": self.first.isoformat() if self.first else None,
                 "last": self.last.isoformat() if self.last else None, "drops": dict(self.drops),
-                "peak_steps": self.peak_steps}
+                "peak_steps": self.peak_steps, "peak_source_polls": dict(self.peak_sources)}
 
 
 def _lines(handle: BinaryIO, digest: Any) -> Iterator[bytes | None]:
@@ -476,7 +489,7 @@ class RecordedStore:
             if self.today is not None and date.fromisoformat(key) >= self.today:
                 continue
             entry = self.days_index[key]
-            if (self.directory / str(entry["compact"])).is_file():
+            if entry.get("compact_version") == COMPACT_VERSION and (self.directory / str(entry["compact"])).is_file():
                 found.append({**entry, "fingerprint": str(entry.get("hash", ""))[:16]})
         return found
 

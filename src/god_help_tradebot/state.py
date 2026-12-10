@@ -702,11 +702,13 @@ class EquityPerformanceStore:
                 break
             results = [daily["peak_results"][item["trade_id"]] for item in window]
             wins = sum(result["win"] for result in results)
+            detector_calls = [result for result in results if result.get("exit_trigger") == "peak_exit_order"]
             before = self.peak_sensitivity(strategy)
             after = before
             if wins < 4:
                 after = max(-SENSITIVITY_LIMIT, min(SENSITIVITY_LIMIT, before + _sensitivity_step(results)))
             review = {"strategy": strategy, "wins": wins, "trades": 5, "target_wins": 4,
+                      "detector_triggers": len(detector_calls), "detector_hits": sum(result["win"] for result in detector_calls),
                       "through_trade": start + 5, "reviewed_at": now.isoformat(),
                       "tolerance_percent": tolerance, "sensitivity_before": before, "sensitivity": after,
                       "early": sum(result.get("timing") == "early" for result in results),

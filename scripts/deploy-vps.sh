@@ -123,7 +123,7 @@ for attempt in {1..30}; do
         $logs == *"scan starts 30 minutes before the open; CORE LIMIT entries"* &&
         $logs == *"[daily_reviews_ready] strategy=regular-peak-v3"* && $logs == *"paused=False"* &&
         $logs == *"[peak_study_ready] sensitivity main="* && $logs == *"exits are LIMIT orders"* &&
-        $logs == *"[peak_context_ready] peak-context-ema921-v1;"* &&
+        $logs == *"[peak_context_ready] peak-families-v2;"* &&
         $logs == *"[selection_signal_policy] rules=matched-m5-volume-market-strength-v1"* ]] &&
       grep -Eq 'startup buying power \$[0-9,.]*[1-9][0-9,.]* ' <<<"$logs"; then
     printf '%s\n' "$logs"

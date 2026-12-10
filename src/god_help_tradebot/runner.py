@@ -360,12 +360,14 @@ def run_bot(
                     len(daily["main"]), len(daily["fallback"]), loop.config.peak_exit_score,
                     loop.config.peak_min_run_percent, loop.config.peak_confirm_polls, loop.config.peak_news_weight)
         loop.peak_news = _start_peak_news(logger, loop.config)
+        from .peakstudies import STUDY_RULES
         if isinstance(broker, WebullSandboxBroker) and broker.session is not None:
-            from .peakcontext import PeakContextService
-            peak_context = loop.peak_context = PeakContextService(broker.session.data_client, logger)
-        logger.info("[peak_context_ready] peak-context-ema921-v1; 10 supplementary studies plus EMA 9/21; "
+            from .peakcontext import PeakContextService, bls_calendar
+            peak_context = loop.peak_context = PeakContextService(broker.session.data_client, logger,
+                                                                  calendar=bls_calendar, review_logger=review_loggers["peak"])
+        logger.info("[peak_context_ready] %s; eight evidence families including EMA 9/21; "
                     "bounded grouped evidence, no independent votes; missing sources abstain; "
-                    "sector-ETF breadth proxy; options use sampled gamma/OI, not dealer inventory")
+                    "sector-ETF breadth proxy; options use sampled gamma/OI, not dealer inventory", STUDY_RULES)
         if loop.peak_news is not None:
             news_status = _NewsStatusLog(
                 loop.peak_news,

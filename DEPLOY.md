@@ -243,8 +243,11 @@ archives and restarts the win-rate reviews.
   exit, and the closing minute and the 10% stop remain the backstops. A peak exit is logged
   as `exit_triggered ... peak_exit_order: <score, signals>`; `peak_watch` lines show the
   live reading about once a minute.
-- **Supplementary peak studies (`peak-context-ema921-v1`, main and fallback).**
-  These are additional hypotheses, not proven peak predictors:
+<a id="peak-evidence-families"></a>
+
+- **Supplementary peak studies (`peak-families-v2`, main and fallback).**
+  These are hypotheses, not proven peak predictors. Read these alongside the base
+  detector above (including percent giveback, RSI, candles, momentum health and news):
 
   | Study | Evidence and limits |
   | --- | --- |
@@ -259,9 +262,18 @@ archives and restarts the win-rate reviews.
   | Options positioning | Concentration of positive gamma times open interest across at least three strikes in a bounded, near-money, front-expiry sample (up to 20 contracts from one contract page). Tests rejection near the dominant strike, not the sign of dealer inventory. OI is the feed's published inventory statistic, not intraday flow. |
   | Time of day | Prior completed sessions' fifteen-minute reversal frequency, separately after up/down moves. At least ten trials per direction in a time bucket; at most two pages of 1,200 M5 bars. Never uses the current day's later prices. |
   | EMA 9/21 | Price loss, crossover and slopes of the 9- and 21-bar exponential moving averages. At least 21 completed bars; live M1 versus historical M5 horizons are explicitly different. |
+  | Structure | Consolidation breaks, failed retests/breakouts and rapid advances that stall; the base detector also checks repeated rejection and lower highs. Giveback is reported in percent and ATR units. Shorts mirror price direction. |
+  | Momentum | MACD histogram reversal or divergence at confirmed pivots; extension from EMA50 with a flattening slope; adverse M1 momentum against a favorable completed five-minute trend. Gaps or M5-only data cannot manufacture M1/M5 disagreement. |
+  | Participation | Adverse versus favorable candle volume; MFI, OBV and accumulation/distribution divergence between confirmed pivots. Classified prints give counts and mean-size ratios in adjacent 30-second windows when the bounded tick response covers both. |
+  | Levels | VWAP anchored to the base of a recent breakout, rejection of a large favorable opening gap, and rejection near the unique highest-volume trade price in the fresh tick sample (not a full-session volume profile). |
+  | Liquidity/order flow | Persistent classified buy/sell pressure in both half-minutes, repeated prints at least 3x the sample median size, and same-price touch depletion/refill matched to same-side executions within a 15-second book window. The last is an inference from displayed aggregate size, not order identity. |
+  | Regime | Recent versus prior range compression/expansion, volatility-band rejection and signed net progress relative to total price movement. Efficient favorable trends can oppose a reversal call. |
+  | Market comparisons | Aligned completed five-minute returns of the held stock and its mapped sector ETF; changes in SPY volatility and stock/SPY correlation in adjacent ten-return windows. The implementation uses sector ETFs, not invented leader or futures prices. |
+  | Options/events | Median IV change across at least three identical fresh option contracts sampled 3–10 minutes apart. The [BLS release calendar](https://www.bls.gov/schedule/news_release/bls.ics) contributes bounded risk only in the 30 minutes before a scheduled release **and** during an observed pullback. This is not a comprehensive earnings/Fed calendar. Fresh stock, sector and macro headlines remain a separate news input. |
 
-  The six correlated groups (market/sector, price levels, liquidity/tape, volatility/time,
-  options, EMA) share a total +8/-4-point budget. They cannot create technical votes,
+  Each of the eight families contributes at most its strongest observed study by magnitude;
+  the denominator stays eight even when feeds are missing. Together they share a total
+  +8/-4-point budget, separate from the existing news amplifier. They cannot create technical votes,
   bypass the existing arming/minimum-evidence requirements, or make a reading decisive.
   `peak_watch` includes study values and `unavailable=...` even when the detector is not armed.
   **The default 3% minimum-run setting remains unchanged**, including its existing
@@ -273,6 +285,10 @@ archives and restarts the win-rate reviews.
   every five minutes. Missing entitlements/SDK methods or failed requests produce
   `peak_context_wait` without blocking orders. Source timestamps expire independently:
   breadth/sector 90 seconds, tape 60 seconds, options 10 minutes, prior-day studies one day.
+  The BLS calendar refreshes at most once per six hours on success (hourly retry on failure);
+  an unavailable, expired or past event is not used. Only its observed schedule is replayed,
+  never a retrospective calendar download. `peak_context_wait` messages also go to the peak
+  review log; full exit details are logged while the ledger retains a bounded 600-character excerpt.
   No additional vendor account is required, but Webull's relevant data permissions are.
   Confirm actual availability in the logs; code support does not imply feed entitlement.
 - **Exit orders are LIMIT orders priced to fill.** Every regular-session exit (peak,
@@ -665,8 +681,8 @@ day, fingerprinted by the raw file's hash and kept for 200 calendar days; today'
 is excluded). A day is eligible when it holds a regular-session entry attempt with an
 executable entry quote. Replays re-execute only the symbols the live bot evaluated at the
 moments it recorded, enter longs only (no borrow availability is recorded, so shorts cannot be
-validated), and see minute bars as price-only while a position is held, so volume signals are
-neutral after entry. News and the order book beyond the recorded quote are not replayed.
+validated), and use the recorded held-position M1 bars, volume, news pressure and dated
+study inputs when available. They do not reconstruct deeper books, missing options or news.
 Each experiment:
 
 1. waits for 10 eligible completed days (`blocked_data`, with an estimate of the trading days still needed);
@@ -830,12 +846,14 @@ credentials. Each run:
 
 New recorder rows carry `peak_inputs`: completed M1 bars with their real volume, source-dated
 context and direction-aware news. Unchanged bar windows are omitted from subsequent rows and
-restored causally during replay. Compaction v2 preserves this evidence and counts rejected
-payloads as `bad_peak_input`; no future bar or incompatible rules version is accepted.
-Old recorded files remain readable but missing evidence is reported as `peak_input_gaps`
-and cannot support a promotion. Historical bar-only lab replays use the same bar-derived
+restored causally during replay. Compaction v3 records `peak_source_polls` per completed day.
+The prospective report sums these as `observed_source_polls`: counts of polls containing each
+source, **not** independent samples or proof of that source's predictive value. Invalid inputs
+are counted as `bad_peak_input`; future bars are rejected. V1 observations remain readable
+for diagnostics but do not count as v2 evidence. Missing, stale or old-rules held-position
+inputs are reported as `peak_input_gaps` and cannot support a promotion. Historical bar-only lab replays use the same bar-derived
 studies but cannot reconstruct missing news, book, breadth, sector, options or seasonality.
-Lab v9 and the new execution rule fingerprint invalidate old cached research and findings.
+Lab v10 and execution rules v16 invalidate incompatible cached research and findings.
 The review epoch and account ledger are retained: this release does not erase trading history.
 
 `strategy_lab.log` sits beside `bot.log` (the worker writes it; rotating 1 MB, three

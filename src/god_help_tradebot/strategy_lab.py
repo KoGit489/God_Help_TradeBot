@@ -58,7 +58,7 @@ from .screen import (
 from .webull_history import MAX_M1_KEYS, M1_BUDGET, normalize_symbol
 from .selection_signals import BENCHMARKS, MAX_HISTORY, MIN_HISTORY, SELECTION_RULES, SelectionArchive
 
-LAB_VERSION = 9
+LAB_VERSION = 10
 ENTRY_RULES = "opening-cohort-single-buffered-limit-next-open-v2"
 STARTING_CASH = 100_000.0
 REPORT_FILE = "strategy-lab.json"
@@ -1208,8 +1208,8 @@ def detector_stamp() -> str:
     digest = hashlib.sha256(json.dumps([peak.WEIGHTS, peak.THRESHOLD_BOUNDS, peak.MIN_AVAILABLE_WEIGHT,
                                         peak.BREADTH_STRENGTH, peak.MIN_BREADTH, peak.DECISIVE_MARGIN,
                                         peak.LOOKBACK_BARS], sort_keys=True).encode())
-    from . import peakstudies
-    for module in (peak, peakstudies):
+    from . import peakbars, peakcontext, peakstudies
+    for module in (peak, peakstudies, peakbars, peakcontext):
         digest.update(Path(module.__file__).read_bytes())
     return digest.hexdigest()[:16]
 
@@ -2179,6 +2179,7 @@ def _recent_picks(days: list[DayPicks], selections: dict[str, dict[int, Pick]], 
 def _write_outputs(root: Path, state: dict[str, Any], report: dict[str, Any], moment: datetime, fingerprint: str,
                    config: BotConfig, budget: Budget) -> None:
     from .recorded_research import confirm_peak_forward
+    from .peakstudies import FAMILIES, STUDY_RULES
 
     published = (state.get("peak") or {}).get("published")
     if published_parameters(published):
@@ -2189,7 +2190,7 @@ def _write_outputs(root: Path, state: dict[str, Any], report: dict[str, Any], mo
             published["forward"]["status"], len(published["forward"].get("days", [])),
             published["forward"].get("note", "recorded confirmation"))
     report["peak_input_contract"] = {
-        "rules": "peak-context-ema921-v1", "ema_periods": [9, 21],
+        "rules": STUDY_RULES, "ema_periods": [9, 21], "families": FAMILIES,
         "historical": "bar-derived studies only; absent context never reconstructed from future observations",
         "promotion": "requires subsequent recorded confirmation with live inputs, costs, stress and no fill regression",
     }

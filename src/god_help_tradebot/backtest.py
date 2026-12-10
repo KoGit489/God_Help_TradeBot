@@ -43,7 +43,7 @@ from .execution_evidence import align_observations, executable, fresh, observed_
 from .monitor import LoopSummary, MonitorLoop
 from .paper import OrderSide, OrderStatus, OrderType, PaperOrder, PaperBroker, Position, Quote
 from .peak import PeakBar
-from .peakstudies import clean_peak_input
+from .peakstudies import STUDY_RULES, clean_peak_input, valid_bar
 from .screen import MarketSnapshot, ProfiledCandidate
 from .schedule import EASTERN, equity_order_session, extended_close, get_trading_session, order_window_open, trading_period_day
 from .state import EquityPerformanceStore
@@ -169,6 +169,24 @@ def merge_observations(steps: Iterable[dict[str, Any]], *, now: datetime | None 
             merged[name] = list(by_symbol.values())
         for symbol, reports in step.get("confirmations", {}).items():
             merged["confirmations"].setdefault(symbol, {}).update(reports)
+        for symbol, raw in step.get("peak_inputs", {}).items():
+            peak = clean_peak_input(raw, stamp.timestamp())
+            if peak is None:
+                raise ValueError(f"invalid peak observation for {symbol} at {stamp}")
+            inputs = merged.setdefault("peak_inputs", {})
+            prior = inputs.get(symbol, {})
+            if any(prior[key] != peak[key] for key in prior.keys() & peak.keys()):
+                raise ValueError(f"conflicting peak observations for {symbol} at {stamp}")
+            inputs[symbol] = {**prior, **peak}
+        if "bars" in step:
+            compact = {(row[0], row[1]): row for row in merged.get("bars", [])}
+            for row in step["bars"]:
+                if (not isinstance(row, list) or len(row) != 7 or not isinstance(row[0], str) or not row[0]
+                        or not valid_bar(row[1:], stamp.timestamp(), unknown_volume=True)):
+                    raise ValueError(f"invalid compact minute bar at {stamp}")
+                if compact.setdefault((row[0], row[1]), row) != row:
+                    raise ValueError(f"conflicting compact minute bars for {row[0]} at {stamp}")
+            merged["bars"] = [compact[key] for key in sorted(compact)]
         merged["shortable"].update(step.get("shortable", {}))
         for symbol, row in step.get("borrow", {}).items():
             if symbol in merged["borrow"] and merged["borrow"][symbol] != row:
@@ -761,6 +779,8 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             if observed is None:
                 raise ValueError("invalid or incompatible peak observation in replay")
             prior = broker.peak_inputs.get(symbol, {})
+            if prior.get("rules") != observed["rules"]:
+                prior = {}
             broker.peak_inputs[symbol] = {**prior, **observed}
             loop._peak_bars.pop(symbol, None)
         elapsed_days = (when.date() - previous_day).days
@@ -844,8 +864,9 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             if config.daily_peak_mode and recorded:
                 for symbol in ledger.data["active"]:
                     observed = broker.peak_inputs.get(symbol)
-                    if (observed is None or not 0 <= when.timestamp() - observed["asof"] <= 90
-                            or not observed.get("bars")):
+                    if (observed is None or observed["rules"] != STUDY_RULES
+                            or not 0 <= when.timestamp() - observed["asof"] <= 90 or not observed.get("bars")
+                            or when.timestamp() - (observed["bars"][-1][0] + 1) * 60 > 90):
                         peak_input_gaps += 1
             waits.observe(broker)
             poll = loop.run_once()

@@ -74,11 +74,13 @@ calendar, so 15:59 on a normal day).
   If a stop cancellation is in progress, the bot polls it, accounts for racing
   fills and retries the remaining position in the same session. `exit_delayed`
   is a journal warning after 30 seconds, not a guarantee of execution.
-- **Supplementary peak studies (both tiers).** Sector-ETF breadth, sector-versus-SPY strength,
-  VWAP extension, prior-session levels, opening-range failures, fresh classified trade tape,
-  spread/depth deterioration, volatility expansion, sampled options gamma/open-interest concentration,
-  prior-day time-of-day reversals, and 9/21 EMA studies supplement the existing detector.
-  Correlated studies share budgets (at most +8/-4 score points altogether); they cannot arm
+- **Peak studies (main and fallback).** Eight families cover price structure, momentum
+  (including EMA 9/21, EMA50 and MACD), participation, price levels, liquidity/order flow,
+  volatility/regime, market/sector comparisons, and options/events. A missing feed is not
+  a vote. For example, an M5-only archive cannot supply a one-minute trend, a displayed
+  refill is not evidence of hidden inventory, and a scheduled BLS release predicts no direction.
+  [The study guide](./DEPLOY.md#peak-evidence-families) lists what each family actually measures.
+  Correlated studies share budgets (at most +8/-4 supplementary score points altogether); they cannot arm
   the detector, add independent votes or bypass confirmation. The default 3% arming setting
   and the existing persistent sensitivity adjustments are unchanged.
   `peak_watch` reports the readings even when unarmed, including unavailable sources.
@@ -94,6 +96,9 @@ calendar, so 15:59 on a normal day).
   exit sensitivity (later exits when they were early, earlier when late), persistently
   across restarts, and every miss is investigated in the log. Main picks remain eligible
   for both list reviews; placement is a goal, not a guarantee.
+  The hit band and all four targets stay unchanged across this release. A hit with a
+  closing-minute trigger is a good fill by this metric, **not** a successful detector call.
+  Batch summaries report `detector_triggers` and `hits_on_detector_trigger` separately.
 - **Review epoch (`regular-peak-v3`).** The older win-rate grades, the gates they
   tightened and the execution refinement are archived, not deleted, and restart because
   the exit policy they measured is gone. The Top Gainer/Loser and Top-3 histories and the

@@ -566,7 +566,7 @@ def test_daily_startup_announces_the_regular_session_policy_and_opens_the_review
     assert "[daily_reviews_ready] strategy=regular-peak-v3 " in caplog.text and "historical_carried=0" in caplog.text
     assert "paused=False" in caplog.text and "[selection_signal_policy] rules=matched-m5-volume-market-strength-v1 " in caplog.text  # also deploy gates
     assert "[peak_study_ready] sensitivity main=+0 fallback=+0; reviews main=0 fallback=0; target=4/5 (persistent); exit_score=62.0 min_run=3.0%" in caplog.text
-    assert "[peak_context_ready] peak-context-ema921-v1;" in caplog.text
+    assert "[peak_context_ready] peak-families-v2;" in caplog.text
     assert "exits are LIMIT orders; the closing minute and the 10% stop are the backstops" in caplog.text
     assert "[review_logs] win_rate.log, peak_study.log, top_mover.log, top3_mover.log" in caplog.text
     assert "[account_buying_power] sandbox: startup buying power $5000.00 " in caplog.text

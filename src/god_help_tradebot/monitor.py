@@ -966,7 +966,8 @@ class MonitorLoop:
 
         replay = getattr(self.broker, "peak_inputs", {}).get(symbol)
         context = (replay.get("context", {}) if replay is not None else
-                   self.peak_context.snapshot(symbol, now, price) if self.peak_context is not None else {})
+                   self.peak_context.snapshot(symbol, now, price, bars=bars, quote=quote)
+                   if self.peak_context is not None else {})
         context = clean_context(context, now.timestamp())
         news = self._peak_news_signal(symbol, direction)
         if replay is not None:
@@ -1474,7 +1475,8 @@ class MonitorLoop:
                 change = f"unchanged at {after:+d} (no timing evidence)"
             summary.events.append(LoopEvent(
                 f"{strategy}_peak_review", "account",
-                f"{review['wins']}/5 peak exits; target=4/5; early={review['early']}; late={review['late']}; "
+                f"{review['wins']}/5 peak hits; target=4/5; detector_triggers={review['detector_triggers']}; "
+                f"hits_on_detector_trigger={review['detector_hits']}; early={review['early']}; late={review['late']}; "
                 f"sensitivity {change}",
             ))
             if review["wins"] >= 4:

@@ -2502,7 +2502,8 @@ def test_a_confirmed_peak_exits_with_a_limit_order_priced_through_the_touch(tmp_
     trigger, = run.events("exit_triggered")
     assert trigger.detail.startswith("peak_exit_order: score=")
     active = run.store.data["active"]["TEST"]
-    assert active["exit_trigger"] == "peak_exit_order" and active["exit_detail"] == trigger.detail.split(": ", 1)[1]
+    assert active["exit_trigger"] == "peak_exit_order" and active["exit_detail"] == trigger.detail.split(": ", 1)[1][:600]
+    assert "rules=peak-families-v2" in trigger.detail
     run.poll()  # the marketable limit fills against the book
     closed, = run.store.data["trades"]
     assert closed["exit_trigger"] == "peak_exit_order" and closed["exit_detail"].startswith("score=")
@@ -2950,7 +2951,8 @@ def test_five_missed_peaks_move_the_exit_sensitivity_persistently_and_each_miss_
     second = _review(loop)
     assert len(calls) == 5
     review, = [event for event in second.events if event.kind == "main_peak_review"]
-    assert review.detail == "0/5 peak exits; target=4/5; early=5; late=0; sensitivity +0 -> -2 (later exits, persistent)"
+    assert review.detail == ("0/5 peak hits; target=4/5; detector_triggers=0; hits_on_detector_trigger=0; "
+                             "early=5; late=0; sensitivity +0 -> -2 (later exits, persistent)")
     investigations = [event.detail for event in second.events if event.kind == "main_peak_investigation"]
     assert investigations == ["long: exited 2.86% from the high (band 1.14%); the price kept running after the exit; "
                               "trigger=unknown"] * 5
@@ -2960,12 +2962,14 @@ def test_five_missed_peaks_move_the_exit_sensitivity_persistently_and_each_miss_
 def test_four_peaks_of_five_keep_the_sensitivity_and_log_no_investigation(tmp_path):
     loop, ledger, calls = _review_loop(tmp_path, _extremes_payload())
     for number, price in enumerate(["105.00"] * 4 + ["102.00"], 1):
-        _peak_trade(ledger, number, price)
+        trade = _peak_trade(ledger, number, price)
+        trade["exit_trigger"] = "peak_exit_order" if number in (2, 5) else "closing_minute_exit"
     events = [*_review(loop).events]
     loop._peak_review_at = None
     events += _review(loop).events
     review, = [event for event in events if event.kind == "main_peak_review"]
-    assert review.detail == "4/5 peak exits; target=4/5; early=1; late=0; sensitivity unchanged at +0"
+    assert review.detail == ("4/5 peak hits; target=4/5; detector_triggers=2; hits_on_detector_trigger=1; "
+                             "early=1; late=0; sensitivity unchanged at +0")
     assert not [event for event in events if event.kind.endswith("investigation")] and ledger.peak_sensitivity("main") == 0
 
 
