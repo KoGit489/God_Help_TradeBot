@@ -278,6 +278,8 @@ class MonitorLoop:
         self._armed_pick: tuple[date, str, str] | None = None
         # Optional news evidence for peak exits (a PeakNewsService); None means neutral news.
         self.peak_news: Any | None = None
+        self.peak_context: Any | None = None
+        self._peak_inputs: dict[str, dict[str, Any]] = {}
         # Per-position peak-detector state: tracker, recent book samples, cached minute bars.
         self._peak_trackers: dict[str, PeakTracker] = {}
         self._peak_books: dict[str, deque[BookSample]] = {}
@@ -661,7 +663,8 @@ class MonitorLoop:
         quote = self.broker.get_latest_quote(symbol)
         if quote is None:
             return
-        self._record_quotes([quote])
+        if not self.config.daily_peak_mode:
+            self._record_quotes([quote])
         if not self._can_trade_now():
             return
         session = self._exit_trading_session(symbol)
@@ -712,6 +715,9 @@ class MonitorLoop:
                 )
             else:
                 raise
+        finally:
+            if self.config.daily_peak_mode:
+                self._record_quotes([quote])
 
     def _maybe_exit_short(
         self,
@@ -956,11 +962,29 @@ class MonitorLoop:
         bars = self._peak_minute_bars(symbol, now) or []
         session_start = int(market.market_open.timestamp() // 60)
         price = float((quote.bid + quote.ask) / 2)
+        from .peakstudies import STUDY_RULES, clean_context
+
+        replay = getattr(self.broker, "peak_inputs", {}).get(symbol)
+        context = (replay.get("context", {}) if replay is not None else
+                   self.peak_context.snapshot(symbol, now, price) if self.peak_context is not None else {})
+        context = clean_context(context, now.timestamp())
+        news = self._peak_news_signal(symbol, direction)
+        if replay is not None:
+            recorded_news = replay.get("news", {})
+            news = (NewsSignal(recorded_news["pressure"], recorded_news["freshness"])
+                    if recorded_news.get("direction") == direction and
+                    0 <= now.timestamp() - replay["asof"] <= 90 else NewsSignal())
+        self._peak_inputs[symbol] = {
+            "rules": STUDY_RULES, "asof": now.timestamp(), "context": context,
+            "bars": [[b.minute, b.open, b.high, b.low, b.close, b.volume] for b in bars],
+            "news": {"direction": direction, "pressure": news.pressure, "freshness": news.freshness},
+        }
         reading = tracker.update(
-            price=price, bars=bars, book=list(samples), news=self._peak_news_signal(symbol, direction),
+            price=price, bars=bars, book=list(samples), news=news,
             params=params, minutes_to_close=(market.exit_time - eastern).total_seconds() / 60.0,
             session_start_minute=session_start, tape_buy_share=None,
             vwap=vwap_since(bars, session_start), minute=int(now.timestamp() // 60),
+            context=context, now=now.timestamp(),
         )
         clock = now.timestamp()
         if clock - self._peak_log_at.get(symbol, 0.0) >= PEAK_WATCH_LOG_SECONDS:
@@ -1878,7 +1902,14 @@ class MonitorLoop:
         if self.recorder is None:
             return
         try:
-            self.recorder.record_step(self._now(), snapshots, quotes)
+            now = self._now()
+            peak_inputs = {q.symbol: self._peak_inputs[q.symbol] for q in quotes
+                           if q.symbol in self._peak_inputs and
+                           0 <= now.timestamp() - self._peak_inputs[q.symbol]["asof"] <= 5}
+            if peak_inputs:
+                self.recorder.record_step(now, snapshots, quotes, peak_inputs=peak_inputs)
+            else:
+                self.recorder.record_step(now, snapshots, quotes)
         except (OSError, ValueError, TypeError) as error:
             now = time.monotonic()
             if now >= self._next_recording_warning:

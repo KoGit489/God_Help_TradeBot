@@ -132,20 +132,21 @@ def test_news_amplifies_and_never_initiates():
         assert reading.news_points == 0.0 and not reading.signal  # no technical evidence to amplify
 
     near_miss = _rollover(_fading_top())[:40]
-    plain = _read("long", near_miss)
+    params = PeakParams(exit_score=65)
+    plain = _read("long", near_miss, params=params)
     assert plain.breadth >= peak.MIN_BREADTH and not plain.signal and plain.score < plain.threshold
-    adverse = _read("long", near_miss, news=NewsSignal(1.0, 1.0, ("offering announced", "downgrade")))
+    adverse = _read("long", near_miss, news=NewsSignal(1.0, 1.0, ("offering announced", "downgrade")), params=params)
     assert adverse.news_points == pytest.approx(peak.NEWS_ADVERSE_POINTS) and adverse.signal
     assert "news: offering announced" in adverse.reasons
-    supportive = _read("long", near_miss, news=NewsSignal(-1.0, 1.0, ("upgrade",)))
+    supportive = _read("long", near_miss, news=NewsSignal(-1.0, 1.0, ("upgrade",)), params=params)
     assert supportive.news_points == pytest.approx(-peak.NEWS_SUPPORT_POINTS) and not supportive.signal
     assert supportive.score < plain.score
-    stale = _read("long", near_miss, news=NewsSignal(1.0, 0.5))
+    stale = _read("long", near_miss, news=NewsSignal(1.0, 0.5), params=params)
     assert stale.news_points == pytest.approx(0.5 * peak.NEWS_ADVERSE_POINTS)
     assert _read("long", near_miss, news=NewsSignal(1.0, 1.0), params=PeakParams(news_weight=0.0)).news_points == 0.0
     assert _read("long", near_miss, news=NewsSignal(1.0, 1.0),
                  params=PeakParams(news_weight=9.0)).news_points == pytest.approx(1.5 * peak.NEWS_ADVERSE_POINTS)
-    assert _read("long", near_miss, news=NewsSignal(float("nan"), 1.0)).news_points == 0.0
+    assert _read("long", near_miss, news=NewsSignal(float("nan"), 1.0), params=params).news_points == 0.0
 
 
 def test_news_cannot_clear_the_breadth_requirement():

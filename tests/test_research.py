@@ -72,6 +72,84 @@ def test_research_replays_real_monitor_without_account_calls(tmp_path):
     assert trade["last_exit_fill_at"] == "2026-11-24T15:59:10-05:00"
 
 
+def test_recorded_replay_supplies_the_real_peak_inputs_and_missing_inputs_veto_promotion(tmp_path, monkeypatch):
+    from god_help_tradebot.peak import PeakTracker
+    from god_help_tradebot.peakstudies import STUDY_RULES
+
+    steps = sample_day()
+    for step in steps:
+        when = datetime.fromisoformat(step["time"])
+        minute = int(when.timestamp() // 60)
+        step["peak_inputs"] = {"TEST": {
+            "rules": STUDY_RULES, "asof": when.timestamp(),
+            "bars": [[minute - i, 10, 10.01, 9.99, 10, 2000] for i in range(30, 0, -1)],
+            "context": {"trade_tape": {"asof": when.timestamp(), "values": [0.2]}},
+            "news": {"direction": "long", "pressure": 0.3, "freshness": 0.7},
+        }}
+    calls = []
+    update = PeakTracker.update
+    def capture(self, **kwargs):
+        calls.append(kwargs)
+        return update(self, **kwargs)
+    monkeypatch.setattr(PeakTracker, "update", capture)
+    config = regular_session_strategy(BotConfig())
+    result = run_research_backtest(steps, config, tmp_path / "complete", starting_cash=1000, recorded=True)
+    assert calls and all(row["bars"][-1].volume == 2000 for row in calls)
+    assert all(row["context"]["trade_tape"]["values"] == [0.2] and row["news"].pressure == 0.3 for row in calls)
+    assert result["peak_input_gaps"] == 0 and result["truncated_peak_replay"] == 0
+    old = run_research_backtest(sample_day(), config, tmp_path / "missing", starting_cash=1000, recorded=True)
+    assert old["peak_input_gaps"] > 0
+    assert not acceptable(old, {**old, "net_pnl": old["net_pnl"] + 100}, 1)
+    cut = run_research_backtest(steps[:-2], config, tmp_path / "truncated", starting_cash=1000, recorded=True)
+    assert cut["truncated_peak_replay"] == 1
+    assert not acceptable(cut, {**cut, "net_pnl": cut["net_pnl"] + 100}, 1)
+
+
+@pytest.mark.parametrize("veto", [None, "peak_input_gaps", "truncated_peak_replay", "fewer_fills", "stress"])
+def test_peak_forward_confirmation_requires_untouched_days_and_robust_replays(tmp_path, monkeypatch, veto):
+    from types import SimpleNamespace
+    from god_help_tradebot import recorded_research, research
+
+    dates = rd.trading_days(22)
+    since = dates[0].isoformat()
+    config = regular_session_strategy(BotConfig())
+    rows = [{"day": day.isoformat(), "peak_steps": 10, "eligible": True, "fingerprint": day.isoformat()}
+            for day in dates]
+    calls = []
+    class Pipeline:
+        def __init__(self, *args):
+            self.store = SimpleNamespace(today=None, days=lambda: rows)
+        def replay_day(self, day, settings, stress, baseline):
+            assert day > since
+            calls.append((day, settings.peak_exit_score, stress))
+            candidate = settings.peak_exit_score == 56
+            total = 1 if not (candidate and veto == "fewer_fills") else 0
+            profit = 12 if candidate else 10
+            if stress is not None and candidate and veto == "stress":
+                profit = 5
+            return {"net_pnl": profit, "trades": total, "traded_notional": 100,
+                    "win_rate": 1, "on_time_exit_rate": 1, "drawdown": 0, "loss_severity": 0,
+                    **({veto: 1} if veto in ("peak_input_gaps", "truncated_peak_replay") else {})}
+    monkeypatch.setattr(research, "ResearchPipeline", Pipeline)
+    proposal = {"id": "score=56,run=3", "since": since, "peak_exit_score": 56, "peak_min_run_percent": 3}
+    result = recorded_research.confirm_peak_forward(tmp_path / "research", config, proposal,
+                                                    rd.after(dates[-1]), float("inf"))
+    assert result["status"] == ("passed" if veto is None else "rejected")
+    assert len(result["days"]) == 20 and dates[-1].isoformat() not in result["days"]
+    rows[1]["fingerprint"] = "rewritten"
+    assert recorded_research.confirm_peak_forward(tmp_path / "research", config, proposal,
+                                                  rd.after(dates[-1]), float("inf"))["status"] == "rejected"
+    rows[:] = rows[:10]
+    calls.clear()
+    assert recorded_research.confirm_peak_forward(tmp_path / "research", config, proposal,
+                                                  rd.after(dates[-1]), float("inf"))["status"] == "rejected"
+    proposal.pop("forward_days")
+    proposal.pop("forward_fingerprints")
+    assert recorded_research.confirm_peak_forward(tmp_path / "research", config, proposal,
+                                                  rd.after(dates[-1]), float("inf"))["status"] == "waiting"
+    assert not calls
+
+
 @pytest.mark.parametrize("fallback", [False, True])
 def test_execution_replay_uses_recorded_selection_signals_for_both_tiers(tmp_path, fallback):
     from god_help_tradebot.selection_signals import SELECTION_RULES

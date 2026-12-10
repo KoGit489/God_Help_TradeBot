@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field, replace
-from typing import Sequence
+from typing import Any, Mapping, Sequence
 
 LONG = "long"
 SHORT = "short"
@@ -113,17 +113,19 @@ class PeakReading:
     reasons: tuple[str, ...] = ()
     signal: bool = False
     decisive: bool = False
+    study_summary: str = ""
 
     def summary(self) -> str:
         if not self.armed:
-            return f"not armed; run={self.run_percent:.2f}%"
+            return f"not armed; run={self.run_percent:.2f}%; {self.study_summary}"
         if self.abstained:
-            return f"abstain (too little data); run={self.run_percent:.2f}%"
+            return f"abstain (too little data); run={self.run_percent:.2f}%; {self.study_summary}"
         votes = " ".join(f"{name}={self.signals[name]:.2f}" for name in SIGNAL_NAMES if name in self.signals)
         reasons = f"; {', '.join(self.reasons)}" if self.reasons else ""
         return (f"score={self.score:.1f}/{self.threshold:.1f} breadth={self.breadth} health={self.health} "
                 f"run={self.run_percent:.2f}% giveback={self.giveback_percent:.2f}% "
-                f"({self.giveback_fraction * 100:.0f}% of run) news={self.news_points:+.1f} {votes}{reasons}")
+                f"({self.giveback_fraction * 100:.0f}% of run) news={self.news_points:+.1f} {votes}{reasons}; "
+                f"{self.study_summary}")
 
 
 def _clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
@@ -336,7 +338,7 @@ def _trend_signal(bars: Sequence[PeakBar], price: float, vwap: float | None, rea
         return None
     closes = [bar.close for bar in bars]
     ema9 = _ema_series(closes, 9)
-    ema20 = _ema_series(closes, 20)
+    ema21 = _ema_series(closes, 21)
     below = 0
     for close, average in zip(reversed(closes), reversed(ema9)):
         if close < average:
@@ -344,7 +346,7 @@ def _trend_signal(bars: Sequence[PeakBar], price: float, vwap: float | None, rea
         else:
             break
     best = 0.6 if below >= 2 else 0.3 if below == 1 else 0.0
-    if below >= 1 and closes[-1] < ema20[-1]:
+    if below >= 1 and closes[-1] < ema21[-1]:
         best = min(1.0, best + 0.2)
     if best >= 0.6:
         reasons.append("lost the 9-bar EMA")
@@ -429,9 +431,12 @@ class PeakAnalysis:
     health: int = 0
     signals: dict[str, float] = field(default_factory=dict)
     reasons: tuple[str, ...] = ()
+    study_points: float = 0.0
+    study_summary: str = ""
+    study_coverage: tuple[str, ...] = ()
 
 
-def analyze_peak(
+def _analyze_technical_peak(
     *,
     direction: str,
     entry_price: float,
@@ -511,6 +516,28 @@ def analyze_peak(
                         breadth, health, signals, tuple(reasons))
 
 
+def analyze_peak(
+    *, direction: str, entry_price: float, extreme: float, price: float,
+    bars: Sequence[PeakBar] = (), book: Sequence[BookSample] = (),
+    session_start_minute: int | None = None, tape_buy_share: float | None = None,
+    vwap: float | None = None, extreme_minute: int | None = None,
+    reversal_percent: float = 1.0, arm_floor_percent: float = 0.0,
+    context: Mapping[str, Any] | None = None, now: float | None = None,
+) -> PeakAnalysis:
+    from .peakstudies import study_peak
+
+    if now is not None:
+        bars = [bar for bar in bars if (bar.minute + 1) * 60 <= now]
+    analysis = _analyze_technical_peak(
+        direction=direction, entry_price=entry_price, extreme=extreme, price=price, bars=bars, book=book,
+        session_start_minute=session_start_minute, tape_buy_share=tape_buy_share, vwap=vwap,
+        extreme_minute=extreme_minute, reversal_percent=reversal_percent, arm_floor_percent=arm_floor_percent)
+    studies = study_peak(direction=direction, price=price, extreme=extreme, bars=bars, book=book,
+                         session_start_minute=session_start_minute, context=context, now=now, vwap=vwap)
+    return replace(analysis, study_points=studies.points, study_summary=studies.summary(),
+                   study_coverage=tuple(studies.signals))
+
+
 def judge_peak(analysis: PeakAnalysis, params: PeakParams | None = None, *, news: NewsSignal | None = None,
                minutes_to_close: float | None = None) -> PeakReading:
     """Apply the tunable parameters, the closing-time relief and the news amplifier to an analysis."""
@@ -518,10 +545,12 @@ def judge_peak(analysis: PeakAnalysis, params: PeakParams | None = None, *, news
     threshold = params.threshold()
     direction = analysis.direction
     if not analysis.evaluated or analysis.run_percent < params.arming_percent():
-        return PeakReading(direction, False, False, 0.0, 0.0, threshold, 0, run_percent=analysis.run_percent)
+        return PeakReading(direction, False, False, 0.0, 0.0, threshold, 0, run_percent=analysis.run_percent,
+                           study_summary=analysis.study_summary)
     if analysis.available < MIN_AVAILABLE_WEIGHT:
         return PeakReading(direction, True, True, 0.0, 0.0, threshold, 0, analysis.signals, analysis.run_percent,
-                           analysis.giveback_percent, analysis.giveback_fraction, 0, 0.0, analysis.reasons)
+                           analysis.giveback_percent, analysis.giveback_fraction, 0, 0.0, analysis.reasons,
+                           study_summary=analysis.study_summary)
     required = threshold + (10.0 if analysis.health >= 3 else 4.0 if analysis.health == 2 else 0.0)
     if minutes_to_close is not None and minutes_to_close < 30:
         required -= 6.0 * (30.0 - max(minutes_to_close, 0.0)) / 30.0
@@ -534,13 +563,13 @@ def judge_peak(analysis: PeakAnalysis, params: PeakParams | None = None, *, news
         news_points = pressure * freshness * weight * (NEWS_ADVERSE_POINTS if pressure > 0 else NEWS_SUPPORT_POINTS)
         if abs(news_points) >= 1.0:
             reasons.extend(f"news: {reason}" for reason in news.reasons[:2])
-    score = analysis.technical + news_points
     qualified = analysis.breadth >= MIN_BREADTH
+    score = analysis.technical + news_points + (analysis.study_points if qualified else 0.0)
     return PeakReading(direction, True, False, round(score, 2), round(analysis.technical, 2), round(required, 2),
                        analysis.breadth, analysis.signals, analysis.run_percent, analysis.giveback_percent,
                        analysis.giveback_fraction, analysis.health, round(news_points, 2),
                        tuple(dict.fromkeys(reasons)), qualified and score >= required,
-                       qualified and analysis.technical >= required + DECISIVE_MARGIN)
+                       qualified and analysis.technical >= required + DECISIVE_MARGIN, analysis.study_summary)
 
 
 def evaluate_peak(
@@ -558,6 +587,8 @@ def evaluate_peak(
     tape_buy_share: float | None = None,
     vwap: float | None = None,
     extreme_minute: int | None = None,
+    context: Mapping[str, Any] | None = None,
+    now: float | None = None,
 ) -> PeakReading:
     """Analyse and judge one moment of a position in a single call."""
     params = params or PeakParams()
@@ -566,6 +597,7 @@ def evaluate_peak(
         session_start_minute=session_start_minute, tape_buy_share=tape_buy_share, vwap=vwap,
         extreme_minute=extreme_minute, reversal_percent=params.reversal_percent,
         arm_floor_percent=params.arming_percent(),
+        context=context, now=now,
     )
     return judge_peak(analysis, params, news=news, minutes_to_close=minutes_to_close)
 
@@ -606,14 +638,18 @@ class PeakTracker:
                news: NewsSignal | None = None, params: PeakParams | None = None,
                minutes_to_close: float | None = None, session_start_minute: int | None = None,
                tape_buy_share: float | None = None, vwap: float | None = None,
-               minute: int | None = None) -> PeakReading:
+               minute: int | None = None, context: Mapping[str, Any] | None = None,
+               now: float | None = None) -> PeakReading:
         params = params or PeakParams()
+        if now is not None:
+            bars = [bar for bar in bars if (bar.minute + 1) * 60 <= now]
         self.observe(price, bars, minute)
         reading = evaluate_peak(
             direction=self.direction, entry_price=self.entry_price, extreme=self.extreme, price=price, bars=bars,
             book=book, news=news, params=params, minutes_to_close=minutes_to_close,
             session_start_minute=session_start_minute, tape_buy_share=tape_buy_share, vwap=vwap,
             extreme_minute=self.extreme_minute,
+            context=context, now=now,
         )
         self.consecutive = self.consecutive + 1 if reading.signal else 0
         self.best_score = max(self.best_score, reading.score)
@@ -628,7 +664,8 @@ class PeakTracker:
 
 def analyze_series(direction: str, bars: Sequence[PeakBar], entry_index: int, entry_price: float, *,
                    deadline_index: int | None = None, session_start_minute: int | None = None,
-                   reversal_percent: float = 1.0, arm_floor_percent: float = 0.0) -> list[PeakAnalysis]:
+                   reversal_percent: float = 1.0, arm_floor_percent: float = 0.0,
+                   contexts: Mapping[int, Mapping[str, Any]] | None = None) -> list[PeakAnalysis]:
     """One analysis per completed bar from the entry bar up to (not including) the deadline bar, each using only
     what was known at that bar's close. `bars` may start before the entry to warm the indicators up."""
     if not 0 <= entry_index < len(bars):
@@ -653,9 +690,10 @@ def analyze_series(direction: str, bars: Sequence[PeakBar], entry_index: int, en
             extreme, extreme_minute = favourable, bar.minute
         analyses.append(analyze_peak(
             direction=direction, entry_price=entry_price, extreme=extreme, price=bar.close,
-            bars=bars[max(0, index + 1 - LOOKBACK_BARS):index + 1], session_start_minute=session_start_minute,
+            bars=bars[:index + 1], session_start_minute=session_start_minute,
             vwap=notional / volume if volume > 0 else None, extreme_minute=extreme_minute,
             reversal_percent=reversal_percent, arm_floor_percent=arm_floor_percent,
+            context=(contexts or {}).get(bar.minute + 1), now=(bar.minute + 1) * 60.0,
         ))
     return analyses
 

@@ -58,7 +58,7 @@ from .screen import (
 from .webull_history import MAX_M1_KEYS, M1_BUDGET, normalize_symbol
 from .selection_signals import BENCHMARKS, MAX_HISTORY, MIN_HISTORY, SELECTION_RULES, SelectionArchive
 
-LAB_VERSION = 8
+LAB_VERSION = 9
 ENTRY_RULES = "opening-cohort-single-buffered-limit-next-open-v2"
 STARTING_CASH = 100_000.0
 REPORT_FILE = "strategy-lab.json"
@@ -1208,10 +1208,9 @@ def detector_stamp() -> str:
     digest = hashlib.sha256(json.dumps([peak.WEIGHTS, peak.THRESHOLD_BOUNDS, peak.MIN_AVAILABLE_WEIGHT,
                                         peak.BREADTH_STRENGTH, peak.MIN_BREADTH, peak.DECISIVE_MARGIN,
                                         peak.LOOKBACK_BARS], sort_keys=True).encode())
-    try:
-        digest.update(Path(peak.__file__).read_bytes())
-    except (OSError, TypeError):
-        pass
+    from . import peakstudies
+    for module in (peak, peakstudies):
+        digest.update(Path(module.__file__).read_bytes())
     return digest.hexdigest()[:16]
 
 
@@ -2119,14 +2118,20 @@ def findings_payload(state: dict[str, Any], moment: datetime, fingerprint: str, 
     latest = state["history"][-1] if state["history"] else None
     published = (state.get("peak") or {}).get("published")
     parameters = published_parameters(published)
+    forward = published.get("forward", {}) if isinstance(published, dict) else {}
+    if forward.get("status") != "passed":
+        parameters = {}
     evidence = published.get("evidence") if parameters else (report.get("peak") or {}).get("evidence")
     return {
         "version": LAB_FINDINGS_VERSION, "lab_version": LAB_VERSION, "strategy_epoch": STRATEGY_EPOCH,
         "generated_at": moment.date().isoformat(), "checked_at": moment.isoformat(), "fingerprint": fingerprint,
         "summary": (f"{latest['day']} {latest['scenario']}: {latest['action']} - {latest['note']}"
-                    if latest else "no strategy lab decision yet"),
+                    if latest else "no strategy lab decision yet") +
+                   (f"; recorded forward={forward.get('status', 'waiting')}; live parameters withheld"
+                    if published and not parameters else ""),
         "parameters": parameters, "promoted": bool(parameters), "candidate": published["id"] if parameters else None,
         "evidence": evidence if isinstance(evidence, dict) else {},
+        "recorded_forward": forward,
     }
 
 
@@ -2171,7 +2176,23 @@ def _recent_picks(days: list[DayPicks], selections: dict[str, dict[int, Pick]], 
     return lines
 
 
-def _write_outputs(root: Path, state: dict[str, Any], report: dict[str, Any], moment: datetime, fingerprint: str) -> None:
+def _write_outputs(root: Path, state: dict[str, Any], report: dict[str, Any], moment: datetime, fingerprint: str,
+                   config: BotConfig, budget: Budget) -> None:
+    from .recorded_research import confirm_peak_forward
+
+    published = (state.get("peak") or {}).get("published")
+    if published_parameters(published):
+        published["forward"] = confirm_peak_forward(root, config, published, moment, budget.deadline)
+        report["recorded_forward"] = published["forward"]
+        logging.getLogger("god_help_tradebot.strategy_lab").info(
+            "[lab_forward] candidate=%s status=%s days=%d/20; %s", published["id"],
+            published["forward"]["status"], len(published["forward"].get("days", [])),
+            published["forward"].get("note", "recorded confirmation"))
+    report["peak_input_contract"] = {
+        "rules": "peak-context-ema921-v1", "ema_periods": [9, 21],
+        "historical": "bar-derived studies only; absent context never reconstructed from future observations",
+        "promotion": "requires subsequent recorded confirmation with live inputs, costs, stress and no fill regression",
+    }
     state["last_run"] = {"key": report["run_key"], "at": moment.isoformat()}
     write_json(root / STATE_FILE, state)
     write_json(root / FINDINGS_FILE, {**findings_payload(state, moment, fingerprint, report),
@@ -2314,7 +2335,7 @@ def _run(root: Path, config: BotConfig, moment: datetime, log: LabLog, budget: B
                 {"day": today.isoformat(), "scenario": scenario.name, "action": "reused", "note": note}
             ])[-HISTORY_LIMIT:]
             log("lab_reuse", f"{scenario.name}: {note}")
-            _write_outputs(root, state, previous, moment, fingerprint)
+            _write_outputs(root, state, previous, moment, fingerprint, config, budget)
             return previous
         # Changing data (the collector adds pages every minute) is not replayed more than once per interval.
         try:
@@ -2387,7 +2408,7 @@ def _run(root: Path, config: BotConfig, moment: datetime, log: LabLog, budget: B
         _interrupted(report, state, today, scenario, log, f"time budget exhausted during {budget.stage}")
     report["published"] = _published_block(state)
     log("lab_limits", " | ".join(LIMITS))
-    _write_outputs(root, state, report, moment, fingerprint)
+    _write_outputs(root, state, report, moment, fingerprint, config, budget)
     return report
 
 

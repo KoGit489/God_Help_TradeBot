@@ -117,12 +117,13 @@ for attempt in {1..30}; do
   systemctl is-active --quiet tradebot
   [[ $(systemctl show tradebot --no-pager -p InvocationID --value) == "$invocation" ]]
   logs=$(journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation" |
-    sed -nE '/\[(account_ready|account_buying_power|regular_session_mode|fallback_policy|daily_reviews_ready|peak_study_ready|peak_news_ready|peak_news_wait|trade_review_ready|selection_signal_policy)\]/p')
+    sed -nE '/\[(account_ready|account_buying_power|regular_session_mode|fallback_policy|daily_reviews_ready|peak_study_ready|peak_context_ready|peak_news_ready|peak_news_wait|trade_review_ready|selection_signal_policy)\]/p')
   if [[ $logs == *"[account_ready]"* && $logs == *"[fallback_policy] enabled=True inverse=True starts=0m"* &&
         $logs == *"scan_until=eligible_pick_or_cutoff; retain_marketable_limits=True; pages_per_poll=3; stop_chunks=distinct"* &&
         $logs == *"scan starts 30 minutes before the open; CORE LIMIT entries"* &&
         $logs == *"[daily_reviews_ready] strategy=regular-peak-v3"* && $logs == *"paused=False"* &&
         $logs == *"[peak_study_ready] sensitivity main="* && $logs == *"exits are LIMIT orders"* &&
+        $logs == *"[peak_context_ready] peak-context-ema921-v1;"* &&
         $logs == *"[selection_signal_policy] rules=matched-m5-volume-market-strength-v1"* ]] &&
       grep -Eq 'startup buying power \$[0-9,.]*[1-9][0-9,.]* ' <<<"$logs"; then
     printf '%s\n' "$logs"

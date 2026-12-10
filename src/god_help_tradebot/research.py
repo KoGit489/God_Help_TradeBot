@@ -19,7 +19,7 @@ from .schedule import EASTERN, order_window_open
 
 
 BOUNDS = {"max_limit_slippage_percent": (0.1, 0.5), "entry_chase_polls": (1, 4), "exit_chase_polls": (1, 4)}
-LAB_FINDINGS_VERSION = 4
+LAB_FINDINGS_VERSION = 5
 MINIMUMS = {"training": 100, "validation": 50, "holdout": 30, "shadow": 30}
 # The recorded tier works at roughly one trade a day, so its trade quotas are small but each stage is stricter
 # (every fold, the holdout and every stress scenario individually; effect size; seeded bootstrap; forward shadow).
@@ -27,7 +27,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "regular-peak-v3-limit-exits-multi-signal-peak-v14"
+EXECUTION_RULES = "regular-peak-v3-context-ema921-recorded-inputs-v15"
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
                    "rejected_stress", "rejected_shadow", "promotion_unapplied")
 # Every promotion must survive each scenario, including thin books while entries are open.
@@ -290,6 +290,7 @@ def acceptable(baseline: dict[str, Any], candidate: dict[str, Any], minimum: int
     keys = ("net_pnl", "drawdown", "loss_severity", "on_time_exit_rate", "win_rate")
     if any(not isinstance(result, dict) or any(not math.isfinite(float(result.get(key, float("nan")))) for key in keys)
            or result.get("errors") or result.get("missing_signals") or result.get("open_exposure")
+           or result.get("peak_input_gaps") or result.get("truncated_peak_replay")
            or result.get("trades", 0) < minimum for result in (baseline, candidate)):
         return False
     # Fills outrank profit: a setting that gets fewer orders filled than the baseline is never an improvement.

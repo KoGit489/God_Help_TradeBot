@@ -330,7 +330,7 @@ def test_compact_day_rebuilds_each_entry_attempt_as_one_executable_step(tmp_path
     assert (meta["lines"], meta["steps"], meta["entry_steps"], meta["eligible"], meta["drops"], meta["placeholders"]) == (
         19, 13, 1, True, {}, 3)
     assert meta["hash"] == hashlib.sha256(raw.read_bytes()).hexdigest()
-    assert meta["compact"] == f"{day.isoformat()}-{meta['hash'][:12]}-c1.jsonl"
+    assert meta["compact"] == f"{day.isoformat()}-{meta['hash'][:12]}-c2.jsonl"
     entry = steps[2]  # the 09:30 attempt: snapshots, confirmations and the executable quote are one step
     assert entry["time"] == rd.at(day, "09:30:02").isoformat() and [row["symbol"] for row in entry["snapshots"]] == ["TEST"]
     assert entry["quotes"][0]["asof"] == entry["time"] and entry["confirmations"]["TEST"]["bullish"]["passed"] is True
@@ -552,3 +552,67 @@ def test_paired_bootstrap_is_deterministic_and_reports_a_lower_bound():
     noisy = paired_bootstrap([10, -9, 8, -10, 9, -8, 7, -9, 8, -9], "seed")
     assert noisy["lower"] < 0 < noisy["upper"]
     assert paired_bootstrap([], "seed")["n"] == 0
+
+
+def test_live_peak_bars_context_and_news_survive_recording_and_compaction(tmp_path):
+    from test_daily_peak import _PeakRun, momentum, _NewsStub
+    from god_help_tradebot.peak import NewsSignal
+    from god_help_tradebot.recorder import SessionRecorder, load_recorded_day
+    from god_help_tradebot.recorded_history import compact_day, read_compact
+    from god_help_tradebot.peakstudies import clean_peak_input
+    from god_help_tradebot.backtest import ResearchBroker, ExecutionStress
+
+    live = _PeakRun(tmp_path, momentum, news=_NewsStub(NewsSignal(0.5, 0.8)))
+    live.loop.recorder = SessionRecorder(tmp_path / "data")
+    live.poll()
+    live.poll()
+    source, = (tmp_path / "data").glob("*.jsonl")
+    raw = load_recorded_day(source)
+    recorded = [row["peak_inputs"]["TEST"] for row in raw if "peak_inputs" in row]
+    assert len(recorded) == 2 and "bars" in recorded[0] and "bars" not in recorded[1]
+    assert recorded[0]["bars"][-1][-1] > 0
+    assert recorded[0]["news"] == {"direction": "long", "pressure": 0.5, "freshness": 0.8}
+    meta = compact_day(source, live.clock.date(), tmp_path / "compact")
+    assert meta["peak_steps"] == 2 and not meta["drops"]
+    replay = ResearchBroker(1000, ExecutionStress())
+    for step in read_compact(tmp_path / "compact" / meta["compact"]):
+        replay.now = datetime.fromisoformat(step["time"])
+        for symbol, raw_peak in step.get("peak_inputs", {}).items():
+            clean = clean_peak_input(raw_peak, replay.now.timestamp())
+            assert clean is not None
+            replay.peak_inputs[symbol] = {**replay.peak_inputs.get(symbol, {}), **clean}
+    assert replay.recent_minute_bars("TEST", replay.now) == live.bars
+    assert replay.peak_inputs["TEST"]["news"] == recorded[0]["news"]
+
+
+def test_compaction_does_not_attach_later_peak_inputs_to_a_pending_earlier_step(tmp_path):
+    from god_help_tradebot.recorded_history import compact_day, read_compact
+    from god_help_tradebot.peakstudies import STUDY_RULES, clean_peak_input
+
+    day = date(2026, 12, 9)
+    first, later = rd.at(day, "10:00:00"), rd.at(day, "10:03:00")
+    evidence = {"rules": STUDY_RULES, "asof": later.timestamp(), "context": {},
+                "news": {"direction": "long", "pressure": 0.2, "freshness": 1},
+                "bars": [[int(later.timestamp() // 60) - 1, 10, 11, 9, 10, 500]]}
+    lines = [
+        {"time": first.isoformat(), "snapshots": [rd.snapshot_row("TEST", 10, 300000)],
+         "quotes": [rd.quote_row("TEST", 10, first)]},
+        {"time": later.isoformat(), "quotes": [rd.quote_row("TEST", 10, later)],
+         "peak_inputs": {"TEST": evidence}},
+    ]
+    source = rd.write_lines(tmp_path / "raw", day, lines)
+    meta = compact_day(source, day, tmp_path / "compact")
+    steps = list(read_compact(tmp_path / "compact" / meta["compact"]))
+    assert len(steps) == 2 and "peak_inputs" not in steps[0]
+    assert clean_peak_input(steps[1]["peak_inputs"]["TEST"], later.timestamp()) == evidence
+
+
+@pytest.mark.parametrize("age, expected", [(0, 0.7), (91, 0)])
+def test_monitor_replay_never_refreshes_stale_news(tmp_path, age, expected):
+    from test_daily_peak import _PeakRun, momentum
+
+    live = _PeakRun(tmp_path, momentum)
+    live.broker.peak_inputs = {"TEST": {"asof": (live.clock + timedelta(seconds=5)).timestamp() - age,
+                                      "news": {"direction": "long", "pressure": 0.7, "freshness": 1}}}
+    live.poll()
+    assert live.loop._peak_inputs["TEST"]["news"]["pressure"] == expected

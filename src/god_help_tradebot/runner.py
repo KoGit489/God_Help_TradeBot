@@ -43,6 +43,7 @@ WIN_RATE_EVENTS = frozenset({"trade_completed", "fallback_trade_completed", "los
 # The peak study's live watch, its exit orders, and the grading of every exit against the best price of the day.
 PEAK_EVENTS = frozenset({
     "peak_watch", "peak_bar_extremes", "peak_review_wait", "peak_window_missed", "peak_news", "peak_news_wait",
+    "peak_context_wait",
     "main_peak_result", "fallback_peak_result", "main_peak_review", "fallback_peak_review",
     "main_peak_investigation", "fallback_peak_investigation",
 })
@@ -335,6 +336,7 @@ def run_bot(
         mover_archive=MoverListArchive(Path(data_dir) / "top_movers") if config.daily_peak_mode else None,
     )
     news_status = None
+    peak_context = None
     if config.daily_peak_mode:
         daily = performance_store.data["daily_reviews"]
         logger.info("[fallback_policy] enabled=%s inverse=%s starts=%sm after the open; broker-held 10%% stop, no target; peak exit or closing-minute LIMIT exit; "
@@ -358,6 +360,12 @@ def run_bot(
                     len(daily["main"]), len(daily["fallback"]), loop.config.peak_exit_score,
                     loop.config.peak_min_run_percent, loop.config.peak_confirm_polls, loop.config.peak_news_weight)
         loop.peak_news = _start_peak_news(logger, loop.config)
+        if isinstance(broker, WebullSandboxBroker) and broker.session is not None:
+            from .peakcontext import PeakContextService
+            peak_context = loop.peak_context = PeakContextService(broker.session.data_client, logger)
+        logger.info("[peak_context_ready] peak-context-ema921-v1; 10 supplementary studies plus EMA 9/21; "
+                    "bounded grouped evidence, no independent votes; missing sources abstain; "
+                    "sector-ETF breadth proxy; options use sampled gamma/OI, not dealer inventory")
         if loop.peak_news is not None:
             news_status = _NewsStatusLog(
                 loop.peak_news,
@@ -472,6 +480,8 @@ def run_bot(
             else:
                 time.sleep(loop.error_backoff_seconds if backoff else interval)
     finally:
+        if peak_context is not None:
+            peak_context.close()
         if use_events:
             loop.stop_event_stream()
         if research_worker is not None:

@@ -74,6 +74,15 @@ calendar, so 15:59 on a normal day).
   If a stop cancellation is in progress, the bot polls it, accounts for racing
   fills and retries the remaining position in the same session. `exit_delayed`
   is a journal warning after 30 seconds, not a guarantee of execution.
+- **Supplementary peak studies (both tiers).** Sector-ETF breadth, sector-versus-SPY strength,
+  VWAP extension, prior-session levels, opening-range failures, fresh classified trade tape,
+  spread/depth deterioration, volatility expansion, sampled options gamma/open-interest concentration,
+  prior-day time-of-day reversals, and 9/21 EMA studies supplement the existing detector.
+  Correlated studies share budgets (at most +8/-4 score points altogether); they cannot arm
+  the detector, add independent votes or bypass confirmation. The 3% arming floor is unchanged.
+  `peak_watch` reports the readings even when unarmed, including unavailable sources.
+  Unknown sectors, delayed tape, absent options permissions and thin history stay unavailable,
+  not invented. Options concentration is not known dealer inventory; ETF breadth is a proxy.
 - **Four loggers, 4 of 5 each:** win rate, Top Gainer/Loser list, Top 3 list and the
   **peak logger**. A miss makes persistent adjustments and logs why. Each writes its own
   file beside `bot.log` (`win_rate.log`, `top_mover.log`, `top3_mover.log`,
@@ -84,10 +93,11 @@ calendar, so 15:59 on a normal day).
   exit sensitivity (later exits when they were early, earlier when late), persistently
   across restarts, and every miss is investigated in the log. Main picks remain eligible
   for both list reviews; placement is a goal, not a guarantee.
-- **New review epoch (`regular-peak-v3`).** The older win-rate grades, the gates they
+- **Review epoch (`regular-peak-v3`).** The older win-rate grades, the gates they
   tightened and the execution refinement are archived, not deleted, and restart because
   the exit policy they measured is gone. The Top Gainer/Loser and Top-3 histories and the
-  profit reserve carry over.
+  profit reserve carry over. These supplementary studies keep that epoch and its existing
+  reviews; only the incompatible lab and execution-research evidence is re-evaluated.
 - **Strategy lab (tunes the peak exit, within bounds).** The research worker replays the
   stored five-minute (180-day) and one-minute bars through the same peak detector the bot runs,
   grades every exit with the peak logger's rule, and tests the configured `peak_exit_score` and
@@ -99,13 +109,23 @@ calendar, so 15:59 on a normal day).
   worse under slippage, late-entry, gap-through, borrow-denied and recent-regime stress. The
   one-minute tape can only veto. The same candidate must qualify on two runs with new data,
   changes are at least three days apart, and a published pair is withdrawn after two runs in
-  which it is no longer non-inferior. The bot applies a publication only while flat. The
+  which it is no longer non-inferior. A qualifying bar-study proposal must additionally pass
+  the first 20 eligible recorded days *after* it was frozen: paired improvement, bootstrap,
+  both half-windows and all execution stresses, with no reduction in fills. Missing peak
+  inputs or a price path cut short before the candidate exits veto publication. This forward
+  check is long-only because borrow evidence is not recorded; it does not validate short fills.
+  The bot applies a publication only while flat. The
   default is no change. The lab logs to `strategy_lab.log` (`[lab_progress]` every 15 seconds,
   resumable from `research/lab-cache`), and can never touch the stop, the closing minute or the
   exit pricing. Its replays have no historical news or order book and read five-minute bars
   where the live detector reads one-minute bars, so it is a calibrator, not proof. The opening
   selection proxy does not reconstruct the live post-open fallback scanner or its fills.
   Old research results are archived before re-evaluation.
+- **Replay fidelity.** New recorder rows retain the actual completed M1 bars and volume,
+  dated supplementary context and direction-aware news used by the live detector. Unchanged
+  bar windows are stored once, not every poll. Historical bar-only studies report missing
+  context rather than retroactively fetching today's news/options. Old recordings remain
+  readable, but insufficient peak evidence cannot authorize a promotion.
 - **Logs and history are retained.** When the epoch changes, the deploy script moves the
   previous logs into the release backup folder and the new epoch starts fresh ones;
   nothing is deleted.

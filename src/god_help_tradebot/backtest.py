@@ -43,6 +43,7 @@ from .execution_evidence import align_observations, executable, fresh, observed_
 from .monitor import LoopSummary, MonitorLoop
 from .paper import OrderSide, OrderStatus, OrderType, PaperOrder, PaperBroker, Position, Quote
 from .peak import PeakBar
+from .peakstudies import clean_peak_input
 from .screen import MarketSnapshot, ProfiledCandidate
 from .schedule import EASTERN, equity_order_session, extended_close, get_trading_session, order_window_open, trading_period_day
 from .state import EquityPerformanceStore
@@ -360,6 +361,7 @@ class _ReplayBroker(PaperBroker):
         self._expirations: dict[int, datetime] = {}
         self.quote_times: dict[str, datetime] = {}
         self._tapes: dict[str, MinuteTape] = {}
+        self.peak_inputs: dict[str, dict[str, Any]] = {}
 
     @property
     def now(self) -> datetime:
@@ -451,6 +453,11 @@ class _ReplayBroker(PaperBroker):
 
     def recent_minute_bars(self, symbol: str, now: datetime) -> list[PeakBar] | None:
         """Completed minutes strictly before `now`'s minute, oldest first; None until a minute has completed."""
+        observed = self.peak_inputs.get(symbol.upper())
+        if observed is not None:
+            if not 0 <= now.timestamp() - observed["asof"] <= 90:
+                return None
+            return [PeakBar(*row) for row in observed.get("bars", []) if row[0] < int(now.timestamp() // 60)]
         tape = self._tapes.get(symbol.upper())
         return None if tape is None else tape.completed(int(now.timestamp() // 60))
 
@@ -716,6 +723,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     broker.now = first[0]
     current_signals: dict[str, Any] = {}
     missing = 0
+    peak_input_gaps = 0
 
     def confirmation(symbol: str, direction: str = "bullish") -> Any:
         nonlocal missing
@@ -748,6 +756,13 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     waits = _WaitCounter(sided=recorded)
     for index, (when, step) in enumerate(chain((first,), steps)):
         broker.now = when
+        for symbol, raw in step.get("peak_inputs", {}).items():
+            observed = clean_peak_input(raw, when.timestamp())
+            if observed is None:
+                raise ValueError("invalid or incompatible peak observation in replay")
+            prior = broker.peak_inputs.get(symbol, {})
+            broker.peak_inputs[symbol] = {**prior, **observed}
+            loop._peak_bars.pop(symbol, None)
         elapsed_days = (when.date() - previous_day).days
         if elapsed_days > 0:
             borrowing = sum((abs(position.quantity) * position.average_price for position in broker.positions.values() if position.quantity < 0), Decimal("0"))
@@ -826,6 +841,12 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                      for snapshot in map(_snapshot_from, rows) if not broker.outage]
         loop.snapshot_provider = lambda: snapshots
         if not broker.outage:
+            if config.daily_peak_mode and recorded:
+                for symbol in ledger.data["active"]:
+                    observed = broker.peak_inputs.get(symbol)
+                    if (observed is None or not 0 <= when.timestamp() - observed["asof"] <= 90
+                            or not observed.get("bars")):
+                        peak_input_gaps += 1
             waits.observe(broker)
             poll = loop.run_once()
             for entry in poll.entries:
@@ -845,6 +866,9 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         peak_equity = max(peak_equity, equity)
         if peak_equity > 0:
             drawdown = max(drawdown, (peak_equity - equity) / peak_equity)
+    session = get_trading_session(broker.now.date())
+    truncated_peak_replay = int(bool(recorded and config.daily_peak_mode and ledger.data["active"]
+                                    and session is not None and broker.now < session.exit_time))
     if recorded:
         errors += _settle_recorded_end(loop, broker, waits)
     for order_id, tier in limit_tiers.items():
@@ -880,6 +904,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     exposed = (bool(ledger.data["active"]) or any(position.quantity for position in broker.positions.values())
                if recorded else bool(ledger.data["active"] or ledger.data["orders"]))
     return {"trades": len(ledger.data["trades"]), "net_pnl": float(gross - broker.costs + income), "drawdown": float(drawdown),
+            "peak_input_gaps": peak_input_gaps, "truncated_peak_replay": truncated_peak_replay,
             "on_time_exit_rate": on_time / len(attempts) if attempts else 0.0, "missed_exit_windows": missed,
             "closed_drawdown": closed_drawdown,
             "loss_severity": float(max((-value for value in returns if value < 0), default=Decimal("0"))),

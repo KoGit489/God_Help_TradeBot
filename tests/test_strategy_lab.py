@@ -611,12 +611,21 @@ def test_only_a_complete_pair_inside_the_bounds_is_ever_published(published):
 def test_the_published_pair_is_exactly_what_the_monitor_accepts(pair):
     state = {"history": [{"day": "2026-03-02", "scenario": "baseline", "action": "promoted", "note": "n"}],
              "peak": {"published": {"id": "c", "peak_exit_score": pair[0], "peak_min_run_percent": pair[1],
-                                    "evidence": {"samples": 160}}}}
+                                    "evidence": {"samples": 160}, "forward": {"status": "passed"}}}}
     findings = lab.findings_payload(state, MOMENT, "fp", {})
     assert lab_parameters(findings) == dict(zip(lab.LAB_PARAMETERS, map(float, pair)))
     assert findings["promoted"] and findings["candidate"] == "c" and findings["evidence"] == {"samples": 160}
     assert findings["version"] == LAB_FINDINGS_VERSION and findings["strategy_epoch"] == lab.STRATEGY_EPOCH
     assert findings["summary"].startswith("2026-03-02 baseline: promoted") and "advisory_only" not in findings
+
+
+@pytest.mark.parametrize("status", ["waiting", "resuming", "rejected"])
+def test_bar_lab_success_is_not_published_without_recorded_forward_confirmation(status):
+    state = {"history": [], "peak": {"published": {"id": "c", "peak_exit_score": 56, "peak_min_run_percent": 3,
+                                                  "forward": {"status": status}}}}
+    findings = lab.findings_payload(state, MOMENT, "fp", {})
+    assert findings["parameters"] == {} and not findings["promoted"]
+    assert findings["recorded_forward"]["status"] == status
 
 
 @pytest.mark.parametrize("score, run, size", [(62.0, 3.0, 35), (50.0, 1.0, 12), (80.0, 5.0, 12), (52.0, 4.5, 20), (67.0, 1.2, 28)])
@@ -1047,6 +1056,8 @@ def findings_of(root):
 
 
 def test_a_planted_candidate_is_published_after_two_new_data_runs_then_withdrawn_when_it_stops_working(research, monkeypatch):
+    from god_help_tradebot import recorded_research
+    monkeypatch.setattr(recorded_research, "confirm_peak_forward", lambda *args: {"status": "passed"})
     root, first = research
     for name, value in (("MIN_CONFIRM_SAMPLES", 24), ("MIN_CONFIRM_DAYS", 18), ("MIN_STRESS_SAMPLES", 4)):
         monkeypatch.setattr(lab, name, value)  # the small synthetic archive stands in for months of data

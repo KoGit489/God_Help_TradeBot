@@ -28,9 +28,10 @@ from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping, Sequenc
 
 from .backtest import MinuteTape, _snapshot_from
 from .execution_evidence import fresh, observed_quote, source_time
+from .peakstudies import clean_peak_input
 from .schedule import EASTERN, get_trading_session, order_window_open
 
-COMPACT_VERSION = 1
+COMPACT_VERSION = 2
 CHAIN_SECONDS = 120.0  # one entry attempt (snapshots -> confirmations -> execution quote) is far shorter
 CAPTURE_BEFORE_OPEN = timedelta(minutes=60)
 CAPTURE_AFTER_CLOSE = timedelta(minutes=5)
@@ -139,6 +140,8 @@ class _DayBuilder:
         self.tapes: dict[str, MinuteTape] = {}
         self.emitted: dict[str, int] = {}
         self.books: dict[tuple[str, str], tuple[str, ...]] = {}
+        self.peak_inputs: dict[str, dict[str, Any]] = {}
+        self.peak_steps = 0
 
     def drop(self, reason: str) -> None:
         self.drops[reason] += 1
@@ -184,6 +187,14 @@ class _DayBuilder:
         confirmations = row.get("confirmations")
         snapshots = snapshots if isinstance(snapshots, list) else []
         quotes = [quote for quote in quotes if isinstance(quote, dict)] if isinstance(quotes, list) else []
+        if self.group is not None and (snapshots or (quotes and (when - self.group.start).total_seconds() > CHAIN_SECONDS)):
+            self._close()
+        for symbol, raw in (row.get("peak_inputs") or {}).items() if isinstance(row.get("peak_inputs"), dict) else ():
+            peak = clean_peak_input(raw, when.timestamp())
+            if peak is None:
+                self.drop("bad_peak_input")
+            else:
+                self.peak_inputs[symbol] = {**self.peak_inputs.get(symbol, {}), **peak}
         if snapshots:
             self._start(when, snapshots, quotes)
         elif quotes:
@@ -306,6 +317,10 @@ class _DayBuilder:
         confirmations = {symbol: dict(directions) for symbol, directions in self.pending.items()}
         _merge(confirmations, group.confirmations)
         step: dict[str, Any] = {"time": when.isoformat(), "snapshots": rows, "quotes": quotes, "bars": bars}
+        peak_inputs = {symbol: self.peak_inputs.pop(symbol) for symbol in sorted(symbols) if symbol in self.peak_inputs}
+        if peak_inputs:
+            step["peak_inputs"] = peak_inputs
+            self.peak_steps += 1
         if confirmations:
             step["confirmations"] = confirmations
         try:
@@ -331,7 +346,8 @@ class _DayBuilder:
                 "bars": self.bars, "entry_steps": self.entry_steps, "eligible": self.entry_steps > 0,
                 "symbols": sorted(self.symbols)[:40], "placeholders": self.placeholders,
                 "first": self.first.isoformat() if self.first else None,
-                "last": self.last.isoformat() if self.last else None, "drops": dict(self.drops)}
+                "last": self.last.isoformat() if self.last else None, "drops": dict(self.drops),
+                "peak_steps": self.peak_steps}
 
 
 def _lines(handle: BinaryIO, digest: Any) -> Iterator[bytes | None]:
@@ -523,7 +539,7 @@ class ReplayCache:
 
 SUM_KEYS = ("trades", "net_pnl", "fees", "gross_pnl", "errors", "missing_signals", "fill_events", "wins",
             "exit_attempts", "on_time_exits", "traded_notional", "missed_exit_windows", "overnight_trades",
-            "overnight_gross_pnl", "profit_reserve", "order_attempts")
+            "overnight_gross_pnl", "profit_reserve", "order_attempts", "peak_input_gaps", "truncated_peak_replay")
 
 
 def combine_days(items: Sequence[tuple[str, Mapping[str, Any]]]) -> dict[str, Any]:

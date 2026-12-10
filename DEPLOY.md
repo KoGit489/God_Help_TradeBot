@@ -243,6 +243,37 @@ archives and restarts the win-rate reviews.
   exit, and the closing minute and the 10% stop remain the backstops. A peak exit is logged
   as `exit_triggered ... peak_exit_order: <score, signals>`; `peak_watch` lines show the
   live reading about once a minute.
+- **Supplementary peak studies (`peak-context-ema921-v1`, main and fallback).**
+  These are additional hypotheses, not proven peak predictors:
+
+  | Study | Evidence and limits |
+  | --- | --- |
+  | Market breadth | Fraction of the fixed eleven sector ETFs above their regular-session opens; a sector-participation proxy, not exchange-wide advance/decline counts. All eleven must be fresh. |
+  | Sector strength | Mapped sector ETF's return since open minus SPY's same-session return. Explicit mappings in `peakcontext.SYMBOL_SECTORS`; unknown symbols abstain rather than guessing from the ticker. |
+  | VWAP extension | Favorable extreme's distance from session VWAP in ATR units, corroborated by a pullback. Requires the session's opening bars, not a clipped rolling-window VWAP. |
+  | Prior-session levels | Rejection near the previous completed session's high/low and close. Today's incomplete daily bar is excluded. |
+  | Opening range | A failed break beyond the first fifteen regular-session minutes; unavailable before that range completes or if its bars are missing. |
+  | Trade tape | Buy share of actual classified prints from the last 60 seconds. Delayed Webull ticks cannot count as current flow. |
+  | Liquidity | Widening spreads or declining executable-side displayed depth, accompanied by a pullback. Displayed quotes are not proof of trades or hidden liquidity. |
+  | Volatility | ATR expansion against the preceding window, accompanied by a pullback. Compression alone is not treated as a reversal. |
+  | Options positioning | Concentration of positive gamma times open interest across at least three strikes in a bounded, near-money, front-expiry sample (up to 20 contracts from one contract page). Tests rejection near the dominant strike, not the sign of dealer inventory. OI is the feed's published inventory statistic, not intraday flow. |
+  | Time of day | Prior completed sessions' fifteen-minute reversal frequency, separately after up/down moves. At least ten trials per direction in a time bucket; at most two pages of 1,200 M5 bars. Never uses the current day's later prices. |
+  | EMA 9/21 | Price loss, crossover and slopes of the 9- and 21-bar exponential moving averages. At least 21 completed bars; live M1 versus historical M5 horizons are explicitly different. |
+
+  The six correlated groups (market/sector, price levels, liquidity/tape, volatility/time,
+  options, EMA) share a total +8/-4-point budget. They cannot create technical votes,
+  bypass the existing arming/minimum-evidence requirements, or make a reading decisive.
+  `peak_watch` includes study values and `unavailable=...` even when the detector is not armed.
+  **The configured 3% minimum run remains unchanged**; extra studies alone would not have
+  armed AVGO's 1.61% run.
+
+  The background collector makes at most one refresh batch per minute for the held symbol.
+  Prior-session and time-of-day history is cached daily (failed reads retry hourly); the bounded options sample refreshes
+  every five minutes. Missing entitlements/SDK methods or failed requests produce
+  `peak_context_wait` without blocking orders. Source timestamps expire independently:
+  breadth/sector 90 seconds, tape 60 seconds, options 10 minutes, prior-day studies one day.
+  No additional vendor account is required, but Webull's relevant data permissions are.
+  Confirm actual availability in the logs; code support does not imply feed entitlement.
 - **Exit orders are LIMIT orders priced to fill.** Every regular-session exit (peak,
   closing minute, stop-loss trigger, failed protection, overdue or recovery) is a limit
   priced through the far side of the book: a sell at the lower of the bid and the last
@@ -779,11 +810,32 @@ credentials. Each run:
 5. **Publication.** The same candidate must qualify on two runs with genuinely new data (a
    re-read of unchanged pages never counts), changes are at least three days apart, and a
    published pair is withdrawn after two new-data runs in which it is no longer non-inferior.
-   Only then does `research/lab-findings.json` carry `parameters` (`peak_exit_score` and
+   A bar-study qualification is now a **proposal**, not permission to change live settings.
+   It must also pass the first 20 eligible recorded days strictly after the proposal date,
+   with at least 20 baseline and candidate trades, positive paired-bootstrap lower bound,
+   the execution research effect-size gate, non-inferiority in both ten-day halves, and all
+   five execution stress scenarios. Fewer fills, missing peak observations, or a recorded
+   price path that ends before a candidate exit veto promotion. The window freezes once
+   selected, including its file fingerprints; changed or missing files reject the evidence.
+   A failed candidate cannot retry against a more flattering later window.
+   Completed replays are cached within the existing lab time budget. `lab_forward` and
+   `recorded_forward` report waiting, resuming, rejected or passed. This confirmation is
+   long-only (there is no recorded borrow evidence), not proof of short execution quality.
+   Only after both gates does `research/lab-findings.json` carry `parameters` (`peak_exit_score` and
    `peak_min_run_percent`, both or neither; `{}` means "use the configured values"). The default
    is no change: most runs publish nothing, and `lab_decision` says why in words. The lab can
    never change the stop, the closing minute, the LIMIT-exit pricing or any other setting, and
    the worker always hands it the configured baseline, never its own published values.
+
+New recorder rows carry `peak_inputs`: completed M1 bars with their real volume, source-dated
+context and direction-aware news. Unchanged bar windows are omitted from subsequent rows and
+restored causally during replay. Compaction v2 preserves this evidence and counts rejected
+payloads as `bad_peak_input`; no future bar or incompatible rules version is accepted.
+Old recorded files remain readable but missing evidence is reported as `peak_input_gaps`
+and cannot support a promotion. Historical bar-only lab replays use the same bar-derived
+studies but cannot reconstruct missing news, book, breadth, sector, options or seasonality.
+Lab v9 and the new execution rule fingerprint invalidate old cached research and findings.
+The review epoch and account ledger are retained: this release does not erase trading history.
 
 `strategy_lab.log` sits beside `bot.log` (the worker writes it; rotating 1 MB, three
 backups) and records every step in plain words with a tag: `lab_start`, `lab_reuse`,

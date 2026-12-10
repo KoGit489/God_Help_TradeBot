@@ -23,6 +23,7 @@ class SessionRecorder:
 
     def __init__(self, data_dir: str | Path = DEFAULT_DATA_DIR) -> None:
         self.data_dir = Path(data_dir)
+        self._peak_bars: dict[str, Any] = {}
 
     def _path_for(self, when: datetime) -> Path:
         return self.data_dir / f"{when.date().isoformat()}.jsonl"
@@ -33,6 +34,7 @@ class SessionRecorder:
         snapshots: list[MarketSnapshot],
         quotes: list[Quote],
         overnight: dict[str, bool] | None = None,
+        peak_inputs: dict[str, Any] | None = None,
     ) -> None:
         """Append one cycle's data to that day's timeline file."""
         if not snapshots and not quotes:
@@ -46,8 +48,18 @@ class SessionRecorder:
         if overnight:
             # Webull overnight (20:00-04:00) eligibility, replayed by the research worker.
             step["overnight"] = {symbol: value is True for symbol, value in overnight.items()}
+        if peak_inputs:
+            step["peak_inputs"] = {}
+            for symbol, raw in peak_inputs.items():
+                row = dict(raw)
+                bars = row.get("bars")
+                if self._peak_bars.get(symbol) == bars:
+                    row.pop("bars", None)
+                step["peak_inputs"][symbol] = row
         with self._path_for(when).open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(step) + "\n")
+            handle.write(json.dumps(step, allow_nan=False) + "\n")
+        for symbol, raw in (peak_inputs or {}).items():
+            self._peak_bars[symbol] = raw.get("bars")
 
     @staticmethod
     def _snapshot_to_dict(snapshot: MarketSnapshot) -> dict[str, Any]:

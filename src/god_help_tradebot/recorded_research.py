@@ -41,13 +41,79 @@ MIN_BOOTSTRAP_DAYS = 10
 DAY_EPSILON = 0.005  # a day counts as improved/worsened only beyond half a cent
 GRID = (("max_limit_slippage_percent", (0.1, 0.3, 0.5)), ("entry_chase_polls", (1, 2, 4)), ("exit_chase_polls", (1, 2, 4)))
 LONG_ONLY_NOTE = "no borrow availability is recorded, so shorts cannot be validated; replays enter longs only"
-NOTES = ("minute bars while a position is held are price-only, so peak volume signals are neutral after entry",
+NOTES = ("new recordings replay the observed completed minute bars, dated context and news; older days with peak input gaps cannot promote",
          "an exit still working when the recorder stopped is settled once against the last observed book",
          "replays re-execute only the symbols the live bot evaluated at the moments it recorded")
 
 
 def _knobs(config: BotConfig) -> dict[str, Any]:
     return {key: getattr(config, key) for key in BOUNDS}
+
+
+def confirm_peak_forward(root: Any, config: BotConfig, proposal: dict[str, Any],
+                         now: datetime, deadline: float) -> dict[str, Any]:
+    """Confirm a bar-lab proposal on a fixed, prospective recorded window before live adoption.
+
+    The first 20 eligible days AFTER the proposal was frozen are the only window; a
+    failed proposal cannot cherry-pick a later window. Cached replays resume within
+    the lab's existing time budget. Missing inputs and truncated price paths veto.
+    """
+    from .research import ResearchPipeline, _BudgetExceeded
+    from .peakstudies import STUDY_RULES
+
+    minimum_days = 20
+    pipeline = ResearchPipeline(root, root.parent / "data")
+    pipeline.deadline = deadline
+    pipeline.work = {"replays": 0, "cache_hits": 0, "skipped": 0}
+    pipeline.store.today = now.date()
+    available = {item["day"]: item for item in pipeline.store.days()}
+    days = [day for day, item in available.items()
+            if day > proposal["since"] and item.get("eligible") and item.get("peak_steps", 0) > 0][:minimum_days]
+    if "forward_days" in proposal:
+        days = proposal["forward_days"]
+        if any(day not in available or available[day]["fingerprint"] !=
+               proposal.get("forward_fingerprints", {}).get(day) for day in days):
+            return {"status": "rejected", "days": days, "rules": STUDY_RULES,
+                    "note": "frozen prospective window lost or changed recorded data; no replacement days allowed"}
+    elif len(days) == minimum_days:
+        proposal["forward_days"] = list(days)
+        proposal["forward_fingerprints"] = {day: available[day]["fingerprint"] for day in days}
+    result: dict[str, Any] = {"status": "waiting", "rules": STUDY_RULES, "since": proposal["since"],
+                              "days": days, "required_days": minimum_days,
+                              "note": "prospective, long-only recorded confirmation; no later-window retries"}
+    if len(days) < minimum_days:
+        return result
+    candidate = replace(config, peak_exit_score=proposal["peak_exit_score"],
+                        peak_min_run_percent=proposal["peak_min_run_percent"])
+    try:
+        base = evaluate(pipeline, days, config)
+        trial = evaluate(pipeline, days, candidate, baseline=config)
+        result.update(baseline=base, candidate=trial)
+        check = significance(proposal["id"], [{"baseline": base, "candidate": trial}])
+        result["significance"] = check
+        if not acceptable(base, trial, 20) or not check["passed"]:
+            result.update(status="rejected", note=failed_gate(base, trial, 20) if not acceptable(base, trial, 20)
+                          else "prospective improvement is not statistically robust")
+            return result
+        folds = []
+        for part in (days[:10], days[10:]):
+            left, right = evaluate(pipeline, part, config), evaluate(pipeline, part, candidate, baseline=config)
+            folds.append({"baseline": left, "candidate": right})
+            if not acceptable(left, right, 5, improvement=False):
+                result.update(status="rejected", note="prospective half-window regressed", folds=folds)
+                return result
+        result["folds"] = folds
+        stress = []
+        for scenario in STRESS_SCENARIOS:
+            left, right = evaluate(pipeline, days, config, scenario), evaluate(pipeline, days, candidate, scenario, config)
+            stress.append({"scenario": asdict(scenario), "baseline": left, "candidate": right})
+            if not acceptable(left, right, 5, improvement=False):
+                result.update(status="rejected", note="prospective stress regression", stress=stress)
+                return result
+        result.update(status="passed", stress=stress)
+    except _BudgetExceeded:
+        result.update(status="resuming", note="recorded confirmation budget reached; completed replays cached")
+    return result
 
 
 def _since(store: Any, day: str | None) -> int:
@@ -101,6 +167,10 @@ def failed_gate(baseline: dict[str, Any], candidate: dict[str, Any], minimum: in
             return f"the {name} replay had missing entry signals"
         if result.get("open_exposure"):
             return f"the {name} replay ended with open exposure"
+        if result.get("peak_input_gaps"):
+            return f"the {name} replay lacks recorded peak inputs"
+        if result.get("truncated_peak_replay"):
+            return f"the {name} replay needed a later price path than the recorder captured"
         if result.get("trades", 0) < minimum:
             return f"the {name} made {result.get('trades', 0)} trades (needs {minimum})"
     if candidate["trades"] < baseline["trades"]:

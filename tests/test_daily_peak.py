@@ -2530,11 +2530,13 @@ def test_the_order_book_completes_a_near_miss_and_a_balanced_book_does_not(tmp_p
 
     (tmp_path / "balanced").mkdir()
     balanced = _PeakRun(tmp_path / "balanced", near_miss, ask_size=100)
+    balanced.loop.config = balanced.loop._base_config = replace(balanced.loop.config, peak_exit_score=65)
     for _ in range(8):
         balanced.poll()
     assert not balanced.summary.exits and balanced.tracker.consecutive == 0
     (tmp_path / "heavy").mkdir()
     heavy = _PeakRun(tmp_path / "heavy", near_miss, ask_size=400)
+    heavy.loop.config = heavy.loop._base_config = replace(heavy.loop.config, peak_exit_score=65)
     for _ in range(3):
         heavy.poll()
     assert not heavy.summary.exits  # the book needs three samples before it votes
