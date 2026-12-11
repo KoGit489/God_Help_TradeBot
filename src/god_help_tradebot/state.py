@@ -71,6 +71,12 @@ class StateStore:
         except (json.JSONDecodeError, OSError):
             return {}
         plans = data.get("exit_plans", {})
+        for record in plans.values():
+            if isinstance(record, dict) and record.get("trailing_active"):
+                extreme = Decimal(str(record.get("trailing_extreme")))
+                stop = Decimal(str(record.get("stop_price")))
+                if not extreme.is_finite() or extreme <= 0 or not stop.is_finite() or stop <= 0:
+                    raise ValueError("invalid persisted trailing protection; refusing to reset its stop")
         return {
             symbol: ExitPlan(
                 symbol=symbol,
@@ -86,6 +92,8 @@ class StateStore:
                 exit_requested_at=record.get("exit_requested_at"),
                 opened_day=record.get("opened_day"),
                 overnight_hold=record.get("overnight_hold") is True,
+                trailing_active=record.get("trailing_active") is True,
+                trailing_extreme=Decimal(record["trailing_extreme"]) if record.get("trailing_extreme") is not None else None,
             )
             for symbol, record in plans.items()
             if isinstance(record, dict)
@@ -104,6 +112,8 @@ class StateStore:
                     "exit_requested_at": plan.exit_requested_at,
                     "opened_day": plan.opened_day,
                     "overnight_hold": plan.overnight_hold,
+                    "trailing_active": plan.trailing_active,
+                    "trailing_extreme": str(plan.trailing_extreme) if plan.trailing_extreme is not None else None,
                 }
                 for symbol, plan in plans.items()
             }
@@ -195,6 +205,22 @@ class EquityPerformanceStore:
                     if not isinstance(loaded.get(key), dict):
                         raise ValueError("invalid ledger")
                 self.data.update(loaded)
+                for order in self.data["orders"].values():
+                    pending = order.get("pending_stop_price")
+                    if pending is not None:
+                        price = Decimal(str(pending))
+                        confirmed = Decimal(str(order.get("stop_price")))
+                        if (order.get("order_type") != "STOP" or not price.is_finite() or price <= 0
+                                or not confirmed.is_finite() or confirmed <= 0
+                                or (price > confirmed if order["side"] == "BUY" else price < confirmed)):
+                            raise ValueError("invalid pending protective stop modification")
+                for trade in self.data["active"].values():
+                    trail = trade.get("trailing")
+                    if trail is not None and (
+                        not isinstance(trail, dict) or set(trail) != {"extreme", "stop"} or any(
+                            not Decimal(str(value)).is_finite() or Decimal(str(value)) <= 0 for value in trail.values())
+                    ):
+                        raise ValueError("invalid persisted trailing protection")
                 scan_day = self.data["fallback_scan_day"]
                 if scan_day is not None and date.fromisoformat(scan_day).isoformat() != scan_day:
                     raise ValueError("invalid fallback session date")
@@ -333,7 +359,7 @@ class EquityPerformanceStore:
         if previous is not None and previous.get("strategy") == STRATEGY_EPOCH:
             return
         old_movers = self.data["top_movers"]
-        keep_movers = (previous is not None and previous.get("strategy") == EARLIER_EPOCHS[-1]
+        keep_movers = (previous is not None and previous.get("strategy") in EARLIER_EPOCHS[1:]
                        and old_movers is not None)
         carried = []
         if previous is not None and previous.get("strategy") == "regular-v1" and old_movers is not None:

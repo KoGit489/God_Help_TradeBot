@@ -91,6 +91,7 @@ def test_backtest_reports_a_winning_long_trade() -> None:
 
 def test_observed_replay_enters_later_fallback_after_untradeable_open(tmp_path):
     from god_help_tradebot.backtest import ExecutionStress, run_research_backtest
+    from peak_scenarios import legacy_peak_config
 
     def step(time, bid, ask, change=None):
         stamp = f"2026-12-07T{time}-05:00"
@@ -102,7 +103,7 @@ def test_observed_replay_enters_later_fallback_after_untradeable_open(tmp_path):
 
     tape = [step("09:30:00", 9, 11, -1), step("10:15:00", 9.99, 10, -10),
             step("10:15:05", 10.01, 10.02), step("15:59:00", 10, 10.01), step("15:59:05", 10, 10.01)]
-    result = run_research_backtest(tape, BotConfig(), tmp_path, ExecutionStress(slippage_bps=0, fee_per_share=0),
+    result = run_research_backtest(tape, legacy_peak_config(), tmp_path, ExecutionStress(slippage_bps=0, fee_per_share=0),
                                    starting_cash=10.03)
     trade, = json.loads((tmp_path / "execution.json").read_text())["trades"]
     assert trade["fallback"] and trade["direction"] == "long" and trade["research_intent"] == tape[1]["time"]
@@ -111,7 +112,7 @@ def test_observed_replay_enters_later_fallback_after_untradeable_open(tmp_path):
     assert not result["errors"] and not result["missing_signals"] and not result["open_exposure"]
     assert result["entry_limits"]["fallback"] == {"submitted": 1, "any_fill": 1, "fully_filled": 1}
     assert result["entry_limits"]["main"]["submitted"] == 0
-    pending = run_research_backtest(tape[:2], BotConfig(), tmp_path / "before_fill", starting_cash=10.03)
+    pending = run_research_backtest(tape[:2], legacy_peak_config(), tmp_path / "before_fill", starting_cash=10.03)
     assert pending["entry_limits"]["fallback"] == {"submitted": 1, "any_fill": 0, "fully_filled": 0}
 
 
@@ -167,7 +168,8 @@ def test_full_allocation_backtest_counts_chunks_as_one_trade(tmp_path, monkeypat
         stamp = f"2026-10-07T15:59:{second:02d}-04:00"
         timeline.append({"time": stamp, "quotes": [{**_quote("GOW", 3.90, 3.90, 3.90),
                                                     "ask_volume": 1000, "bid_volume": 1000, "asof": stamp}]})
-    result = run_backtest(timeline, starting_cash=300)
+    from peak_scenarios import legacy_peak_config
+    result = run_backtest(timeline, legacy_peak_config(), starting_cash=300)
     assert result.total_trades == result.wins == 1
     # A 99-share limit at $3.02, filled at $3.00, plus the affordable one-share tail.
     assert result.trades[0].quantity == 100
@@ -176,7 +178,7 @@ def test_full_allocation_backtest_counts_chunks_as_one_trade(tmp_path, monkeypat
     for step in timeline:
         for quote in step.get("quotes", []):
             del quote["ask_volume"]
-    assert run_backtest(timeline, starting_cash=300).total_trades == 0
+    assert run_backtest(timeline, legacy_peak_config(), starting_cash=300).total_trades == 0
     assert not list(tmp_path.iterdir())
 
 
@@ -193,8 +195,9 @@ def _compacted(tmp_path, **options):
 def _replay(path, directory, config=None, stress=None):
     from god_help_tradebot.backtest import run_research_backtest
     from god_help_tradebot.recorded_history import read_compact
+    from peak_scenarios import legacy_peak_config
 
-    return run_research_backtest(read_compact(path), config or BotConfig(), directory, stress, recorded=True)
+    return run_research_backtest(read_compact(path), legacy_peak_config(config), directory, stress, recorded=True)
 
 
 def _clock(hour, minute, second):

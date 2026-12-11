@@ -6,9 +6,9 @@ from .peak import THRESHOLD_BOUNDS
 # Ledger epoch for the regular-session main + fallback strategy. A ledger carrying any other
 # label is archived and its win-rate reviews restarted once, so those loggers start from a clean slate.
 # Top Mover history carries over: it grades the picks, which the exit policy does not change.
-STRATEGY_EPOCH = "regular-peak-v3"
+STRATEGY_EPOCH = "regular-trailing-v1"
 # Labels still found on recorded trades; Top Mover grading treats them like the current epoch.
-EARLIER_EPOCHS = ("regular-v1", "regular-close-v2")
+EARLIER_EPOCHS = ("regular-v1", "regular-close-v2", "regular-peak-v3")
 REGULAR_SCAN_LEAD_MINUTES = 30
 
 # Exit settings the strategy lab may publish; a value is applied only inside these bounds
@@ -87,6 +87,7 @@ class BotConfig:
     study_auto_improve: bool = True
     trade_review_enabled: bool = True
     daily_peak_mode: bool = False  # Compatibility name for the regular-session strategy.
+    timed_trailing_mode: bool = False
     native_stop_orders: bool = False
     # Regular-session cap per Eastern market day, main and fallback combined; 0 disables the cap.
     max_trades_per_day: int = 1
@@ -179,21 +180,20 @@ class BotConfig:
             raise ValueError("study_interval_days must be at least 1")
         if self.study_target_winning_days < 1:
             raise ValueError("study_target_winning_days must be at least 1")
+        if self.timed_trailing_mode and not self.daily_peak_mode:
+            raise ValueError("timed trailing requires the regular-session strategy")
 
 
 def regular_session_strategy(config: BotConfig) -> BotConfig:
     """Pin the regular-session contract, even when upgrading an older VPS configuration.
 
-    Main: 9:00 pre-open scan, limit entries from the 9:30 open. Fallback: when
-    main has no pick, trade the weakest eligible read the other way by limit.
-    Both have a broker-held 10% stop and no profit target. Each exits by marketable
-    limit at the multi-signal peak (peak.py), or in the closing minute (normally
-    15:59 Eastern) if no peak was called.
-    Both tiers ignore the legacy price band and use current
-    buying power; quality, not share price, determines ranking. Anything still open
-    leaves in the closing minute.
+    Main and inverse fallback retain their entry selection and schedule. Entries
+    are CORE market orders. The initial 10% broker stop becomes a fixed 0.5%
+    trailing stop at 10:00 Eastern (immediately for later entries). The bot
+    tightens a GTC stop-market order; there is no peak or closing-time exit.
     """
-    return replace(config, daily_peak_mode=True, scan_lead_minutes=REGULAR_SCAN_LEAD_MINUTES, fallback_after_minutes=0, account_price_priority=True,
+    return replace(config, daily_peak_mode=True, timed_trailing_mode=True,
+                   scan_lead_minutes=REGULAR_SCAN_LEAD_MINUTES, fallback_after_minutes=0, account_price_priority=True,
                    highest_score_priority=True, full_account_allocation=True,
                    allow_shorts=True, allow_fallback=True, paradox_fallback=True, stop_pct=0.10, native_stop_orders=True,
                    trade_review_enabled=True, research_enabled=True, max_trades_per_day=1)

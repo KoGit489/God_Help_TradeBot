@@ -2234,18 +2234,23 @@ def _evidence_summary(report: dict[str, Any]) -> str:
 
 
 def run_strategy_lab(root: str | Path, config: BotConfig, *, now: datetime | None = None, log_dir: str | Path | None = None,
-                     budget_seconds: float = BUDGET_SECONDS, starting_cash: float = STARTING_CASH) -> dict[str, Any]:
+                     budget_seconds: float = BUDGET_SECONDS, starting_cash: float = STARTING_CASH,
+                     data_dir: Path | None = None) -> dict[str, Any]:
     """Replay the fixed strategy and its peak exit on the archive, stress it, and publish only well-evidenced settings.
 
     `config` must be the configured baseline, not the settings the lab itself published. Work is resumable: a run
     that hits its budget keeps its progress in `lab-cache/`; thin data produces a waiting report."""
     root = Path(root)
-    config = regular_session_strategy(config)
+    config = config if config.daily_peak_mode else regular_session_strategy(config)
     moment = (now or datetime.now(timezone.utc)).astimezone(EASTERN)
     log = LabLog(Path(log_dir) if log_dir is not None else root)
     try:
         if not math.isfinite(starting_cash) or starting_cash <= 0:
             raise ValueError("strategy lab starting cash must be finite and positive")
+        if config.timed_trailing_mode:
+            from .trailing_lab import run_trailing_lab
+            return run_trailing_lab(root, data_dir or root.parent / "data", config, moment, log,
+                                    budget_seconds=budget_seconds, starting_cash=starting_cash)
         return _run(root, config, moment, log, Budget(budget_seconds), starting_cash)
     finally:
         log.close()

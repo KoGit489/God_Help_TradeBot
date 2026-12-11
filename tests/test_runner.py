@@ -556,22 +556,26 @@ def test_daily_startup_announces_the_regular_session_policy_and_opens_the_review
     config = dataclasses.replace(regular_session_strategy(BotConfig()), research_enabled=False)
     with caplog.at_level(logging.INFO):
         runner.run_bot(config=config, allow_entries=False, record_data=False, max_polls=0, log_file=tmp_path / "bot.log")
-    assert ("[regular_session_mode] sandbox only; the pre-open scan starts 30 minutes before the open; CORE LIMIT entries run from the open until "
+    assert ("[regular_session_mode] sandbox only; the pre-open scan starts 30 minutes before the open; CORE MARKET entries run from the open until "
             "the closing minute (holidays and early closes come from the exchange calendar)") in caplog.text
-    assert ("BOTH tiers have a broker-held CORE 10% stop and no profit target, and exit into the peak (price, volume, momentum, "
-            "order flow and news read together) or in the closing minute (normally 15:59 ET) with a LIMIT order priced through the touch") in caplog.text
-    assert "[fallback_policy] enabled=True inverse=True starts=0m after the open; broker-held 10% stop, no target; peak exit or closing-minute LIMIT exit;" in caplog.text
+    assert "BOTH tiers have a 10% initial stop, then a 0.5% bot-managed GTC stop-market trail from 10:00 ET" in caplog.text
+    assert "[fallback_policy] enabled=True inverse=True starts=0m after the open; 10% initial stop; 0.5% trail from 10:00 ET; no timed exit;" in caplog.text
     # deploy-vps.sh refuses a deploy whose startup log lacks this exact ending.
-    assert "scan_until=eligible_pick_or_cutoff; retain_marketable_limits=True; pages_per_poll=3; stop_chunks=distinct" in caplog.text
-    assert "[daily_reviews_ready] strategy=regular-peak-v3 " in caplog.text and "historical_carried=0" in caplog.text
+    assert "scan_until=eligible_pick_or_cutoff; market_only=True; pages_per_poll=3; stop_chunks=distinct" in caplog.text
+    assert "[daily_reviews_ready] strategy=regular-trailing-v1 " in caplog.text and "historical_carried=0" in caplog.text
     assert "paused=False" in caplog.text and "[selection_signal_policy] rules=matched-m5-volume-market-strength-v1 " in caplog.text  # also deploy gates
-    assert "[peak_study_ready] sensitivity main=+0 fallback=+0; reviews main=0 fallback=0; target=4/5 (persistent); exit_score=62.0 min_run=3.0%" in caplog.text
-    assert "[peak_context_ready] peak-families-v2;" in caplog.text
-    assert "exits are LIMIT orders; the closing minute and the 10% stop are the backstops" in caplog.text
-    assert "[review_logs] win_rate.log, peak_study.log, top_mover.log, top3_mover.log" in caplog.text
+    assert "[trailing_stop_ready] ten-am-gtc-stop-market-v1;" in caplog.text
+    assert not any(marker in caplog.text for marker in ("[peak_study_ready]", "[peak_context_ready]", "[peak_news_ready]"))
+    assert "last confirmed stop survives a bot outage but cannot trail without the bot" in caplog.text
+    assert "[review_logs] win_rate.log, top_mover.log, top3_mover.log" in caplog.text
     assert "[account_buying_power] sandbox: startup buying power $5000.00 " in caplog.text
-    assert {"win_rate.log", "peak_study.log", "top_mover.log", "top3_mover.log"} <= {path.name for path in tmp_path.iterdir()}
-    assert not {"trade_accuracy.log", "main_peak.log", "fallback_peak.log", "strategy_lab.log"} & {path.name for path in tmp_path.iterdir()}
+    assert {"win_rate.log", "top_mover.log", "top3_mover.log"} <= {path.name for path in tmp_path.iterdir()}
+    assert not {"peak_study.log", "trade_accuracy.log", "main_peak.log", "fallback_peak.log", "strategy_lab.log"} & {path.name for path in tmp_path.iterdir()}
+    import re
+    from pathlib import Path
+    script = (Path(__file__).resolve().parents[1] / "scripts" / "deploy-vps.sh").read_text(encoding="utf-8")
+    readiness = [marker for marker in re.findall(r'\*"(.+?)"\*', script) if marker != "[account_ready]"]
+    assert len(readiness) >= 8 and [marker for marker in readiness if marker not in caplog.text] == []
 
 
 def test_runner_gives_the_worker_the_log_directory_and_syncs_lab_findings_every_poll(
@@ -633,7 +637,7 @@ def _capture_loops(monkeypatch):
 
 def _daily_news_config(**changes):
     import dataclasses
-    from god_help_tradebot.config import regular_session_strategy
+    from peak_scenarios import legacy_peak_config as regular_session_strategy
 
     return dataclasses.replace(regular_session_strategy(BotConfig()), research_enabled=False, **changes)
 

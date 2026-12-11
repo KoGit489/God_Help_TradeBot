@@ -15,7 +15,8 @@ import pytest
 
 from god_help_tradebot import BotConfig
 from god_help_tradebot import strategy_lab as lab
-from god_help_tradebot.config import LAB_BOUNDS, regular_session_strategy
+from god_help_tradebot.config import LAB_BOUNDS
+from peak_scenarios import legacy_peak_config as regular_session_strategy
 from god_help_tradebot.research import LAB_FINDINGS_VERSION, lab_parameters
 from god_help_tradebot.schedule import EASTERN, get_trading_session
 from god_help_tradebot.screen import MarketSnapshot
@@ -149,7 +150,7 @@ def at(day: date, hour: int = 15) -> datetime:
 
 
 def run(root: Path, day: date, *, config: BotConfig | None = None, hour: int = 15, **options) -> dict:
-    return lab.run_strategy_lab(root, config or BotConfig(), now=at(day, hour), log_dir=root / "logs", **options)
+    return lab.run_strategy_lab(root, regular_session_strategy(config), now=at(day, hour), log_dir=root / "logs", **options)
 
 
 def log_text(root: Path) -> str:
@@ -874,7 +875,7 @@ def test_an_exhausted_time_budget_publishes_nothing_and_the_next_run_resumes(res
     findings = json.loads((root / lab.FINDINGS_FILE).read_text(encoding="utf-8"))
     assert findings["parameters"] == {} and lab_parameters(findings) == {}
     assert "time budget exhausted" in log_text(root)
-    soon = lab.run_strategy_lab(root, BotConfig(), now=at(first) + timedelta(minutes=2), log_dir=root / "logs")
+    soon = lab.run_strategy_lab(root, regular_session_strategy(), now=at(first) + timedelta(minutes=2), log_dir=root / "logs")
     assert soon["generated_at"] == report["generated_at"]  # a run that just stopped is not restarted at once
     assert run(root, first, hour=16)["status"] == "ok"
 
@@ -1162,7 +1163,7 @@ def test_a_run_too_big_for_its_budget_completes_over_resumed_runs_without_redoin
     statuses = []
     for attempt in range(20):
         ticks["left"] = needed * 5 // 8  # about three fifths of the job per run
-        report = lab.run_strategy_lab(work, BotConfig(), now=at(first) + timedelta(minutes=10 * attempt), log_dir=work / "logs")
+        report = lab.run_strategy_lab(work, regular_session_strategy(), now=at(first) + timedelta(minutes=10 * attempt), log_dir=work / "logs")
         statuses.append(report["status"])
         if report["status"] not in lab.PARTIAL_STATUSES:
             break

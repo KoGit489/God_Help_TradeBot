@@ -234,7 +234,6 @@ def run_backtest(
         return result
     with TemporaryDirectory(prefix="tradebot-backtest-", dir=Path.cwd()) as directory:
         if config.daily_peak_mode:
-            config = regular_session_strategy(config)
             metrics = _run_observed_replay(merge_observations(timeline), config, Path(directory),
                                            ExecutionStress(slippage_bps=0, fee_per_share=0),
                                            starting_cash=starting_cash, confirmation_override=confirmation,
@@ -500,6 +499,12 @@ class ResearchBroker(_ReplayBroker):
             return None
         return super().get_latest_quote(symbol)
 
+    def replace_stop_order(self, order_id: int, stop_price: Decimal) -> PaperOrder:
+        self.order_attempts += 1
+        if self.stress.reject_stops or (self.stress.reject_every and self.order_attempts % self.stress.reject_every == 0):
+            raise RuntimeError("OPENAPI_SIM_REJECTION: modeled stop modification rejection")
+        return super().replace_stop_order(order_id, stop_price)
+
     def submit_order(self, symbol: str, side: OrderSide, quantity: int, order_type: OrderType,
                      *, trading_session: str = "CORE", **kwargs: Any) -> PaperOrder:
         self.order_attempts += 1
@@ -632,7 +637,8 @@ def run_research_backtest(timeline: Iterable[dict[str, Any]], config: BotConfig,
     confirmation per symbol and direction stays in force until replaced, and an entry order still working when
     the day's data ends is not exposure.
     """
-    return _run_observed_replay(timeline, regular_session_strategy(config), directory, stress or ExecutionStress(),
+    policy = config if config.daily_peak_mode else regular_session_strategy(config)
+    return _run_observed_replay(timeline, policy, directory, stress or ExecutionStress(),
                                 starting_cash=starting_cash, recorded=recorded)
 
 
@@ -672,7 +678,7 @@ class _WaitCounter:
 
     def observe(self, broker: PaperBroker) -> None:
         for order in broker.orders.values():
-            if order.status is OrderStatus.OPEN and order.order_type is OrderType.LIMIT:
+            if order.status is OrderStatus.OPEN and order.order_type in (OrderType.LIMIT, OrderType.MARKET):
                 count = self.polls[order.order_id] = self.polls.get(order.order_id, 0) + 1
                 if not self.sided or order.side is OrderSide.BUY:
                     self.entry = max(self.entry, count)
@@ -737,11 +743,14 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                 "on_time_exit_rate": 0.0, "missed_exit_windows": 0,
                 "overnight_trades": 0, "overnight_gross_pnl": 0.0, "profit_reserve": 0.0,
                 "wins": 0, "exit_attempts": 0, "on_time_exits": 0, "trade_returns": [], "traded_notional": 0.0,
-                "order_attempts": 0, "max_entry_waits": 0, "max_exit_waits": 0}
+                "order_attempts": 0, "max_entry_waits": 0, "max_exit_waits": 0,
+                "by_day": {}, "flat_days": [], "trailing_quote_gaps": 0, "truncated_trailing_replay": 0}
     broker.now = first[0]
     current_signals: dict[str, Any] = {}
     missing = 0
     peak_input_gaps = 0
+    trailing_quote_gaps = 0
+    flat_by_day: dict[str, bool] = {}
 
     def confirmation(symbol: str, direction: str = "bullish") -> Any:
         nonlocal missing
@@ -823,12 +832,21 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                         if adjusted != adjusted.to_integral_value():
                             raise ValueError("fractional split accounting unavailable")
                         trade[name] = int(adjusted)
+                    if trade.get("trailing") is not None:
+                        trade["trailing"] = {key: str(Decimal(value) / ratio) for key, value in trade["trailing"].items()}
                     ledger.save()
                     loop._entry_fills[action["symbol"]] = position.average_price
                 plan = loop.exit_plans.get(action["symbol"])
                 if plan is not None:
                     loop.exit_plans[action["symbol"]] = replace(plan, quantity=abs(position.quantity), target_price=plan.target_price / ratio,
-                        stop_price=plan.stop_price / ratio)
+                        stop_price=plan.stop_price / ratio,
+                        trailing_extreme=plan.trailing_extreme / ratio if plan.trailing_extreme is not None else None)
+        if config.timed_trailing_mode:
+            from .trailing import MAX_QUOTE_AGE_SECONDS, core_seconds_between
+            for symbol, trade in ledger.data["active"].items():
+                previous = broker.quote_times.get(symbol, datetime.fromisoformat(trade["opened_at"]))
+                if core_seconds_between(previous, when) > MAX_QUOTE_AGE_SECONDS:
+                    trailing_quote_gaps += 1
         quotes = []
         night = equity_order_session(when) == "NIGHT"
         spread_multiplier = Decimal(str(stress.spread_multiplier)) * (
@@ -861,7 +879,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                      for snapshot in map(_snapshot_from, rows) if not broker.outage]
         loop.snapshot_provider = lambda: snapshots
         if not broker.outage:
-            if config.daily_peak_mode and recorded:
+            if config.daily_peak_mode and not config.timed_trailing_mode and recorded:
                 for symbol in ledger.data["active"]:
                     observed = broker.peak_inputs.get(symbol)
                     if (observed is None or observed["rules"] != STUDY_RULES
@@ -887,10 +905,11 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         peak_equity = max(peak_equity, equity)
         if peak_equity > 0:
             drawdown = max(drawdown, (peak_equity - equity) / peak_equity)
+        flat_by_day[when.date().isoformat()] = not bool(ledger.data["active"] or ledger.data["orders"])
     session = get_trading_session(broker.now.date())
-    truncated_peak_replay = int(bool(recorded and config.daily_peak_mode and ledger.data["active"]
+    truncated_peak_replay = int(bool(recorded and config.daily_peak_mode and not config.timed_trailing_mode and ledger.data["active"]
                                     and session is not None and broker.now < session.exit_time))
-    if recorded:
+    if recorded and not config.timed_trailing_mode:
         errors += _settle_recorded_end(loop, broker, waits)
     for order_id, tier in limit_tiers.items():
         order = broker.orders[order_id]
@@ -917,15 +936,26 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     for trade in attempts:
         session = get_trading_session(datetime.fromisoformat(trade["opened_at"]).astimezone(EASTERN).date())
         completed_at = trade.get("last_exit_fill_at") if trade["exit_quantity"] == trade["entry_quantity"] else None
-        timely = session is not None and completed_at is not None and datetime.fromisoformat(completed_at) < session.market_close
+        timely = (completed_at is not None if config.timed_trailing_mode else
+                  session is not None and completed_at is not None and datetime.fromisoformat(completed_at) < session.market_close)
         on_time += int(timely)
-        missed += int(not timely and session is not None and broker.now >= session.market_close)
+        missed += int(not config.timed_trailing_mode and not timely and session is not None and broker.now >= session.market_close)
     wins = sum(trade["outcome"] == "win" for trade in ledger.data["trades"])
     # Entry orders still working when a recorded day ends are DAY orders that lapse at the bell, not exposure.
     exposed = (bool(ledger.data["active"]) or any(position.quantity for position in broker.positions.values())
-               if recorded else bool(ledger.data["active"] or ledger.data["orders"]))
+               if recorded and not config.timed_trailing_mode else bool(ledger.data["active"] or ledger.data["orders"]))
+    by_day = {day: {"net_pnl": 0.0, "trades": 0} for day in flat_by_day}
+    for trade in ledger.data["trades"]:
+        day = datetime.fromisoformat(trade["last_exit_fill_at"]).astimezone(EASTERN).date().isoformat()
+        by_day[day]["trades"] += 1
+        by_day[day]["net_pnl"] += float(Decimal(trade["realized_pnl_usd"]) - Decimal(str(stress.fee_per_share)) * (
+            trade["entry_quantity"] + trade["exit_quantity"]))
     return {"trades": len(ledger.data["trades"]), "net_pnl": float(gross - broker.costs + income), "drawdown": float(drawdown),
             "peak_input_gaps": peak_input_gaps, "truncated_peak_replay": truncated_peak_replay,
+            "trailing_quote_gaps": trailing_quote_gaps,
+            "truncated_trailing_replay": int(config.timed_trailing_mode and exposed),
+            "by_day": by_day, "flat_days": [day for day, flat in flat_by_day.items() if flat],
+            "exit_metric": "completed_observed_exit" if config.timed_trailing_mode else "before_entry_session_close",
             "on_time_exit_rate": on_time / len(attempts) if attempts else 0.0, "missed_exit_windows": missed,
             "closed_drawdown": closed_drawdown,
             "loss_severity": float(max((-value for value in returns if value < 0), default=Decimal("0"))),

@@ -1292,7 +1292,7 @@ def test_exit_chase_with_stale_position_and_cancel_fill(tmp_path, entry_side, mo
 
 
 def _regular_loop(tmp_path, now, snapshots, broker=None, *, passed=True):
-    from god_help_tradebot.config import regular_session_strategy
+    from peak_scenarios import legacy_peak_config as regular_session_strategy
     from god_help_tradebot.screen import MarketSnapshot
 
     broker = broker or PaperBroker(10_000)
@@ -1600,7 +1600,7 @@ def test_allocation_stops_at_the_closing_minute_and_the_flatten_exits_only_fille
 
 def _native_position(tmp_path, side=OrderSide.BUY, quantity=10, now=None, fallback=False):
     from god_help_tradebot.backtest import ExecutionStress, ResearchBroker
-    from god_help_tradebot.config import regular_session_strategy
+    from peak_scenarios import legacy_peak_config as regular_session_strategy
 
     broker = ResearchBroker(1000, ExecutionStress(slippage_bps=0, fee_per_share=0))
     broker.now = now or datetime(2026, 11, 24, 10, tzinfo=EASTERN)
@@ -1872,7 +1872,7 @@ def test_native_stop_rejection_aborts_allocation_and_requests_exit(tmp_path):
 @pytest.mark.parametrize("status", ["SUBMITTED", "PENDING", "FAILED"])
 def test_restored_stop_requires_broker_ack_and_is_never_an_exit_watchdog_order(tmp_path, status):
     from god_help_tradebot.broker import WebullSandboxBroker
-    from god_help_tradebot.config import regular_session_strategy
+    from peak_scenarios import legacy_peak_config as regular_session_strategy
     paper, store, initial = _native_position(tmp_path)
     initial.run_once()
     stop, = initial._protection_orders()
@@ -1932,7 +1932,7 @@ def test_closing_exit_without_quote_waits_for_a_price_and_keeps_the_stop(tmp_pat
 @pytest.mark.parametrize("fallback", [False, True])
 def test_close_exit_reconciles_ongoing_cancel_in_core_without_duplicate_sell(tmp_path, confirmed_at, fallback):
     from god_help_tradebot.broker import WebullSandboxBroker
-    from god_help_tradebot.config import regular_session_strategy
+    from peak_scenarios import legacy_peak_config as regular_session_strategy
 
     start = datetime(2026, 12, 4, 15, 59, tzinfo=EASTERN)
     paper, store, initial = _native_position(tmp_path, now=start - timedelta(minutes=1), fallback=fallback)
@@ -2857,7 +2857,7 @@ def _extremes_payload(high=105.0, low=99.0):
 
 def _review_loop(tmp_path, payload=None, *, status=200, error=None, now=AFTER_CLOSE):
     from god_help_tradebot.broker import WebullSandboxBroker
-    from god_help_tradebot.config import regular_session_strategy
+    from peak_scenarios import legacy_peak_config as regular_session_strategy
 
     feed, calls = _minute_broker(payload, status=status, error=error)
     adapter = WebullSandboxBroker.__new__(WebullSandboxBroker)

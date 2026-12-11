@@ -196,6 +196,7 @@ class _FakeAccountV2:
 class _FakeOrderV3:
     def __init__(self) -> None:
         self.placed = []
+        self.modified = []
         self.previewed = []
         self.canceled = []
         self.details: dict[str, dict] = {}
@@ -211,6 +212,10 @@ class _FakeOrderV3:
     def cancel_order(self, account_id, client_order_id):
         self.canceled.append((account_id, client_order_id))
         return _FakeResponse({"client_order_id": client_order_id})
+
+    def replace_order(self, account_id, modify_orders):
+        self.modified.append((account_id, modify_orders))
+        return _FakeResponse({})
 
     def get_order_detail(self, account_id, client_order_id):
         record = self.details.get(client_order_id)
@@ -446,6 +451,44 @@ def test_webull_submit_order_maps_stop_to_stop_loss() -> None:
     with pytest.raises(ValueError, match="CORE"):
         adapter.submit_order("NIVF", OrderSide.SELL, 5, OrderType.STOP, stop_price=0.09, trading_session="ALL")
     assert len(order_v3.placed) == 1
+
+
+@pytest.mark.parametrize("side, old, target, tighter", [
+    (OrderSide.SELL, "90", "99.50", "100"), (OrderSide.BUY, "110", "100.50", "100"),
+])
+def test_webull_amends_same_stop_and_waits_for_confirmed_price(side, old, target, tighter):
+    adapter = WebullSandboxBroker(session=_sdk_session(accounts=[{"account_id": "cfg-1"}]))
+    sdk = adapter.session.trade_client.order_v3
+    order = adapter.submit_order("TEST", side, 10, OrderType.STOP, stop_price=float(old), time_in_force="GTC")
+    sdk.details[order.client_order_id] = {"status": "SUBMITTED", "stop_price": old}
+    adapter.replace_stop_order(order.order_id, Decimal(target))
+    assert sdk.modified == [("cfg-1", [{"client_order_id": order.client_order_id, "stop_price": target}])]
+    assert not sdk.canceled and len(sdk.placed) == 1
+    assert order.stop_price == Decimal(old) and order.pending_stop_price == Decimal(target)
+    adapter.apply_order_status(order, {"status": "SUBMITTED"})
+    assert order.pending_stop_price == Decimal(target)  # HTTP 200 or a status without price is not confirmation
+    adapter.apply_order_status(order, {"status": "SUBMITTED", "stop_price": tighter})
+    assert order.pending_stop_price is None and order.stop_price == Decimal(tighter)
+    with pytest.raises(ValueError, match="loosened"):
+        adapter.replace_stop_order(order.order_id, Decimal(old))
+
+
+def test_webull_pending_stop_survives_timeout_and_restore():
+    adapter = WebullSandboxBroker(session=_sdk_session(accounts=[{"account_id": "cfg-1"}]))
+    order = adapter.submit_order("TEST", OrderSide.SELL, 10, OrderType.STOP, stop_price=90, time_in_force="GTC")
+    def timeout(*args):
+        raise TimeoutError("unknown modification outcome")
+    adapter.session.trade_client.order_v3.replace_order = timeout
+    with pytest.raises(TimeoutError):
+        adapter.replace_stop_order(order.order_id, Decimal("99.50"))
+    assert order.stop_price == Decimal("90") and order.pending_stop_price == Decimal("99.50")
+    restored = adapter.restore_tracked_order(order.client_order_id, {
+        "symbol": "TEST", "side": "SELL", "quantity": 10, "order_type": "STOP", "stop_price": "90",
+        "pending_stop_price": "99.50", "time_in_force": "GTC"})
+    adapter.apply_order_status(restored, {"status": "PARTIAL_FILLED", "filled_quantity": "3", "filled_price": "99.40",
+                                        "stop_price": "99.50"})
+    assert restored.pending_stop_price is None and restored.filled_quantity == 3
+    assert restored.fill_price == Decimal("99.40")
 
 
 def test_webull_preview_order_remote_calls_sdk() -> None:

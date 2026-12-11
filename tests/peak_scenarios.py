@@ -1,5 +1,12 @@
 """Synthetic minute-bar scenarios shared by the detector tests and the live-monitor peak tests."""
 from god_help_tradebot.peak import PeakBar
+from dataclasses import replace
+from god_help_tradebot.config import BotConfig, regular_session_strategy
+
+
+def legacy_peak_config(config=None):
+    """Explicitly exercise archived peak-policy behavior, not the installed trailing policy."""
+    return replace(regular_session_strategy(config or BotConfig()), timed_trailing_mode=False)
 
 ENTRY_INDEX = 20
 ENTRY_PRICE = 10.0

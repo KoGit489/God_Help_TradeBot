@@ -1,0 +1,67 @@
+"""Audit the prescribed trailing policy on observed execution paths, not OHLC peaks."""
+
+from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+from .config import STRATEGY_EPOCH, BotConfig
+from .research import (LAB_FINDINGS_VERSION, STRESS_SCENARIOS, ResearchPipeline, _archive_report,
+                       _BudgetExceeded, read_json, write_json)
+from .trailing import TRAILING_RULES
+
+
+def run_trailing_lab(root: Path, data: Path, config: BotConfig, moment: datetime,
+                     log: Callable, *, budget_seconds: float, starting_cash: float) -> dict[str, Any]:
+    pipeline = ResearchPipeline(root, data, budget_seconds=budget_seconds)
+    pipeline.work = {"replays": 0, "cache_hits": 0, "skipped": 0}
+    previous = read_json(root / "strategy-lab.json")
+    if previous is not None and previous.get("rules") != TRAILING_RULES:
+        _archive_report(root, "strategy-lab-before-trailing", previous)
+    for filename in ("lab-findings.json", "strategy-lab-state.json"):
+        old = read_json(root / filename)
+        if old is not None and old.get("strategy_epoch") != STRATEGY_EPOCH:
+            _archive_report(root, filename.replace(".json", "") + "-before-trailing", old)
+    inventory = pipeline.store.refresh(moment.date(), deadline=pipeline.deadline, clock=pipeline.clock)
+    days = [item["day"] for item in pipeline.store.days()][-180:]
+    report: dict[str, Any] = {
+        "version": 1, "strategy_epoch": STRATEGY_EPOCH, "rules": TRAILING_RULES,
+        "generated_at": moment.isoformat(), "status": "waiting_for_data", "days": days,
+        "inventory": inventory, "published": {}, "starting_cash": starting_cash,
+        "exit_policy": "10% initial stop; 0.5% bot-managed GTC stop-market from 10:00 ET; no timed exit",
+        "limits": [
+            "fixed policy audit, not a search for another trail percentage or activation time",
+            "observed quotes and the production monitor; no OHLC ordering assumption or synthetic terminal fill",
+            "bar archives still support entry studies, but cannot establish the path of a 0.5% trailing stop",
+            "recorded replay is long-only without historical borrow; no validation of short execution",
+            "missing held-price paths and positions still open at the data boundary are unresolved",
+            "execution promotions separately require training, three folds, holdout, stresses and prospective shadow",
+        ],
+    }
+    log("lab_start", f"{TRAILING_RULES}; {len(days)} recorded days; fixed policy, no peak studies")
+    try:
+        if days:
+            base = pipeline.replay_window(days, config, starting_cash=starting_cash)
+            report["baseline"] = base
+            blockers = [key for key in ("errors", "missing_signals", "trailing_quote_gaps",
+                                        "truncated_trailing_replay", "open_exposure") if base.get(key)]
+            report["blockers"] = blockers
+            report["status"] = "incomplete_evidence" if blockers else "measured" if base["trades"] else "waiting_for_trades"
+            report["stress"] = []
+            for scenario in STRESS_SCENARIOS:
+                result = pipeline.replay_window(days, config, scenario, starting_cash=starting_cash)
+                report["stress"].append({"scenario": asdict(scenario), "result": result})
+            log("lab_trailing", f"observed trades={base['trades']}; net_pnl={base['net_pnl']:.2f}; "
+                               f"unresolved={','.join(blockers) or 'none'}; no parameters published")
+    except _BudgetExceeded:
+        report["status"] = "time_budget_exceeded"
+        log("lab_progress", "recorded replay budget reached; completed windows cached for the next run")
+    report["work"] = pipeline.work
+    summary = f"{TRAILING_RULES}: {report['status']}; fixed 10:00 / 0.5% policy, no peak-settings promotion"
+    write_json(root / "strategy-lab.json", report)
+    write_json(root / "lab-findings.json", {
+        "version": LAB_FINDINGS_VERSION, "strategy_epoch": STRATEGY_EPOCH, "checked_at": moment.isoformat(),
+        "parameters": {}, "summary": summary, "rules": TRAILING_RULES,
+    })
+    log("lab_decision", summary)
+    return report

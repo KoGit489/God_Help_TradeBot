@@ -62,6 +62,8 @@ class ExitPlan:
     overnight_hold: bool = False
     exit_trigger: str | None = None
     exit_requested_at: str | None = None
+    trailing_active: bool = False
+    trailing_extreme: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -186,8 +188,7 @@ class MonitorLoop:
         self.allow_entries = allow_entries
         self.use_events = use_events
         self.state_store = state_store
-        # The regular-session strategy always ends flat in the closing minute.
-        self.flatten_before_close = flatten_before_close or self.config.daily_peak_mode
+        self.flatten_before_close = not self.config.timed_trailing_mode and (flatten_before_close or self.config.daily_peak_mode)
         self.max_consecutive_errors = max_consecutive_errors
         self.error_backoff_seconds = error_backoff_seconds
         self.allow_shorts = self.config.allow_shorts if allow_shorts is None else allow_shorts
@@ -247,6 +248,8 @@ class MonitorLoop:
         # Duplicate-detail stop rejections per symbol; Webull refuses an exact copy of a working
         # order, so stop chunks at one price must each carry a distinct quantity.
         self._protection_duplicates: dict[str, int] = {}
+        self._trail_warning_at: dict[str, float] = {}
+        self._trail_amend_at: dict[int, float] = {}
         self._logged_fills: set[int] = set()
         self._entry_fills: dict[str, Decimal] = {}
         # Exit orders in flight per symbol; one at a time, fill-verified, and
@@ -317,6 +320,14 @@ class MonitorLoop:
                         opened_day=trading_period_day(datetime.fromisoformat(trade["opened_at"])).isoformat(),
                         overnight_hold=trade.get("overnight_hold") is True and trade["direction"] == "long",
                     )
+                    if self.config.timed_trailing_mode and trade.get("trailing") is not None:
+                        saved = trade["trailing"]
+                        plan = self.exit_plans[symbol]
+                        stop = Decimal(saved["stop"])
+                        if plan.trailing_active:
+                            stop = min(stop, plan.stop_price) if plan.direction == "short" else max(stop, plan.stop_price)
+                        self.exit_plans[symbol] = dataclasses.replace(
+                            plan, trailing_active=True, trailing_extreme=Decimal(saved["extreme"]), stop_price=stop)
                     if trade["exit_quantity"] and any(
                         order["symbol"] == symbol and order["role"] == "PROTECTION"
                         for order in self.performance_store.data["orders"].values()
@@ -538,6 +549,8 @@ class MonitorLoop:
         for symbol, position in positions.items():
             if position.quantity != 0:
                 summary.positions_seen[symbol] = position
+                if self.config.timed_trailing_mode:
+                    self._update_trailing_stop(symbol, position, summary)
                 if self.config.native_stop_orders and self._ensure_protection(symbol, position, summary):
                     self._protected_symbols.add(symbol)
                 self._maybe_exit(symbol, position, summary)
@@ -571,7 +584,8 @@ class MonitorLoop:
 
         self._persist_plans()
         if self.config.daily_peak_mode and self.performance_store is not None:
-            self._review_peaks(summary)
+            if not self.config.timed_trailing_mode:
+                self._review_peaks(summary)
             self._review_top_movers(summary)
         if self.performance_store is not None and not self.config.daily_peak_mode:
             for day, hit, hits, count in self.performance_store.review_take_profit(
@@ -677,7 +691,7 @@ class MonitorLoop:
             if self.config.daily_peak_mode:
                 self._maybe_stop_exit(symbol, position, plan, quote, session, summary)
                 plan = self.exit_plans.get(symbol)
-                if plan is not None and not plan.liquidation_requested:
+                if not self.config.timed_trailing_mode and plan is not None and not plan.liquidation_requested:
                     self._maybe_peak_exit(symbol, position, plan, quote, session, summary)
                 return
             if plan.direction == "short":
@@ -716,7 +730,7 @@ class MonitorLoop:
             else:
                 raise
         finally:
-            if self.config.daily_peak_mode:
+            if self.config.daily_peak_mode and not self.config.timed_trailing_mode:
                 self._record_quotes([quote])
 
     def _maybe_exit_short(
@@ -778,7 +792,7 @@ class MonitorLoop:
         return price
 
     def _entry_terms(self, symbol: str, side: OrderSide) -> tuple[OrderType, float | None]:
-        if not self.config.daily_peak_mode:
+        if not self.config.daily_peak_mode or self.config.timed_trailing_mode:
             return OrderType.MARKET, None
         quote = self._entry_quote
         if quote is None or quote.symbol != symbol:
@@ -786,7 +800,7 @@ class MonitorLoop:
         return OrderType.LIMIT, float(self._buffered_limit(quote, side))
 
     def _exit_terms(self, symbol: str, side: OrderSide, session: str, *,
-                    forced: bool = False, attempt: int = 0) -> tuple[OrderType, float]:
+                    forced: bool = False, attempt: int = 0) -> tuple[OrderType, float | None]:
         """Every regular-session exit is a limit priced through the far side of the book.
 
         A sell is placed below the lower of the bid and the last trade, a cover above the higher of the ask
@@ -795,6 +809,10 @@ class MonitorLoop:
         """
         if session == "CLOSED":
             raise ValueError("no supported outside-hours session for this order")
+        if self.config.timed_trailing_mode:
+            if session != "CORE":
+                raise ValueError("market exits require CORE")
+            return OrderType.MARKET, None
         quote = self.broker.get_latest_quote(symbol)
         if quote is None or quote.symbol != symbol:
             raise _ExitPricingUnavailable("exit limit requires a current quote")
@@ -835,7 +853,10 @@ class MonitorLoop:
             raise ValueError("uncertain earlier submission requires broker reconciliation")
         if self.config.daily_peak_mode and trading_session == "CLOSED":
             raise ValueError("orders are disabled outside the trading window")
-        if entry and self.config.daily_peak_mode and (order_type is not OrderType.LIMIT or trading_session != "CORE"):
+        if self.config.timed_trailing_mode:
+            if order_type is not OrderType.MARKET or trading_session != "CORE" or limit_price is not None:
+                raise ValueError("timed-trailing entries and exits must be CORE market orders")
+        elif entry and self.config.daily_peak_mode and (order_type is not OrderType.LIMIT or trading_session != "CORE"):
             raise ValueError("regular-session entries must be CORE limit orders")
         while True:
             requested = quantity
@@ -886,7 +907,7 @@ class MonitorLoop:
                     **({"limit_price": limit_price} if limit_price is not None else {}),
                 )
             except Exception as exc:
-                if not (self.config.daily_peak_mode and order_type is OrderType.MARKET
+                if not (self.config.daily_peak_mode and not self.config.timed_trailing_mode and order_type is OrderType.MARKET
                         and self._market_unavailable(exc)):
                     if self.performance_store is not None and not self._is_deterministic_rejection(exc):
                         self.performance_store.data["submission_uncertain"] = {
@@ -908,12 +929,14 @@ class MonitorLoop:
 
     def _maybe_stop_exit(self, symbol: str, position: Position, plan: ExitPlan,
                          quote: Quote, session: str, summary: LoopSummary) -> None:
+        if self.config.timed_trailing_mode and plan.trailing_active:
+            return
         short = position.quantity < 0
         price = quote.ask if short else quote.bid
         if not all(p.is_finite() and p > 0 for p in (quote.bid, quote.ask)) or quote.ask < quote.bid:
             return
         entry = self._entry_fills.get(symbol, position.average_price)
-        if entry.is_finite() and entry > 0:
+        if entry.is_finite() and entry > 0 and not plan.trailing_active:
             stop = entry * (Decimal("1.10") if short else Decimal("0.90"))
             if stop != plan.stop_price:
                 plan = dataclasses.replace(plan, stop_price=stop)
@@ -924,6 +947,55 @@ class MonitorLoop:
         ):
             self._request_signal_exit(symbol, position, plan, "stop_loss_order",
                                       f"touch={price}; protective stop={plan.stop_price}", summary)
+
+    def _trail_warning(self, symbol: str, detail: str, summary: LoopSummary) -> None:
+        now = self._now().timestamp()
+        if now >= self._trail_warning_at.get(symbol, 0):
+            summary.events.append(LoopEvent("trailing_stop_wait", symbol, detail))
+            self._trail_warning_at[symbol] = now + 60
+
+    def _update_trailing_stop(self, symbol: str, position: Position, summary: LoopSummary) -> None:
+        from .trailing import activation_due, observed_price, tightened_stop
+
+        plan = self.exit_plans.get(symbol)
+        quote = self.broker.get_latest_quote(symbol)
+        if quote is not None:
+            self._record_quotes([quote])
+        if plan is None or plan.liquidation_requested or symbol in self._pending_exits or not self._core_session_open():
+            return
+        now = self._now()
+        if not plan.trailing_active and not activation_due(now, plan.opened_day):
+            return
+        price = observed_price(quote, now)
+        if price is None:
+            self._trail_warning(symbol, "fresh dated price unavailable; last confirmed broker stop remains; no trail reset", summary)
+            return
+        short = position.quantity < 0
+        if plan.trailing_active and (price >= plan.stop_price if short else price <= plan.stop_price):
+            self._request_signal_exit(symbol, position, plan, "trailing_stop_exit",
+                                      f"last={price}; trailing stop={plan.stop_price}", summary)
+            return
+        extreme = price if plan.trailing_extreme is None else (
+            min(price, plan.trailing_extreme) if short else max(price, plan.trailing_extreme))
+        stop = tightened_stop(extreme, plan.stop_price, short=short)
+        updated = dataclasses.replace(plan, trailing_active=True, trailing_extreme=extreme, stop_price=stop)
+        if updated == plan:
+            return
+        if self.performance_store is None:
+            raise RuntimeError("trailing protection requires a persistent execution ledger")
+        trade = self.performance_store.data["active"].get(symbol)
+        if trade is None:
+            self._trail_warning(symbol, "entry fill not reconciled; trail activation waits", summary)
+            return
+        trade["trailing"] = {"extreme": str(extreme), "stop": str(stop)}
+        self.performance_store.save()
+        self.exit_plans[symbol] = updated
+        self._persist_plans()
+        summary.events.append(LoopEvent("trailing_stop_armed" if not plan.trailing_active else "trailing_stop_tightened",
+                                        symbol, f"0.5%; extreme={extreme}; desired stop={stop}; broker confirmation pending"))
+        if price >= stop if short else price <= stop:
+            self._request_signal_exit(symbol, position, updated, "trailing_stop_exit",
+                                      f"last={price}; existing protection already crossed", summary)
 
     def _maybe_peak_exit(self, symbol: str, position: Position, plan: ExitPlan,
                          quote: Quote, session: str, summary: LoopSummary) -> None:
@@ -1097,12 +1169,62 @@ class MonitorLoop:
             summary.events.append(LoopEvent("protection_wait", symbol, "position and ledger disagree; no additional exposure"))
             return False
         short = position.quantity < 0
-        raw_stop = Decimal(trade["entry_notional"]) * (Decimal("1.10") if short else Decimal("0.90")) / trade["entry_quantity"]
+        raw_stop = (plan.stop_price if self.config.timed_trailing_mode and plan.trailing_active else
+                    Decimal(trade["entry_notional"]) * (Decimal("1.10") if short else Decimal("0.90")) / trade["entry_quantity"])
         tick = Decimal("0.01") if raw_stop >= 1 else Decimal("0.0001")
         stop = raw_stop.quantize(tick, rounding=ROUND_FLOOR if short else ROUND_CEILING)
         side = OrderSide.BUY if short else OrderSide.SELL
         orders = self._protection_orders(symbol)
-        if any(order.stop_price != stop or order.side is not side for order in orders) or sum(
+        if self.config.timed_trailing_mode and plan.trailing_active:
+            confirmed_stops = [stop]
+            for order in orders:
+                if order.side is not side:
+                    raise RuntimeError("protective stop direction disagrees with position")
+                tracked = self.performance_store.data["orders"].get(self.performance_store.key(order))
+                if tracked is None:
+                    raise RuntimeError("protective stop missing from execution ledger")
+                tracked["stop_price"] = str(order.stop_price)
+                tracked["pending_stop_price"] = str(order.pending_stop_price) if order.pending_stop_price is not None else None
+                self.performance_store.save()
+                if order.stop_price is None:
+                    raise RuntimeError("protective stop has no confirmed price")
+                target = order.pending_stop_price if order.pending_stop_price is not None else stop
+                if order.pending_stop_price is not None:
+                    first = self._trail_amend_at.setdefault(order.order_id, self._now().timestamp())
+                    if self._now().timestamp() - first < 30 or order.broker_status != "SUBMITTED":
+                        self._trail_warning(symbol, "stop modification awaiting broker price confirmation; no duplicate order", summary)
+                        return False
+                needs_tightening = target < order.stop_price if short else target > order.stop_price
+                if needs_tightening:
+                    order.pending_stop_price = target
+                    tracked["pending_stop_price"] = str(target)
+                    self.performance_store.save()
+                    self._trail_amend_at[order.order_id] = self._now().timestamp()
+                    try:
+                        self.broker.replace_stop_order(order.order_id, target)
+                    except Exception as error:
+                        if not self._is_deterministic_rejection(error):
+                            raise  # persisted intent is reconciled by order ID after a timeout or restart
+                        order.pending_stop_price = None
+                        tracked["pending_stop_price"] = None
+                        self.performance_store.save()
+                        self._trail_warning(symbol, f"broker refused stop tightening ({_error_summary(error)}); old stop retained", summary)
+                        return False
+                    tracked["stop_price"] = str(order.stop_price)
+                    tracked["pending_stop_price"] = str(order.pending_stop_price) if order.pending_stop_price is not None else None
+                    self.performance_store.save()
+                    self._log_fills(summary)
+                    if order.status is not OrderStatus.OPEN or order.pending_stop_price is not None:
+                        return False
+                    summary.events.append(LoopEvent("trailing_stop_confirmed", symbol,
+                                                    f"{side.value} {order.quantity}; stop={order.stop_price}; CORE GTC stop-market"))
+                if order.stop_price is not None:
+                    confirmed_stops.append(order.stop_price)
+            # A tighter broker stop must never be cancelled just to match a looser local price.
+            if orders:
+                stop = min(confirmed_stops) if short else max(confirmed_stops)
+        if any((order.stop_price != stop and not (self.config.timed_trailing_mode and plan.trailing_active))
+               or order.side is not side for order in orders) or sum(
             order.quantity - order.filled_quantity for order in orders
         ) > remaining:
             if not self._cancel_protection(symbol, summary):
@@ -1180,6 +1302,8 @@ class MonitorLoop:
         if not self._core_session_open() and self._protection_warning_day != now.date():
             self._protection_warning_day = now.date()
             summary.events.append(LoopEvent("protection_session_warning", symbol,
+                                            "broker stops trigger only in CORE; no outside-hours market execution"
+                                            if self.config.timed_trailing_mode else
                                             "broker stops trigger only in CORE; extended-hours emergency monitoring still requires this bot"))
         if covered == remaining:
             self._protection_duplicates.pop(symbol, None)
@@ -1312,7 +1436,7 @@ class MonitorLoop:
 
     def _exit_trading_session(self, symbol: str | None = None) -> str:
         """Order session: CORE, ALL (extended hours) or CLOSED. Nothing trades overnight."""
-        if self.config.daily_peak_mode:
+        if self.config.daily_peak_mode and not self.config.timed_trailing_mode:
             session = equity_order_session(self._now())
             return "CLOSED" if session == "NIGHT" else session
         if self._core_session_open():
@@ -1323,8 +1447,8 @@ class MonitorLoop:
         """Complete a latched exit and start the closing-minute exit for anything still open."""
         now = self._now().astimezone(EASTERN)
         trading_day = get_trading_session(now.date())
-        closing = trading_day is not None and now >= trading_day.exit_time
-        overdue = self._overdue_symbols(now.date()) if self.config.daily_peak_mode else set()
+        closing = not self.config.timed_trailing_mode and trading_day is not None and now >= trading_day.exit_time
+        overdue = self._overdue_symbols(now.date()) if self.config.daily_peak_mode and not self.config.timed_trailing_mode else set()
         due = {symbol for symbol, position in positions.items() if position.quantity and (closing or symbol in overdue)}
         if due:
             allocation = self.performance_store.data.get("allocation") if self.performance_store else None
@@ -1974,7 +2098,8 @@ class MonitorLoop:
             if buying_power is None or not Decimal(str(buying_power)).is_finite() or buying_power <= 0:
                 summary.events.append(LoopEvent("sizing_blocked", "account", "current buying power unavailable"))
                 return None
-            budget = Decimal(str(buying_power)) * (1 if self.config.full_account_allocation else MARKET_ORDER_HEADROOM)
+            budget = Decimal(str(buying_power)) * (
+                1 if self.config.full_account_allocation and not self.config.timed_trailing_mode else MARKET_ORDER_HEADROOM)
             self._selection_budget = budget
             snapshots = [snapshot for snapshot in snapshots if self.config.accepts_price(snapshot.price)
                          and self.config.accepts_price(snapshot.ask)
@@ -2444,7 +2569,7 @@ class MonitorLoop:
             latched = plan is not None and plan.liquidation_requested
             attempt = pending.get("attempt", 0) + 1
             forced = self._exit_is_forced(symbol, plan)
-            if self.config.daily_peak_mode:
+            if self.config.daily_peak_mode and not self.config.timed_trailing_mode:
                 if not latched or session != "CORE":
                     quote = self.broker.get_latest_quote(symbol)
                     if quote is None:
@@ -2611,7 +2736,11 @@ class MonitorLoop:
                 opened_day=plan.opened_day or (trading_period_day(self._now()).isoformat() if self.config.daily_peak_mode else None),
                 overnight_hold=plan.overnight_hold or (plan.direction == "long" and trade is not None
                                                        and trade.get("overnight_hold") is True),
+                trailing_active=plan.trailing_active,
+                trailing_extreme=plan.trailing_extreme,
             )
+            if plan.trailing_active:
+                self.exit_plans[order.symbol] = dataclasses.replace(self.exit_plans[order.symbol], stop_price=plan.stop_price)
             self._persist_plans()
         summary.events.append(
             LoopEvent("entry_filled", order.symbol, f"filled {getattr(order, 'filled_quantity', 0) or order.quantity} @ {order.fill_price}; aggregate entry average {fill}")
@@ -2954,7 +3083,9 @@ class MonitorLoop:
             summary.events.append(self._fallback_entry_event(snapshot.symbol))
 
     def _fallback_entry_event(self, symbol: str) -> LoopEvent:
-        detail = ("loose fallback: broker-held 10% stop, no target; exits in the closing minute" if self.config.daily_peak_mode
+        detail = ("loose fallback: market entry; 10% initial stop, 0.5% trail from 10:00 ET; no timed exit"
+                  if self.config.timed_trailing_mode else
+                  "loose fallback: broker-held 10% stop, no target; exits in the closing minute" if self.config.daily_peak_mode
                   else "entered on relaxed best-odds gates")
         return LoopEvent("fallback_entry", symbol, detail)
 

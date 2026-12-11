@@ -57,6 +57,7 @@ class PaperOrder:
     time_in_force: str = "DAY"
     broker_status: str | None = None
     stop_triggered: bool = False
+    pending_stop_price: Decimal | None = None
 
 
 @dataclass
@@ -148,6 +149,18 @@ class PaperBroker:
             return None
         if order.status is OrderStatus.OPEN:
             order.status = OrderStatus.CANCELED
+        return order
+
+    def replace_stop_order(self, order_id: int, stop_price: Decimal) -> PaperOrder:
+        order = self.orders[order_id]
+        if order.order_type is not OrderType.STOP or order.status is not OrderStatus.OPEN or order.stop_triggered:
+            raise ValueError("only a working, untriggered stop can be tightened")
+        if not stop_price.is_finite() or stop_price <= 0 or order.stop_price is None:
+            raise ValueError("a finite positive stop price is required")
+        if (stop_price > order.stop_price if order.side is OrderSide.BUY else stop_price < order.stop_price):
+            raise ValueError("a protective stop cannot be loosened")
+        order.stop_price = stop_price
+        order.pending_stop_price = None
         return order
 
     def process_quote(self, quote: Quote) -> list[PaperOrder]:

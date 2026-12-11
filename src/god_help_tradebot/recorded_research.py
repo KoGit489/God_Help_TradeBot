@@ -27,11 +27,12 @@ from dataclasses import asdict, replace
 from datetime import datetime
 from typing import Any
 
-from .config import BotConfig, regular_session_strategy
+from .config import BotConfig
 from .recorded_history import combine_days, paired_bootstrap, plan_window, window_fingerprint
 from .research import (BOUNDS, EXECUTION_RULES, POLICY, RECORDED_GATES, RECORDED_MINIMUMS, STRESS_SCENARIOS,
                        TERMINAL_STAGES, _archive_report, _candidate_version, _config_from, acceptable,
                        fixed_fingerprint, read_json, valid_parameters, write_json)
+from .research import execution_grid
 from .schedule import EASTERN
 
 SOURCE = "bot-recorder"
@@ -144,7 +145,7 @@ def _read(path: Any, default: Any = None) -> Any:
 def _live_config(root: Any) -> BotConfig | None:
     try:
         payload = _read(root / "active-baseline.json")
-        return regular_session_strategy(_config_from(payload)) if isinstance(payload, dict) else None
+        return _config_from(payload) if isinstance(payload, dict) else None
     except (TypeError, ValueError):
         return None
 
@@ -176,6 +177,8 @@ def failed_gate(baseline: dict[str, Any], candidate: dict[str, Any], minimum: in
             return f"the {name} replay lacks recorded peak inputs"
         if result.get("truncated_peak_replay"):
             return f"the {name} replay needed a later price path than the recorder captured"
+        if result.get("trailing_quote_gaps") or result.get("truncated_trailing_replay"):
+            return f"the {name} trailing replay has missing price-path evidence or an unobserved exit"
         if result.get("trades", 0) < minimum:
             return f"the {name} made {result.get('trades', 0)} trades (needs {minimum})"
     if candidate["trades"] < baseline["trades"]:
@@ -216,6 +219,8 @@ def significance(version: str, parts: list[dict[str, Any]]) -> dict[str, Any]:
 
 def evaluate(pipeline: Any, days: list[str], config: BotConfig, stress: Any = None, baseline: BotConfig | None = None) -> dict[str, Any]:
     """The per-day replays (cached, streamed one day at a time) combined into one result."""
+    if config.timed_trailing_mode:
+        return pipeline.replay_window(days, config, stress)
     return combine_days([(day, pipeline.replay_day(day, config, stress, baseline)) for day in days])
 
 
@@ -260,6 +265,13 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
         state["audit"] = pipeline.history_audit  # a supplied but unready bundle's report stays visible
     state.update(tier="recorded", history_bundle=history)
     recorded = state["recorded"] = describe(store, summary, gates["min_eligible_days"])
+    if config.timed_trailing_mode:
+        recorded["notes"] = [
+            "continuous quote replay retains overnight positions and GTC stops; no synthetic final fill",
+            "missing regular-hours price paths and unresolved exits veto promotion",
+            "only the market-exit retry cadence is searched; 10:00 and 0.5% are fixed",
+            LONG_ONLY_NOTE,
+        ]
     pipeline.work["compacted_days"] = summary["compacted_now"]
     feedback = _read(pipeline.root / "rollback.json", {})
     changed = _stamp_day(feedback.get("at")) if isinstance(feedback, dict) else None
@@ -336,7 +348,23 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
     verified: list[tuple[str, int]] = []
     unverifiable: dict[str, list[str]] = {}
     plan: dict[str, Any] | None = None
-    for day in reversed(eligible):  # newest first: stop as soon as the window is complete
+    if config.timed_trailing_mode:
+        members = [item["day"] for item in days][-180:]
+        base = evaluate(pipeline, members, config)
+        problems = [key for key in ("errors", "missing_signals", "open_exposure", "trailing_quote_gaps",
+                                    "truncated_trailing_replay") if base.get(key)]
+        if problems:
+            recorded.update(baseline_trades=base["trades"], unverifiable_window=problems)
+            return _finish(pipeline, state, "blocked_price_path",
+                           "continuous baseline cannot validate this window: " + ", ".join(problems))
+        verified = [(day, int(base["by_day"].get(day, {}).get("trades", 0))) for day in members]
+        plan = plan_window(verified, quotas, folds=FOLDS, after=prior, max_training_days=gates["max_training_days"])
+        if plan["ok"]:
+            boundaries = [plan["training"][-1], *(fold[-1] for fold in plan["folds"]), plan["holdout"][-1]]
+            if any(day not in base["flat_days"] for day in boundaries):
+                return _finish(pipeline, state, "blocked_window_boundary",
+                               "a train/validation/holdout boundary splits an open position; no reset or fabricated exit allowed")
+    for day in ([] if config.timed_trailing_mode else reversed(eligible)):
         base = pipeline.replay_day(day, config)
         problems = [key for key in ("errors", "missing_signals", "open_exposure") if base.get(key)]
         if problems:
@@ -386,7 +414,7 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
     search = {"tested": 0, "improved_net_pnl": 0, "with_minimum_trades": 0, "with_replay_errors": 0}
     skipped_before = pipeline.work["skipped"]
     candidates = []
-    for name, values in GRID:
+    for name, values in execution_grid(config):
         for value in values:
             parameters = dict(baseline_knobs, **{name: value})
             if parameters == baseline_knobs:
@@ -412,6 +440,8 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
                        f"{gates['search_every_days']} more verified days", None)
     _, parameters, training_result = max(candidates, key=lambda item: item[0])
     members = [*training, *(day for fold in plan["folds"] for day in fold), *plan["holdout"]]
+    if config.timed_trailing_mode:
+        members = [day for day in fingerprints if min(members) <= day <= max(members)]
     hashes = {day: fingerprints[day] for day in members}
     fingerprint = window_fingerprint(hashes)
     window = {"first_day": min(hashes), "last_day": max(hashes), "days": hashes, "fingerprint": fingerprint,
@@ -525,6 +555,21 @@ def _shadow(pipeline: Any, state: dict[str, Any], config: BotConfig, candidate: 
     base_keys: set[str] = set()
     cand_keys: set[str] = set()
     pipeline.activity = "replaying the forward shadow"
+    if config.timed_trailing_mode:
+        days: list[str] = []
+        base_all = cand_all = combine_days([])
+        for item in pipeline.store.days():
+            if item["day"] <= window["last_day"]:
+                continue
+            days.append(item["day"])
+            base_all = evaluate(pipeline, days, config)
+            cand_all = evaluate(pipeline, days, candidate)
+            if len(set(base_all["trade_keys"]) & set(cand_all["trade_keys"])) >= need:
+                break
+        return {"baseline": base_all, "candidate": cand_all, "days": days,
+                "first_day": days[0] if days else None, "last_day": days[-1] if days else None,
+                "paired_trades": len(set(base_all["trade_keys"]) & set(cand_all["trade_keys"])),
+                "required_paired_trades": need, "unverifiable_days": {}}
     for item in pipeline.store.days():
         day = item["day"]
         if not item["eligible"] or day <= window["last_day"]:

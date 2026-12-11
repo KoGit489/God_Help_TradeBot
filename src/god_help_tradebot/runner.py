@@ -66,9 +66,11 @@ def review_channel(kind: str, detail: str = "") -> str | None:
     return None
 
 
-def _review_loggers(log_file: str | Path) -> dict[str, logging.Logger]:
+def _review_loggers(log_file: str | Path, *, include_peak: bool = True) -> dict[str, logging.Logger]:
     loggers = {}
     for channel, filename in REVIEW_LOGS.items():
+        if channel == "peak" and not include_peak:
+            continue
         review_logger = logging.getLogger(f"god_help_tradebot.review.{channel}")
         review_logger.setLevel(logging.INFO)
         review_logger.propagate = False
@@ -93,6 +95,13 @@ def _poll_interval(loop, config: BotConfig, poll_seconds: float) -> float:
         return poll_seconds
     fast = min(poll_seconds, FAST_POLL_SECONDS)
     if loop.exit_plans or loop._pending_limit or loop._pending_exits:
+        if config.timed_trailing_mode:
+            from datetime import datetime
+            from .trailing import ACTIVATION_TIME
+            now = loop._now().astimezone(EASTERN)
+            activation = datetime.combine(now.date(), ACTIVATION_TIME, EASTERN)
+            if now < activation:
+                return min(fast, (activation - now).total_seconds())
         return fast
     now = loop._now().astimezone(EASTERN)
     session = get_trading_session(now.date())
@@ -127,7 +136,7 @@ def _log_events(logger: logging.Logger, summary: LoopSummary, seen: int,
                 review_loggers: dict[str, logging.Logger] | None = None) -> int:
     """Log new events since the last cycle; returns the new count."""
     for event in summary.events[seen:]:
-        log = logger.warning if event.kind in {"service_unavailable_backoff", "exit_delayed"} else logger.info
+        log = logger.warning if event.kind in {"service_unavailable_backoff", "exit_delayed", "trailing_stop_wait"} else logger.info
         log("[%s] %s: %s", event.kind, event.symbol, event.detail)
         if review_loggers:
             channel = review_channel(event.kind, event.detail)
@@ -306,20 +315,22 @@ def run_bot(
         raise RuntimeError("regular-session mode requires the persistent execution and review ledger")
     review_loggers = {}
     if config.daily_peak_mode:
-        review_loggers = _review_loggers(log_file)
+        review_loggers = _review_loggers(log_file, include_peak=not config.timed_trailing_mode)
         logger.warning(
-            "[regular_session_mode] sandbox only; the pre-open scan starts %s minutes before the open; CORE LIMIT entries run from the open until "
+            "[regular_session_mode] sandbox only; the pre-open scan starts %s minutes before the open; CORE %s entries run from the open until "
             "the closing minute (holidays and early closes come from the exchange calendar); main = strongest read, bullish buys / "
             "bearish shorts, full available buying power; fallback = loosest weakest read traded inverse %s minutes after the open "
-            "when main found nothing; BOTH tiers have a broker-held CORE 10%% stop and no profit target, and exit into the peak "
-            "(price, volume, momentum, order flow and news read together) or in the closing minute (normally 15:59 ET) with a LIMIT "
-            "order priced through the touch; execution time and fill prices are not guaranteed",
-            config.scan_lead_minutes, config.fallback_after_minutes)
+            "when main found nothing; %s; execution time and fill prices are not guaranteed",
+            config.scan_lead_minutes, "MARKET" if config.timed_trailing_mode else "LIMIT", config.fallback_after_minutes,
+            "BOTH tiers have a 10% initial stop, then a 0.5% bot-managed GTC stop-market trail from 10:00 ET; "
+            "no peak or closing-time exit; positions may carry overnight; market execution is CORE-only"
+            if config.timed_trailing_mode else
+            "BOTH tiers have a broker-held CORE 10% stop and no profit target; peak or closing-minute LIMIT exit")
         logger.info("[review_logs] %s in %s; the research worker writes strategy_lab.log there",
-                    ", ".join(REVIEW_LOGS.values()), Path(log_file).resolve().parent)
+                    ", ".join(REVIEW_LOGS[channel] for channel in review_loggers), Path(log_file).resolve().parent)
         from .selection_signals import SELECTION_RULES
         logger.info("[selection_signal_policy] rules=%s matched-time M5 volume and SPY/QQQ-relative strength; "
-                    "bounded ranking only; missing data is reported; stop/close policy unchanged", SELECTION_RULES)
+                    "bounded ranking only; missing data is reported; no exit authority", SELECTION_RULES)
 
     loop = MonitorLoop(
         broker,
@@ -339,12 +350,14 @@ def run_bot(
     peak_context = None
     if config.daily_peak_mode:
         daily = performance_store.data["daily_reviews"]
-        logger.info("[fallback_policy] enabled=%s inverse=%s starts=%sm after the open; broker-held 10%% stop, no target; peak exit or closing-minute LIMIT exit; "
+        logger.info("[fallback_policy] enabled=%s inverse=%s starts=%sm after the open; %s; "
                     "floors volume>=%s spread<=%.1f%% (persistent tightening %s/4 ranks picks, never vetoes); shorts_enabled=%s main_checks_per_poll=%s; "
-                    "scan_until=eligible_pick_or_cutoff; retain_marketable_limits=True; pages_per_poll=%s; stop_chunks=distinct",
+                    "scan_until=eligible_pick_or_cutoff; market_only=%s; pages_per_poll=%s; stop_chunks=distinct",
                     loop.config.allow_fallback, loop.config.paradox_fallback, loop.config.fallback_after_minutes,
+                    "10% initial stop; 0.5% trail from 10:00 ET; no timed exit" if config.timed_trailing_mode else
+                    "broker-held 10% stop, no target; peak exit or closing-minute LIMIT exit",
                     FALLBACK_MIN_VOLUME, loop.config.fallback_max_spread_percent, performance_store.fallback_tightening_level,
-                    loop.allow_shorts, loop.config.max_confirmations_per_cycle, ENTRY_ATTEMPTS_PER_CYCLE)
+                    loop.allow_shorts, loop.config.max_confirmations_per_cycle, config.timed_trailing_mode, ENTRY_ATTEMPTS_PER_CYCLE)
         movers = performance_store.ensure_top_movers(loop._now())
         win_carried = set(daily["carried_trade_ids"])
         mover_carried = set(movers.get("carried_trade_ids", []))
@@ -352,22 +365,29 @@ def run_bot(
                     daily["strategy"],
                     daily["started_at"], len(performance_store.data["trades"]) - daily["trade_offset"],
                     len(win_carried | mover_carried))
-        peak = {tier: performance_store.peak_params(tier, loop.config) for tier in ("main", "fallback")}
-        logger.info("[peak_study_ready] sensitivity main=%+d fallback=%+d; reviews main=%d fallback=%d; target=4/5 (persistent); "
-                    "exit_score=%.1f min_run=%.1f%% confirm_polls=%d news_weight=%.2f; exits are LIMIT orders; "
-                    "the closing minute and the 10%% stop are the backstops",
-                    peak["main"].sensitivity, peak["fallback"].sensitivity,
-                    len(daily["main"]), len(daily["fallback"]), loop.config.peak_exit_score,
-                    loop.config.peak_min_run_percent, loop.config.peak_confirm_polls, loop.config.peak_news_weight)
-        loop.peak_news = _start_peak_news(logger, loop.config)
-        from .peakstudies import STUDY_RULES
-        if isinstance(broker, WebullSandboxBroker) and broker.session is not None:
-            from .peakcontext import PeakContextService, bls_calendar
-            peak_context = loop.peak_context = PeakContextService(broker.session.data_client, logger,
-                                                                  calendar=bls_calendar, review_logger=review_loggers["peak"])
-        logger.info("[peak_context_ready] %s; eight evidence families including EMA 9/21; "
-                    "bounded grouped evidence, no independent votes; missing sources abstain; "
-                    "sector-ETF breadth proxy; options use sampled gamma/OI, not dealer inventory", STUDY_RULES)
+        if config.timed_trailing_mode:
+            from .trailing import TRAILING_RULES
+            logger.info("[trailing_stop_ready] %s; activation=10:00 America/New_York; trail=0.5%%; "
+                        "CORE GTC stop-market, tightened in place; no peak studies or timed liquidation; "
+                        "last confirmed stop survives a bot outage but cannot trail without the bot; overnight gap risk",
+                        TRAILING_RULES)
+        else:
+            peak = {tier: performance_store.peak_params(tier, loop.config) for tier in ("main", "fallback")}
+            logger.info("[peak_study_ready] sensitivity main=%+d fallback=%+d; reviews main=%d fallback=%d; target=4/5 (persistent); "
+                        "exit_score=%.1f min_run=%.1f%% confirm_polls=%d news_weight=%.2f; exits are LIMIT orders; "
+                        "the closing minute and the 10%% stop are the backstops",
+                        peak["main"].sensitivity, peak["fallback"].sensitivity,
+                        len(daily["main"]), len(daily["fallback"]), loop.config.peak_exit_score,
+                        loop.config.peak_min_run_percent, loop.config.peak_confirm_polls, loop.config.peak_news_weight)
+            loop.peak_news = _start_peak_news(logger, loop.config)
+            from .peakstudies import STUDY_RULES
+            if isinstance(broker, WebullSandboxBroker) and broker.session is not None:
+                from .peakcontext import PeakContextService, bls_calendar
+                peak_context = loop.peak_context = PeakContextService(broker.session.data_client, logger,
+                                                                      calendar=bls_calendar, review_logger=review_loggers["peak"])
+            logger.info("[peak_context_ready] %s; eight evidence families including EMA 9/21; "
+                        "bounded grouped evidence, no independent votes; missing sources abstain; "
+                        "sector-ETF breadth proxy; options use sampled gamma/OI, not dealer inventory", STUDY_RULES)
         if loop.peak_news is not None:
             news_status = _NewsStatusLog(
                 loop.peak_news,

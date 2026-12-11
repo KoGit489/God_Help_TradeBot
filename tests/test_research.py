@@ -8,8 +8,9 @@ import pytest
 import recorded_days as rd
 
 from god_help_tradebot import BotConfig
-from god_help_tradebot.config import STRATEGY_EPOCH, regular_session_strategy
-from god_help_tradebot.backtest import ExecutionStress, ResearchBroker, run_research_backtest
+from god_help_tradebot.config import STRATEGY_EPOCH
+from peak_scenarios import legacy_peak_config as regular_session_strategy
+from god_help_tradebot.backtest import ExecutionStress, ResearchBroker, run_research_backtest as _run_research_backtest
 from god_help_tradebot.paper import OrderSide, OrderType, Quote, OrderStatus
 from god_help_tradebot.schedule import EASTERN
 from god_help_tradebot.research import BOUNDS, POLICY, EXECUTION_RULES, LAB_FINDINGS_VERSION, STRESS_SCENARIOS, ResearchPipeline, ExecutionController, acceptable, fixed_fingerprint, valid_promotion, write_json, read_json
@@ -17,6 +18,10 @@ from god_help_tradebot.research import RECORDED_GATES, RECORDED_MINIMUMS
 from god_help_tradebot import MonitorLoop, PaperBroker
 from god_help_tradebot.monitor import LoopSummary
 from god_help_tradebot.state import EquityPerformanceStore
+
+
+def run_research_backtest(timeline, config, *args, **kwargs):
+    return _run_research_backtest(timeline, regular_session_strategy(config), *args, **kwargs)
 
 
 def timestamp_fixture(steps):
@@ -835,7 +840,7 @@ def test_unsupported_grid_reuses_only_error_free_results_on_same_data_and_config
         error = errors == 2 or (errors == 1 and config.max_limit_slippage_percent == 0.1)
         return {**metrics(), "errors": int(error)}
     pipeline = ResearchPipeline(tmp_path / "research", tmp_path / "data", evaluator=evaluate)
-    pipeline.initialize(BotConfig())
+    pipeline.initialize(regular_session_strategy(BotConfig()))
     (pipeline.root / "history").mkdir()
     result = pipeline.run(now)
     assert result["status"] == "no_supported_refinement" and result["work"]["replays"] > 1
@@ -871,7 +876,7 @@ def test_sequential_pipeline_reaches_shadow_only_after_all_historical_gates(tmp_
         calls.append((config.entry_chase_polls, len(timeline), stress))
         return metrics(110 if config.entry_chase_polls == 1 else 100, trades=1 if len(timeline) == 1 else 100)
     pipeline = ResearchPipeline(tmp_path / "research", tmp_path / "data", evaluator=evaluate)
-    pipeline.initialize(BotConfig())
+    pipeline.initialize(regular_session_strategy(BotConfig()))
     (pipeline.root / "history").mkdir()
     result = pipeline.run(now)
     assert result["status"] == "awaiting_forward_shadow" and result["tier"] == "history"
@@ -2208,18 +2213,17 @@ def test_the_worker_summary_says_where_the_recorded_research_stands_and_reuses_i
     for day in days:
         rd.write_day(data, day)
     summary, output = invoke_main(monkeypatch, capsys, root, data)  # the real replay, as on the VPS
-    assert summary["status"] == "blocked_trades" and summary["tier"] == "recorded"
+    assert summary["status"] == "blocked_price_path" and summary["tier"] == "recorded"
     recorded = summary["recorded"]
     assert (recorded["completed_days"], recorded["eligible_days"], recorded["required_eligible_days"]) == (12, 12, 10)
     assert recorded["directions"] == "long_only" and summary["history_bundle"] == {"status": "not_supplied"}
-    assert summary["progress"]["stage"] == "baseline_trades" and summary["progress"]["required"] == WINDOW_TRADES
-    assert summary["progress"]["have"] == recorded["baseline_trades"] and summary["progress"]["missing"] > 0
-    assert f"{WINDOW_TRADES} baseline trades" in summary["reason"] and "more trading days" in summary["reason"]
-    assert summary["work"]["replays"] == 12 and summary["work"]["cache_hits"] == 0 and summary["work"]["reuse"] is None
+    assert "trailing_quote_gaps" in recorded["unverifiable_window"]
+    assert "continuous baseline cannot validate" in summary["reason"]
+    assert summary["work"]["replays"] == 1 and summary["work"]["cache_hits"] == 0 and summary["work"]["reuse"] is None
     assert summary["trading_days"] == 12 and summary["companion_errors"] == {}
     again, _ = invoke_main(monkeypatch, capsys, root, data)  # the next hourly run over unchanged days replays nothing
-    assert again["status"] == "blocked_trades" and again["work"]["replays"] == 0
-    assert again["work"]["cache_hits"] == 12 and again["work"]["reuse"] == "cached_replays"
+    assert again["status"] == "blocked_price_path" and again["work"]["replays"] == 0
+    assert again["work"]["cache_hits"] == 1 and again["work"]["reuse"] == "cached_replays"
     assert again["recorded"]["baseline_trades"] == recorded["baseline_trades"]
     saved = "".join(path.read_text(encoding="utf-8", errors="replace") for path in root.rglob("*.json"))
     assert "must-not-appear" not in saved + output  # no credential or account id reaches the report or the log

@@ -35,7 +35,50 @@ promise that the full order will fill at the displayed price.
 ## Regular-session strategy: 09:00 scan, main tier, fallback tier
 
 The installed sandbox command, CLI replay and research worker use this strategy
-(ledger epoch `regular-peak-v3`). Direct library callers can still select legacy bracket mode.
+(ledger epoch `regular-trailing-v1`). Direct library callers can still select legacy bracket mode.
+
+### Current exit policy: 10% stop, then a 0.5% trail from 10:00 ET (`regular-trailing-v1`)
+
+This section supersedes every description below of peak exits, peak studies, the
+peak logger, the closing-minute (15:59) exit and LIMIT exit pricing. Those sections are
+kept only as the record of the archived `regular-peak-v3` policy (still used for legacy
+replays and tests); none of it runs in the installed bot.
+
+- **Entries and exits are CORE MARKET orders.** Selection, the main/fallback tiers, the
+  spread and book checks, sizing and the entry window are unchanged; the entry itself is a
+  market order sized with headroom for a fill above the quote. Market orders are CORE-only.
+- **10% initial stop loss, kept on both tiers.** After each fill the bot places a broker-held
+  CORE/GTC STOP (stop-market) order at 90% of the average entry for a long, 110% for a short.
+  It is the only protection until 10:00 ET and remains the floor afterwards.
+- **0.5% trail from 10:00 ET.** At 10:00 ET (immediately for a later entry; at the next
+  open for a carried position) the bot arms a trail from the current price, using only quotes
+  at most 30 seconds old. Long stop = highest price since activation x 0.995, rounded up to
+  the tick; short stop = lowest x 1.005, rounded down. The new stop is
+  `max(previous, new)` for a long (`min` for a short), so it never loosens, and a trail that
+  would sit beyond the 10% stop leaves the 10% stop in place. The bot amends the existing GTC
+  stop in place (Webull replace with `client_order_id` and `stop_price`); there is never a
+  second stop. Webull's native `TRAILING_STOP_LOSS` is DAY-only and cannot hold overnight,
+  so the bot manages the trail.
+- **Amend safety.** An amend is persisted as `pending_stop_price` before it is sent. A
+  definite rejection keeps the last confirmed stop. An unconfirmed amend is retried to the
+  same target after 30 seconds while the broker still reports the order as working. If price
+  crosses the trail while the broker stop lags, the bot cancels the stop and exits at market
+  itself (`trailing_stop_exit`). A corrupt pending amend in the ledger refuses the restart.
+- **No timed exit; overnight carry.** There is no profit target, peak exit or 15:59
+  liquidation. A position can carry overnight; the GTC stop protects it while the bot is
+  down, but it cannot trail without the bot, and a gap can fill far beyond the stop.
+- **Logs.** Startup: `[regular_session_mode] ... CORE MARKET entries ...`, `[fallback_policy]
+  ... market_only=True ...`, `[daily_reviews_ready] strategy=regular-trailing-v1` and
+  `[trailing_stop_ready] ten-am-gtc-stop-market-v1; activation=10:00 America/New_York;
+  trail=0.5%`. Trading: `trailing_stop_armed`, `trailing_stop_confirmed`,
+  `trailing_stop_exit`. The three review logs are `win_rate.log`, `top_mover.log` and
+  `top3_mover.log`; `peak_study.log` is no longer written.
+- **Research.** The execution backtester replays recorded days continuously (positions carry
+  across days in the replay exactly as live), searches only `exit_chase_polls` (1/2/4), and
+  vetoes any replay with an armed-trail quote gap or a position still open at the end of the
+  data. The Strategy Lab is a fixed-policy audit (`lab_trailing`, `[lab_decision] ... no
+  peak-settings promotion`): it measures the policy and its stress scenarios and never
+  publishes parameters.
 
 ### Selection inputs: matched volume and market-relative strength
 
@@ -96,7 +139,9 @@ New `selection_signal_policy` and `lab_selection_signals` diagnostics are additi
 The later peak-exit update (`regular-peak-v3`, see "Four review loggers") is what
 archives and restarts the win-rate reviews.
 
-### Trading rules
+### Trading rules (selection and entry window current; exit text archived)
+
+> **Archived egular-peak-v3 description.** The installed bot follows "Current exit policy" above: 10% initial stop, 0.5% trail from 10:00 ET, MARKET orders, no peak exit and no 15:59 exit. Text below about peak exits, LIMIT exits or the closing minute applies only to legacy replays.
 
 - **The trading window is read from the exchange calendar every day.** The scan
   starts 30 minutes before that day's open (09:00 ET normally), orders are permitted
@@ -350,7 +395,9 @@ archives and restarts the win-rate reviews.
   shares. Whole shares, liquidity and broker constraints still limit actual
   deployment.
 
-### Four review loggers (4 of 5, persistent adjustments)
+### Review loggers (4 of 5, persistent adjustments; three active, peak logger archived)
+
+> **Archived egular-peak-v3 description.** The installed bot follows "Current exit policy" above: 10% initial stop, 0.5% trail from 10:00 ET, MARKET orders, no peak exit and no 15:59 exit. Text below about peak exits, LIMIT exits or the closing minute applies only to legacy replays.
 
 On the first `regular-peak-v3` startup, the old win-rate reviews, loss-based gates,
 adaptive tightening, take-profit sessions and the superseded execution refinement are
@@ -401,7 +448,9 @@ entries (the line says `main gates already at their tightening limits`), and
 management of existing positions is never paused. Batch and cumulative P&L are
 logged separately; a 4/5 win rate can still lose money.
 
-### Peak logger (`peak_study.log`) and the exit sensitivity
+### Peak logger (`peak_study.log`) and the exit sensitivity (archived)
+
+> **Archived egular-peak-v3 description.** The installed bot follows "Current exit policy" above: 10% initial stop, 0.5% trail from 10:00 ET, MARKET orders, no peak exit and no 15:59 exit. Text below about peak exits, LIMIT exits or the closing minute applies only to legacy replays.
 
 After each session closes, the bot grades every completed daily trade, main and fallback,
 against the best price reached after its entry. It reads the trade's one-minute bars from
@@ -434,7 +483,9 @@ main=... fallback=...; target=4/5 (persistent); ...; exits are LIMIT orders`. Th
 is a target, not a result: a causal exit cannot know the day's high in advance, so
 batches below 4/5 are expected until the sensitivity and the lab's evidence settle it.
 
-### Peak news
+### Peak news (archived)
+
+> **Archived egular-peak-v3 description.** The installed bot follows "Current exit policy" above: 10% initial stop, 0.5% trail from 10:00 ET, MARKET orders, no peak exit and no 15:59 exit. Text below about peak exits, LIMIT exits or the closing minute applies only to legacy replays.
 
 The held stock's exit read also hears the news, from free key-less RSS feeds: Yahoo
 Finance headlines for the symbol, and Google News for the macro backdrop (the Fed and
@@ -768,7 +819,9 @@ triggers persistent rollback (the recorded tier uses the 8-trade probation above
 A rolled-back version cannot immediately return.
 Rollback waits for flatness and does not alter management of an open position.
 
-### Strategy lab and `strategy_lab.log`
+### Strategy lab and `strategy_lab.log` (fixed-policy audit; peak tuning archived)
+
+> **Archived egular-peak-v3 description.** The installed bot follows "Current exit policy" above: 10% initial stop, 0.5% trail from 10:00 ET, MARKET orders, no peak exit and no 15:59 exit. Text below about peak exits, LIMIT exits or the closing minute applies only to legacy replays.
 
 The same research worker also runs the **strategy lab** every time it launches (on
 the first tick after the bot starts, then hourly). It does not wait for the
@@ -1277,14 +1330,16 @@ backs up the ledger and configuration, fast-forwards local `main`, and installs
 that exact wheel.
 It preserves recordings and accounting and backs up the small research state/report
 files. By default, an epoch change automatically archives the named application
-logs (`bot.log`, the four review logs, `strategy_lab.log` and the superseded
-`trade_accuracy.log`, `main_peak.log` and `fallback_peak.log`) and their numbered
+logs (`bot.log`, the review logs, `strategy_lab.log` and the superseded
+`peak_study.log`, `trade_accuracy.log`, `main_peak.log` and `fallback_peak.log`) and their numbered
 rotations to the release backup's `logs/` directory
 while the service is stopped; `research/worker.log` is archived too. The epoch
 comparison is read from the new release's source before the service is stopped. Use
 `TRADEBOT_ARCHIVE_LOGS=1` to force a fresh operational log set or `=0` to retain
-the current files. The `regular-peak-v3` deploy changes the epoch, so the default
-archives the previous epoch's logs and the new logs start clean. The system journal, raw research data and order/fill records are never
+the current files. The `regular-trailing-v1` deploy changes the epoch, so the default
+archives the previous epoch's logs and the new logs start clean. A position carried
+overnight is no longer flattened at 15:59, so check the sandbox for positions before
+any deploy; the updater refuses while its ledger shows one. The system journal, raw research data and order/fill records are never
 cleared. Startup is checked against
 the new systemd invocation, not old logs. If a step after stopping fails, inspect
 the service and the printed backup path before restarting; readiness is not
@@ -1304,14 +1359,14 @@ To inspect just the new service invocation after the updater reports success:
 systemctl show tradebot --no-pager -p ActiveState -p MainPID -p NRestarts
 invocation="$(systemctl show tradebot --no-pager -p InvocationID --value)"
 journalctl --no-pager "_SYSTEMD_INVOCATION_ID=$invocation" |
-  grep -E '\[(account_ready|regular_session_mode|account_buying_power|daily_reviews_ready|fallback_policy|review_logs|top_mover_ready|peak_study_ready|peak_news_ready|peak_news_wait|historical_trade_carried|historical_carry_unavailable)\]'
+  grep -E '\[(account_ready|regular_session_mode|account_buying_power|daily_reviews_ready|fallback_policy|review_logs|top_mover_ready|trailing_stop_ready|historical_trade_carried|historical_carry_unavailable)\]'
 ```
 
-Review the fresh startup lines for `account_ready`, `regular_session_mode`,
-`account_buying_power`, `fallback_policy`, `review_logs`, `top_mover_ready`,
-`peak_study_ready` (it must say `exits are LIMIT orders`) and any
-errors. `peak_news_ready` reports the news feeds; `peak_news_wait` at startup only means the
-news service could not start, and trading continues on price, volume and order flow. Do not print the service environment:
+Review the fresh startup lines for `account_ready`, `regular_session_mode` (it must say
+`CORE MARKET entries` and `10% initial stop, then a 0.5% bot-managed GTC stop-market trail
+from 10:00 ET`), `account_buying_power`, `fallback_policy` (`market_only=True`),
+`review_logs`, `top_mover_ready`, `trailing_stop_ready` and any errors. The updater checks
+these markers itself before reporting success. Do not print the service environment:
 it contains credentials. Systemd's journal is shared with other services;
 do **not** use a global journal vacuum to clear only bot logs. The invocation
 filter above shows just the fresh run without deleting unrelated history.

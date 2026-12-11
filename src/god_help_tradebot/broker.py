@@ -158,6 +158,9 @@ class BrokerAdapter(Protocol):
     def cancel_order(self, order_id: int) -> PaperOrder | None:
         ...
 
+    def replace_stop_order(self, order_id: int, stop_price: Decimal) -> PaperOrder:
+        ...
+
 
 class WebullSandboxBroker:
     """Read-only Webull sandbox adapter backed by the official Webull OpenAPI SDK.
@@ -338,6 +341,8 @@ class WebullSandboxBroker:
             raise ValueError(f"trading_session must be one of {sorted(VALID_TRADING_SESSIONS)}")
         if session == "NIGHT" and order_type is not OrderType.LIMIT:
             raise ValueError("overnight (NIGHT) orders must be LIMIT orders")
+        if order_type is OrderType.MARKET and session != "CORE":
+            raise ValueError("market orders require CORE")
         if order_type is OrderType.STOP and session != "CORE":
             raise ValueError("Webull stop orders require CORE; extended-hours stops are not supported")
         if time_in_force not in ("DAY", "GTC"):
@@ -875,6 +880,41 @@ class WebullSandboxBroker:
             order.fill_price = Decimal(str(average))
         if mapped is not None:
             order.status = mapped
+        if order.order_type is OrderType.STOP and record.get("stop_price") not in (None, ""):
+            price = Decimal(str(record["stop_price"]))
+            if not price.is_finite() or price <= 0:
+                raise RuntimeError("Invalid broker stop price; reconciliation required")
+            order.stop_price = price
+        confirmed = order.stop_price is not None and order.pending_stop_price is not None and (
+            order.stop_price <= order.pending_stop_price if order.side is OrderSide.BUY
+            else order.stop_price >= order.pending_stop_price)
+        if order.status is not OrderStatus.OPEN or confirmed:
+            order.pending_stop_price = None
+
+    def replace_stop_order(self, order_id: int, stop_price: Decimal) -> PaperOrder:
+        """Modify the existing stop, never cancel it to ratchet protection."""
+        self._require_session()
+        if self.live_mode:
+            raise RuntimeError("live order submission is intentionally disabled")
+        order = self._orders[order_id]
+        if (order.order_type is not OrderType.STOP or order.status is not OrderStatus.OPEN
+                or order.stop_triggered or not order.client_order_id or order.stop_price is None):
+            raise ValueError("only a tracked working stop can be tightened")
+        if not stop_price.is_finite() or stop_price <= 0:
+            raise ValueError("a finite positive stop price is required")
+        price = _round_to_tick(stop_price)
+        if price > order.stop_price if order.side is OrderSide.BUY else price < order.stop_price:
+            raise ValueError("a protective stop cannot be loosened")
+        order.pending_stop_price = price
+        response = self.session.trade_client.order_v3.replace_order(
+            self._resolve_account_id(), [{"client_order_id": order.client_order_id, "stop_price": str(price)}]
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f"Webull stop modification failed; HTTP Status: {response.status_code}")
+        record = self.get_order_status(order.client_order_id)
+        if record is not None:
+            self.apply_order_status(order, record)
+        return order
 
     def restore_tracked_order(self, client_order_id: str, record: dict[str, Any]) -> PaperOrder:
         order = PaperOrder(self._next_order_id, record["symbol"], OrderSide(record["side"]),
@@ -883,6 +923,7 @@ class WebullSandboxBroker:
                            stop_price=Decimal(record["stop_price"]) if record.get("stop_price") else None,
                            trading_session=record.get("trading_session", "CORE"),
                            time_in_force=record.get("time_in_force", "DAY"),
+                           pending_stop_price=Decimal(record["pending_stop_price"]) if record.get("pending_stop_price") else None,
                            client_order_id=client_order_id)
         self._orders[order.order_id] = order
         self._next_order_id += 1

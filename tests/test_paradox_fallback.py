@@ -170,7 +170,7 @@ def test_regular_entry_refreshes_funds_again_at_submission(tmp_path, monkeypatch
     (order,) = summary.entries
     expected_short = not bearish if fallback else bearish
     assert (order.side, order.quantity, order.order_type) == (
-        OrderSide.SHORT if expected_short else OrderSide.BUY, 1, OrderType.LIMIT)
+        OrderSide.SHORT if expected_short else OrderSide.BUY, 1, OrderType.MARKET)
     assert ledger.data["orders"][ledger.key(order)].get("fallback", False) == fallback
     assert next(funds, None) is None
 
@@ -467,7 +467,7 @@ def test_full_allocation_tries_next_eligible_fallback_or_stands_down(tmp_path, p
         assert any(e.kind == "fallback_no_pick" for e in summary.events)
     else:
         order, = summary.entries
-        assert (order.symbol, order.side, order.order_type) == (permitted, OrderSide.SHORT, OrderType.LIMIT)
+        assert (order.symbol, order.side, order.order_type) == (permitted, OrderSide.SHORT, OrderType.MARKET)
         assert ledger.data["orders"][ledger.key(order)]["fallback"] is True
 
 
@@ -534,7 +534,7 @@ def test_learned_fallback_tightening_prefers_the_higher_quality_rung(tmp_path, m
     loop = _tightened_fallback_loop(tmp_path, monkeypatch, level,
                                     {"WEAK1": ("3.99", "4.01"), "WEAK2": ("3.99", "4.01")})
     order, = loop.run_once().entries
-    assert (order.symbol, order.side, order.order_type) == (expected, OrderSide.SHORT, OrderType.LIMIT)
+    assert (order.symbol, order.side, order.order_type) == (expected, OrderSide.SHORT, OrderType.MARKET)
 
 
 def test_learned_fallback_tightening_never_vetoes_a_base_eligible_pick(tmp_path, monkeypatch):
