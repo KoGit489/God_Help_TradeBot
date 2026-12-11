@@ -559,12 +559,13 @@ def test_daily_startup_announces_the_regular_session_policy_and_opens_the_review
     assert ("[regular_session_mode] sandbox only; the pre-open scan starts 30 minutes before the open; CORE MARKET entries run from the open until "
             "the closing minute (holidays and early closes come from the exchange calendar)") in caplog.text
     assert "BOTH tiers have a 10% initial stop, then a 0.5% bot-managed GTC stop-market trail from 10:00 ET" in caplog.text
-    assert "[fallback_policy] enabled=True inverse=True starts=0m after the open; 10% initial stop; 0.5% trail from 10:00 ET; no timed exit;" in caplog.text
+    assert "[fallback_policy] enabled=True inverse=True starts=0m after the open; 10% initial stop; 0.5% trail from 10:00 ET; closing-minute market exit;" in caplog.text
     # deploy-vps.sh refuses a deploy whose startup log lacks this exact ending.
     assert "scan_until=eligible_pick_or_cutoff; market_only=True; pages_per_poll=3; stop_chunks=distinct" in caplog.text
     assert "[daily_reviews_ready] strategy=regular-trailing-v1 " in caplog.text and "historical_carried=0" in caplog.text
     assert "paused=False" in caplog.text and "[selection_signal_policy] rules=matched-m5-volume-market-strength-v1 " in caplog.text  # also deploy gates
-    assert "[trailing_stop_ready] ten-am-gtc-stop-market-v1;" in caplog.text
+    assert "[trailing_stop_ready] ten-am-trail-close-market-v2;" in caplog.text
+    assert "contingency MARKET exit in the closing minute" in caplog.text
     assert not any(marker in caplog.text for marker in ("[peak_study_ready]", "[peak_context_ready]", "[peak_news_ready]"))
     assert "last confirmed stop survives a bot outage but cannot trail without the bot" in caplog.text
     assert "[review_logs] win_rate.log, top_mover.log, top3_mover.log" in caplog.text

@@ -267,9 +267,10 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
     recorded = state["recorded"] = describe(store, summary, gates["min_eligible_days"])
     if config.timed_trailing_mode:
         recorded["notes"] = [
-            "continuous quote replay retains overnight positions and GTC stops; no synthetic final fill",
-            "missing regular-hours price paths and unresolved exits veto promotion",
-            "only the market-exit retry cadence is searched; 10:00 and 0.5% are fixed",
+            "continuous quote replay keeps GTC stops across polls; positions exit at the closing minute, and a "
+            "market exit whose recorded path ends fills once against the last observed book",
+            "missing regular-hours price paths, unresolved exits and overnight carries veto promotion",
+            "only the market-exit retry cadence is searched; 10:00, 0.5% and the closing-minute exit are fixed",
             LONG_ONLY_NOTE,
         ]
     pipeline.work["compacted_days"] = summary["compacted_now"]

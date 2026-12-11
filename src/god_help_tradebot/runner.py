@@ -323,7 +323,8 @@ def run_bot(
             "when main found nothing; %s; execution time and fill prices are not guaranteed",
             config.scan_lead_minutes, "MARKET" if config.timed_trailing_mode else "LIMIT", config.fallback_after_minutes,
             "BOTH tiers have a 10% initial stop, then a 0.5% bot-managed GTC stop-market trail from 10:00 ET; "
-            "no peak or closing-time exit; positions may carry overnight; market execution is CORE-only"
+            "if the trail is not hit, a closing-minute MARKET exit (15:59 ET); no peak exit, no overnight carry; "
+            "market execution is CORE-only"
             if config.timed_trailing_mode else
             "BOTH tiers have a broker-held CORE 10% stop and no profit target; peak or closing-minute LIMIT exit")
         logger.info("[review_logs] %s in %s; the research worker writes strategy_lab.log there",
@@ -354,7 +355,7 @@ def run_bot(
                     "floors volume>=%s spread<=%.1f%% (persistent tightening %s/4 ranks picks, never vetoes); shorts_enabled=%s main_checks_per_poll=%s; "
                     "scan_until=eligible_pick_or_cutoff; market_only=%s; pages_per_poll=%s; stop_chunks=distinct",
                     loop.config.allow_fallback, loop.config.paradox_fallback, loop.config.fallback_after_minutes,
-                    "10% initial stop; 0.5% trail from 10:00 ET; no timed exit" if config.timed_trailing_mode else
+                    "10% initial stop; 0.5% trail from 10:00 ET; closing-minute market exit" if config.timed_trailing_mode else
                     "broker-held 10% stop, no target; peak exit or closing-minute LIMIT exit",
                     FALLBACK_MIN_VOLUME, loop.config.fallback_max_spread_percent, performance_store.fallback_tightening_level,
                     loop.allow_shorts, loop.config.max_confirmations_per_cycle, config.timed_trailing_mode, ENTRY_ATTEMPTS_PER_CYCLE)
@@ -368,8 +369,10 @@ def run_bot(
         if config.timed_trailing_mode:
             from .trailing import TRAILING_RULES
             logger.info("[trailing_stop_ready] %s; activation=10:00 America/New_York; trail=0.5%%; "
-                        "CORE GTC stop-market, tightened in place; no peak studies or timed liquidation; "
-                        "last confirmed stop survives a bot outage but cannot trail without the bot; overnight gap risk",
+                        "CORE GTC stop-market, tightened in place; contingency MARKET exit in the closing minute "
+                        "(15:59 ET, earlier on half days) if the trail is not hit; no peak studies; "
+                        "last confirmed stop survives a bot outage but cannot trail without the bot; "
+                        "a close missed by an outage exits at market at the next open",
                         TRAILING_RULES)
         else:
             peak = {tier: performance_store.peak_params(tier, loop.config) for tier in ("main", "fallback")}

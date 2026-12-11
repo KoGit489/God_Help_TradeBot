@@ -30,7 +30,7 @@ The installed sandbox strategy (`regular-trailing-v1`) trades one ticker per day
   the trail can only tighten it, never loosen it. A duplicate rejection is retried with a
   new share count (up to three times) before any emergency exit.
 - **0.5% trailing stop from 10:00 ET (both tiers).** At 10:00 ET (immediately for a later
-  entry, and at the next open for a position carried overnight) the bot arms a 0.5% trail
+  entry) the bot arms a 0.5% trail
   from the current price: a long's stop is the highest price since activation x 0.995
   (rounded up to the tick), a short's the lowest x 1.005 (rounded down). The bot tightens
   the **same** broker-held GTC stop in place (Webull amend), so there is never a second stop
@@ -40,11 +40,17 @@ The installed sandbox strategy (`regular-trailing-v1`) trades one ticker per day
   the trail meanwhile, exits at market itself. Webull's native trailing order is DAY-only,
   which is why the bot manages the trail. If the trail would sit looser than the 10% stop
   (price already near or past it at 10:00), the 10% stop stays.
-- **MARKET exits, no profit target, no timed exit.** The stop triggers a market sell or
+- **MARKET exits, no profit target.** The stop triggers a market sell or
   cover; a bot-initiated exit (software trail crossing, failed protection, recovery) cancels
   the stop first and then sends a CORE MARKET order, re-sent after `exit_chase_polls` polls
-  while unfilled. There is no peak study and no 15:59 liquidation, so a position can carry
-  overnight; the GTC stop protects it while the bot is offline but cannot trail without it.
+  while unfilled. There is no peak study.
+- **Contingency closing-minute exit (both tiers).** If the trail (or the 10% stop) has not
+  closed the position by the last minute of the regular session (15:59 ET; 12:59 on a 13:00
+  early close, from the exchange calendar), the bot cancels the stop and sells (or covers) at
+  MARKET, logged as `eod_flatten ... reason=closing_minute`. The trail is not moved in that
+  minute. If the bot was down through the close, the position is exited at market at the
+  next open (`reason=missed_prior_close`); the GTC stop protects it meanwhile, but an
+  overnight gap can fill far beyond it. No new entry is made after the closing minute starts.
 - **No fixed share-price band on either tier.** The bot skips unaffordable picks for
   the next eligible candidate, refreshing buying power before scans, selection and
   submission. A screener price can nominate a candidate but cannot price an order.
@@ -67,11 +73,15 @@ The installed sandbox strategy (`regular-trailing-v1`) trades one ticker per day
   the execution refinement measured under the peak exit are archived, not deleted, and
   restart. The Top Gainer/Loser and Top-3 histories and the profit reserve carry over.
 - **Strategy Lab (fixed-policy audit).** The research worker replays the bot's own recorded
-  quotes through the real order logic for the fixed 10:00 / 0.5% policy, continuously across
-  days so overnight carries are honoured, and reports trades, P&L, drawdown and the five
+  quotes through the real order logic for the fixed 10:00 / 0.5% policy with the
+  closing-minute market exit, continuously across days, and reports trades, P&L, drawdown,
+  the same-session exit rate and the five
   execution stress scenarios (wider spreads, slippage, partial fills, rejected orders and
   refused stop amends) in `strategy_lab.log`. It never publishes parameters: the 10% stop,
-  the 0.5% trail and the 10:00 activation are fixed. Results are cached and re-used.
+  the 0.5% trail, the 10:00 activation and the closing-minute exit are fixed. Results are
+  cached and re-used. Because the recorder stops following a symbol once the live position
+  closes, a replayed market exit whose recorded path ends there fills once against the last
+  observed book (with the modeled slippage and fees) instead of drifting into a later session.
 - **Execution backtester.** A separate, credential-free worker can tune only
   `exit_chase_polls` (1, 2 or 4) for the market exits. It replays recorded completed days
   continuously, needs 10 eligible days and a 58-trade baseline window (20 training, three
@@ -79,7 +89,8 @@ The installed sandbox strategy (`regular-trailing-v1`) trades one ticker per day
   the baseline and beats it on training, every fold, the holdout and every stress scenario,
   with a 5 bps effect and a positive day-clustered bootstrap bound, and then wins 8 more
   paired trades on later days. Any replay where the trail could not be followed (a quote gap
-  while armed, or a position still open when the data ends) vetoes promotion. The bot applies
+  while armed, or a position still open when the data ends) vetoes promotion, and a candidate
+  may not lower the same-session exit rate. The bot applies
   a promotion only while flat and rolls it back if its first 8 live trades lose money. At one
   trade a day a first promotion is months away, and most runs will honestly report no change.
   The hourly `[execution_research]` log reports the tier, days, trades, replay and cache counts
@@ -88,7 +99,8 @@ The installed sandbox strategy (`regular-trailing-v1`) trades one ticker per day
   previous logs into the release backup folder and the new epoch starts fresh ones.
 
 Neither a 10% loss ceiling, a profitable trade nor a fill at the stop price is guaranteed.
-Market orders fill at the prevailing price, stops can slip or gap (especially overnight),
+Market orders fill at the prevailing price, stops can slip or gap (especially after an outage
+that misses the close),
 and exits require broker reconciliation. See [deployment and strategy details](./DEPLOY.md)
 for the loggers, safe updater and recovery checks.
 

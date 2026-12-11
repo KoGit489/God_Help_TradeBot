@@ -686,6 +686,27 @@ class _WaitCounter:
                     self.exit = max(self.exit, count)
 
 
+def _exit_in_flight(loop: MonitorLoop, broker: ResearchBroker, step: dict[str, Any] | None,
+                    until: datetime | None = None) -> bool:
+    """A latched, working or closing-minute exit whose recorded price path ends before the next step.
+
+    The recorder only follows a held symbol while the live position is open, so the quote that triggered the
+    live market exit (a trail crossing or the closing minute) is usually that symbol's last one. Without
+    settlement the replayed exit would wait for a quote that was never recorded and drift into a later session.
+    A next step in a later session never counts as the continuation of this session's path.
+    """
+    session = get_trading_session(broker.now.astimezone(EASTERN).date())
+    same_session = until is not None and session is not None and until < session.market_close
+    quoted = {str(raw.get("symbol", "")).upper() for raw in (step or {}).get("quotes", [])} if same_session else set()
+    closing = session is not None and session.exit_time <= broker.now < session.market_close
+    for symbol, position in broker.positions.items():
+        plan = loop.exit_plans.get(symbol)
+        if position.quantity and symbol not in quoted and (closing or
+                symbol in loop._pending_exits or (plan is not None and plan.liquidation_requested)):
+            return True
+    return False
+
+
 def _settle_recorded_end(loop: MonitorLoop, broker: ResearchBroker, waits: _WaitCounter) -> int:
     """Settle exits still working when a recorded day's data ends; returns the loop errors seen.
 
@@ -782,6 +803,9 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     overnight_known: dict[str, bool] = {}
     waits = _WaitCounter(sided=recorded)
     for index, (when, step) in enumerate(chain((first,), steps)):
+        if recorded and config.timed_trailing_mode and index and _exit_in_flight(loop, broker, step, when):
+            errors += _settle_recorded_end(loop, broker, waits)
+            flat_by_day[broker.now.date().isoformat()] = not bool(ledger.data["active"] or ledger.data["orders"])
         broker.now = when
         for symbol, raw in step.get("peak_inputs", {}).items():
             observed = clean_peak_input(raw, when.timestamp())
@@ -911,6 +935,9 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                                     and session is not None and broker.now < session.exit_time))
     if recorded and not config.timed_trailing_mode:
         errors += _settle_recorded_end(loop, broker, waits)
+    elif recorded and _exit_in_flight(loop, broker, None):
+        errors += _settle_recorded_end(loop, broker, waits)
+        flat_by_day[broker.now.date().isoformat()] = not bool(ledger.data["active"] or ledger.data["orders"])
     for order_id, tier in limit_tiers.items():
         order = broker.orders[order_id]
         counts = entry_limits[tier]
@@ -936,10 +963,9 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     for trade in attempts:
         session = get_trading_session(datetime.fromisoformat(trade["opened_at"]).astimezone(EASTERN).date())
         completed_at = trade.get("last_exit_fill_at") if trade["exit_quantity"] == trade["entry_quantity"] else None
-        timely = (completed_at is not None if config.timed_trailing_mode else
-                  session is not None and completed_at is not None and datetime.fromisoformat(completed_at) < session.market_close)
+        timely = session is not None and completed_at is not None and datetime.fromisoformat(completed_at) < session.market_close
         on_time += int(timely)
-        missed += int(not config.timed_trailing_mode and not timely and session is not None and broker.now >= session.market_close)
+        missed += int(not timely and session is not None and broker.now >= session.market_close)
     wins = sum(trade["outcome"] == "win" for trade in ledger.data["trades"])
     # Entry orders still working when a recorded day ends are DAY orders that lapse at the bell, not exposure.
     exposed = (bool(ledger.data["active"]) or any(position.quantity for position in broker.positions.values())
@@ -955,7 +981,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             "trailing_quote_gaps": trailing_quote_gaps,
             "truncated_trailing_replay": int(config.timed_trailing_mode and exposed),
             "by_day": by_day, "flat_days": [day for day, flat in flat_by_day.items() if flat],
-            "exit_metric": "completed_observed_exit" if config.timed_trailing_mode else "before_entry_session_close",
+            "exit_metric": "before_entry_session_close",
             "on_time_exit_rate": on_time / len(attempts) if attempts else 0.0, "missed_exit_windows": missed,
             "closed_drawdown": closed_drawdown,
             "loss_severity": float(max((-value for value in returns if value < 0), default=Decimal("0"))),

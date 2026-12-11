@@ -188,7 +188,7 @@ class MonitorLoop:
         self.allow_entries = allow_entries
         self.use_events = use_events
         self.state_store = state_store
-        self.flatten_before_close = not self.config.timed_trailing_mode and (flatten_before_close or self.config.daily_peak_mode)
+        self.flatten_before_close = flatten_before_close or self.config.daily_peak_mode
         self.max_consecutive_errors = max_consecutive_errors
         self.error_backoff_seconds = error_backoff_seconds
         self.allow_shorts = self.config.allow_shorts if allow_shorts is None else allow_shorts
@@ -975,6 +975,10 @@ class MonitorLoop:
             self._request_signal_exit(symbol, position, plan, "trailing_stop_exit",
                                       f"last={price}; trailing stop={plan.stop_price}", summary)
             return
+        trading_day = get_trading_session(now.astimezone(EASTERN).date())
+        if (trading_day is not None and now >= trading_day.exit_time) or symbol in self._overdue_symbols(
+                now.astimezone(EASTERN).date()):
+            return  # the contingency market exit takes over; no stop amendment it would only cancel
         extreme = price if plan.trailing_extreme is None else (
             min(price, plan.trailing_extreme) if short else max(price, plan.trailing_extreme))
         stop = tightened_stop(extreme, plan.stop_price, short=short)
@@ -1447,8 +1451,8 @@ class MonitorLoop:
         """Complete a latched exit and start the closing-minute exit for anything still open."""
         now = self._now().astimezone(EASTERN)
         trading_day = get_trading_session(now.date())
-        closing = not self.config.timed_trailing_mode and trading_day is not None and now >= trading_day.exit_time
-        overdue = self._overdue_symbols(now.date()) if self.config.daily_peak_mode and not self.config.timed_trailing_mode else set()
+        closing = trading_day is not None and now >= trading_day.exit_time
+        overdue = self._overdue_symbols(now.date()) if self.config.daily_peak_mode else set()
         due = {symbol for symbol, position in positions.items() if position.quantity and (closing or symbol in overdue)}
         if due:
             allocation = self.performance_store.data.get("allocation") if self.performance_store else None
@@ -1509,7 +1513,9 @@ class MonitorLoop:
                     OrderType.LIMIT if self.config.daily_peak_mode else OrderType.MARKET, summary,
                     trading_session=session, forced=self._exit_is_forced(symbol, plan),
                 )
-                detail = (f"submitted {submitted_quantity}; session={session}; type={order.order_type.value}"
+                detail = (f"submitted {submitted_quantity} at market; session={session}"
+                          if self.config.timed_trailing_mode else
+                          f"submitted {submitted_quantity}; session={session}; type={order.order_type.value}"
                           f"; limit={order.limit_price}"
                           if self.config.daily_peak_mode else f"market-exit {submitted_quantity} before close")
                 if self.config.daily_peak_mode and plan and not plan.exit_trigger:
@@ -3083,7 +3089,7 @@ class MonitorLoop:
             summary.events.append(self._fallback_entry_event(snapshot.symbol))
 
     def _fallback_entry_event(self, symbol: str) -> LoopEvent:
-        detail = ("loose fallback: market entry; 10% initial stop, 0.5% trail from 10:00 ET; no timed exit"
+        detail = ("loose fallback: market entry; 10% initial stop, 0.5% trail from 10:00 ET; closing-minute market exit"
                   if self.config.timed_trailing_mode else
                   "loose fallback: broker-held 10% stop, no target; exits in the closing minute" if self.config.daily_peak_mode
                   else "entered on relaxed best-odds gates")

@@ -59,7 +59,7 @@ def test_ten_am_trail_uses_activation_price_never_pre_activation_extreme(tmp_pat
 
 
 @pytest.mark.parametrize("short", [False, True])
-def test_trail_ratchets_then_stops_at_market_not_at_target_or_close(tmp_path, short):
+def test_trail_ratchets_then_stops_at_market_not_at_target(tmp_path, short):
     loop, broker, ledger, now, quote = held(tmp_path, short=short)
     now[0] = now[0].replace(hour=10, minute=0)
     broker.process_quote(quote(100))
@@ -69,7 +69,7 @@ def test_trail_ratchets_then_stops_at_market_not_at_target_or_close(tmp_path, sh
     broker.process_quote(quote(90 if short else 110))
     loop.run_once()
     tight = stop.stop_price
-    now[0] = now[0].replace(hour=15, minute=59)
+    now[0] = now[0].replace(hour=15, minute=58)
     broker.process_quote(quote(90.1 if short else 109.9))
     summary = loop.run_once()
     assert not summary.exits and not loop.exit_plans["TEST"].liquidation_requested
@@ -80,6 +80,55 @@ def test_trail_ratchets_then_stops_at_market_not_at_target_or_close(tmp_path, sh
     assert broker.get_position("TEST").quantity == 0
     assert ledger.data["trades"][0]["exit_average_price"] == ("91" if short else "109")
     assert stop.order_type is OrderType.STOP and stop.stop_triggered
+    now[0] = now[0].replace(minute=59, second=0)
+    broker.process_quote(quote(100))
+    summary = loop.run_once()
+    assert not summary.exits and len(ledger.data["trades"]) == 1
+
+
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_closing_minute_market_exit_when_the_trail_was_not_hit(tmp_path, short, fallback):
+    loop, broker, ledger, now, quote = held(tmp_path, short=short, fallback=fallback)
+    stop = loop._protection_orders("TEST")[0]
+    now[0] = now[0].replace(hour=10, minute=0)
+    broker.process_quote(quote(100))
+    loop.run_once()
+    armed = stop.stop_price
+    assert armed == Decimal("100.50" if short else "99.50")
+    now[0] = now[0].replace(hour=15, minute=58, second=59)
+    broker.process_quote(quote(100.2 if short else 99.8))
+    assert not loop.run_once().exits
+    now[0] = now[0].replace(minute=59, second=0)
+    broker.last_quotes["TEST"] = quote(99 if short else 101)
+    summary = loop.run_once()
+    assert [(order.side, order.order_type, order.trading_session) for order in summary.exits] == [
+        (OrderSide.BUY if short else OrderSide.SELL, OrderType.MARKET, "CORE")]
+    assert stop.status is OrderStatus.CANCELED and stop.stop_price == armed
+    assert [event.detail for event in summary.events if event.kind == "eod_flatten"] == [
+        "submitted 10 at market; session=CORE; reason=closing_minute"]
+    assert not any(event.kind.startswith("trailing_stop_") for event in summary.events)
+    broker.process_quote(quote(99 if short else 101))
+    now[0] += timedelta(seconds=2)
+    summary = loop.run_once()
+    position = broker.get_position("TEST")
+    assert not summary.exits and (position is None or position.quantity == 0)
+    assert not ledger.data["active"] and not ledger.data["orders"]
+    trade = ledger.data["trades"][0]
+    assert trade["exit_average_price"] == ("99" if short else "101") and trade["exit_trigger"] == "closing_minute"
+    assert bool(trade.get("fallback")) == fallback
+
+
+def test_closing_exit_uses_the_early_close_minute(tmp_path):
+    loop, broker, ledger, now, quote = held(tmp_path, moment=datetime(2026, 11, 27, 9, 31, tzinfo=EASTERN))
+    now[0] = now[0].replace(hour=12, minute=58, second=59)
+    broker.process_quote(quote(100))
+    assert not loop.run_once().exits
+    now[0] = now[0].replace(minute=59, second=0)
+    broker.process_quote(quote(100))
+    summary = loop.run_once()
+    assert [order.order_type for order in summary.exits] == [OrderType.MARKET]
+    assert any(event.kind == "eod_flatten" and "reason=closing_minute" in event.detail for event in summary.events)
 
 
 @pytest.mark.parametrize("short", [False, True])
@@ -129,26 +178,32 @@ def test_stale_and_future_quotes_do_not_arm_or_loosen_trail(tmp_path):
     assert loop.exit_plans["TEST"].stop_price == Decimal("104.48")
 
 
-def test_restart_and_next_day_preserve_trail_and_do_not_force_liquidation(tmp_path):
+def test_restart_preserves_trail_and_a_missed_close_exits_at_market_next_open(tmp_path):
     loop, broker, ledger, now, quote = held(tmp_path)
     now[0] = now[0].replace(hour=10, minute=0)
     broker.process_quote(quote(110))
     loop.run_once()
     broker.restore_tracked_order = lambda client_id, record: next(
         order for order in broker.orders.values() if order.client_order_id == client_id)
-    restored = MonitorLoop(broker, loop.config, performance_store=EquityPerformanceStore(ledger.path, "test-account"),
+
+    def restart():
+        return MonitorLoop(broker, loop.config, performance_store=EquityPerformanceStore(ledger.path, "test-account"),
                            state_store=loop.state_store, now_provider=lambda: now[0])
-    now[0] += timedelta(days=1)
-    now[0] = now[0].replace(hour=9, minute=30)
+
+    now[0] = now[0].replace(hour=11)
     broker.last_quotes["TEST"] = quote(109.8)
+    restored = restart()
     summary = restored.run_once()
-    assert not summary.exits
+    assert not summary.exits and not restored.exit_plans["TEST"].liquidation_requested
     assert restored.exit_plans["TEST"].stop_price == Decimal("109.45")
     assert restored.exit_plans["TEST"].trailing_extreme == Decimal("110")
-    assert not restored.exit_plans["TEST"].liquidation_requested
-    broker.process_quote(quote(108))
-    restored.run_once()
-    assert not restored.performance_store.data["active"]
+    stop = restored._protection_orders("TEST")[0]
+    now[0] = (now[0] + timedelta(days=1)).replace(hour=9, minute=30)  # the bot was down through the close
+    broker.last_quotes["TEST"] = quote(112)
+    summary = restart().run_once()
+    assert [order.order_type for order in summary.exits] == [OrderType.MARKET]
+    assert any(event.kind == "eod_flatten" and "reason=missed_prior_close" in event.detail for event in summary.events)
+    assert stop.status is OrderStatus.CANCELED and stop.stop_price == Decimal("109.45")
 
 
 def test_late_entry_arms_immediately_and_additional_fill_does_not_reset_trail(tmp_path):
@@ -242,8 +297,11 @@ def test_corrupt_pending_amend_refuses_restart(tmp_path, pending):
         EquityPerformanceStore(ledger.path, "test-account")
 
 
-def recorded_trail(directory, day, *, carry=False):
-    """Use the production serializer for entry reports and a dense, dated held-price path."""
+def recorded_trail(directory, day, *, end=None):
+    """Use the production serializer for entry reports and a dense, dated held-price path.
+
+    Without `end` the price path ends where the live 0.5% trail exit happened; with `end` a trail that is
+    never hit is recorded until that clock time."""
     from types import SimpleNamespace
     import recorded_days as rd
     from god_help_tradebot.recorder import SessionRecorder
@@ -260,12 +318,12 @@ def recorded_trail(directory, day, *, carry=False):
                   for row in step.get("quotes", [])]
         recorder.record_step(when, [MarketSnapshot(**row) for row in step.get("snapshots", [])], quotes)
     when = rd.at(day, "09:30:10")
-    end = rd.at(day, "16:00:00" if carry else "10:00:00")
-    while when < end:
+    stop = rd.at(day, end or "10:00:00")
+    while when < stop:
         price = Decimal("11" if when.hour >= 10 else "10")
         recorder.record_step(when, [], [Quote("TEST", price, price, price, Decimal("100000"), Decimal("100000"), asof=when)])
         when += timedelta(seconds=30)
-    if not carry:
+    if end is None:
         for clock, price in (("10:00:00", "11"), ("10:00:05", "12"), ("10:00:10", "11.9"), ("10:00:15", "11.9")):
             when, value = rd.at(day, clock), Decimal(price)
             recorder.record_step(when, [], [Quote("TEST", value, value, value, Decimal("100000"), Decimal("100000"), asof=when)])
@@ -286,7 +344,8 @@ def test_real_recording_replays_market_trail_and_lab_stresses_without_peak_data(
     result = pipeline.replay_window([day.isoformat()], config)
     assert result["trades"] == 1 and result["net_pnl"] > 0
     assert not any(result[key] for key in ("errors", "missing_signals", "trailing_quote_gaps", "open_exposure"))
-    assert result["exit_metric"] == "completed_observed_exit" and result["flat_days"] == [day.isoformat()]
+    assert result["exit_metric"] == "before_entry_session_close" and result["flat_days"] == [day.isoformat()]
+    assert result["on_time_exit_rate"] == 1.0 and result["missed_exit_windows"] == 0
     assert result["by_day"][day.isoformat()]["trades"] == 1
     assert result["entry_limits"]["main"]["fully_filled"] >= 1
     assert "peak_inputs" not in (data / f"{day.isoformat()}.jsonl").read_text()
@@ -296,21 +355,47 @@ def test_real_recording_replays_market_trail_and_lab_stresses_without_peak_data(
     assert report["work"] == {"replays": 1 + len(STRESS_SCENARIOS), "cache_hits": 0, "skipped": 0}
     again = run_strategy_lab(root, config, data_dir=data, now=datetime(2026, 12, 10, 9, tzinfo=EASTERN))
     assert again["work"] == {"replays": 0, "cache_hits": 1 + len(STRESS_SCENARIOS), "skipped": 0}
-    assert json.loads((root / "strategy-lab.json").read_text())["rules"] == "ten-am-gtc-stop-market-v1"
+    assert json.loads((root / "strategy-lab.json").read_text())["rules"] == "ten-am-trail-close-market-v2"
 
 
-def test_continuous_replay_carries_gtc_stop_and_never_fabricates_terminal_exit(tmp_path):
+@pytest.mark.parametrize("end", ["16:00:00", "15:59:11"])
+def test_replay_exits_at_the_closing_minute_and_never_carries_overnight(tmp_path, end):
+    """The live closing exit is the held symbol's last recorded quote (15:59:10), or the path runs to the bell."""
     from datetime import date
     from god_help_tradebot.research import ResearchPipeline, acceptable
     from god_help_tradebot.recorder import SessionRecorder
 
     first, second = date(2026, 12, 9), date(2026, 12, 10)
     data = tmp_path / "data"
-    recorded_trail(data, first, carry=True)
+    recorded_trail(data, first, end=end)
     recorder = SessionRecorder(data)
     for second_offset in (0, 5):
         when = datetime(2026, 12, 10, 9, 30, second_offset, tzinfo=EASTERN)
-        recorder.record_step(when, [], [Quote("TEST", *[Decimal("10.5")] * 3, Decimal("100000"), Decimal("100000"), asof=when)])
+        recorder.record_step(when, [], [Quote("TEST", *[Decimal("13")] * 3, Decimal("100000"), Decimal("100000"), asof=when)])
+    pipeline = ResearchPipeline(tmp_path / "research", data)
+    pipeline.store.refresh(date(2026, 12, 11))
+    config = regular_session_strategy(BotConfig())
+    for days in ([first.isoformat()], [first.isoformat(), second.isoformat()]):
+        result = pipeline.replay_window(days, config)
+        assert result["trades"] == 1 and result["by_day"][first.isoformat()]["trades"] == 1
+        assert not any(result[key] for key in ("errors", "open_exposure", "trailing_quote_gaps", "truncated_trailing_replay"))
+        assert result["on_time_exit_rate"] == 1.0 and result["overnight_trades"] == 0
+        assert first.isoformat() in result["flat_days"] and result["net_pnl"] > 0
+        assert acceptable(result, result, 1, improvement=False)
+    assert pipeline.replay_window([second.isoformat()], config)["trades"] == 0
+
+
+def test_replay_never_fabricates_an_exit_for_a_path_that_ends_without_one(tmp_path):
+    from datetime import date
+    from god_help_tradebot.research import ResearchPipeline, acceptable
+    from god_help_tradebot.recorder import SessionRecorder
+
+    first, second = date(2026, 12, 9), date(2026, 12, 10)
+    data = tmp_path / "data"
+    recorded_trail(data, first, end="14:00:00")
+    recorder = SessionRecorder(data)
+    when = datetime(2026, 12, 10, 9, 30, tzinfo=EASTERN)
+    recorder.record_step(when, [], [Quote("TEST", *[Decimal("13")] * 3, Decimal("100000"), Decimal("100000"), asof=when)])
     pipeline = ResearchPipeline(tmp_path / "research", data)
     pipeline.store.refresh(date(2026, 12, 11))
     config = regular_session_strategy(BotConfig())
@@ -318,12 +403,7 @@ def test_continuous_replay_carries_gtc_stop_and_never_fabricates_terminal_exit(t
     assert partial["trades"] == 0 and partial["open_exposure"] and partial["truncated_trailing_replay"]
     assert not acceptable(partial, partial, 0, improvement=False)
     together = pipeline.replay_window([first.isoformat(), second.isoformat()], config)
-    assert together["trades"] == 1 and not together["open_exposure"] and not together["trailing_quote_gaps"]
-    assert together["by_day"][first.isoformat()]["trades"] == 0
-    assert together["by_day"][second.isoformat()]["trades"] == 1
-    assert together["flat_days"] == [second.isoformat()]
-    assert pipeline.replay_window([second.isoformat()], config)["trades"] == 0
-
+    assert together["trailing_quote_gaps"] and not acceptable(together, together, 0, improvement=False)
 
 def test_continuous_replay_cache_is_invalidated_by_a_trailing_rule_change(tmp_path, monkeypatch):
     from datetime import date

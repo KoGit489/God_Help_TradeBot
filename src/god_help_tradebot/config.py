@@ -190,7 +190,9 @@ def regular_session_strategy(config: BotConfig) -> BotConfig:
     Main and inverse fallback retain their entry selection and schedule. Entries
     are CORE market orders. The initial 10% broker stop becomes a fixed 0.5%
     trailing stop at 10:00 Eastern (immediately for later entries). The bot
-    tightens a GTC stop-market order; there is no peak or closing-time exit.
+    tightens a GTC stop-market order. A position the trail has not closed is
+    sold or covered at market in the session's closing minute (15:59, or the
+    minute before an early close); there is no peak exit and no overnight carry.
     """
     return replace(config, daily_peak_mode=True, timed_trailing_mode=True,
                    scan_lead_minutes=REGULAR_SCAN_LEAD_MINUTES, fallback_after_minutes=0, account_price_priority=True,
