@@ -3,6 +3,7 @@ from math import isfinite, log2
 from typing import TypeGuard
 
 from .config import BotConfig
+from .selection_policy import RANK_WEIGHTS
 
 
 @dataclass(frozen=True)
@@ -89,7 +90,7 @@ def screen_candidates(
     candidates = [snapshot for snapshot in snapshots if _passes_filters(snapshot, config)]
     ranked = []
     for snapshot in candidates:
-        score = explosive_score(snapshot)
+        score = explosive_score(snapshot, profile=config.selection_profile)
         if config.timed_trailing_mode and _gainer_continuation(snapshot):
             score = round(score + 0.05, 4)
         ranked.append(RankedCandidate(snapshot, score))
@@ -117,7 +118,7 @@ def _passes_filters(snapshot: MarketSnapshot, config: BotConfig) -> bool:
     )
 
 
-def explosive_score(snapshot: MarketSnapshot, direction: str = "long") -> float:
+def explosive_score(snapshot: MarketSnapshot, direction: str = "long", profile: int = 0) -> float:
     """Score raw explosive potential on TOP of the established filters.
 
     The pricing/volume/spread requirements stay exactly the same; this only
@@ -155,7 +156,7 @@ def explosive_score(snapshot: MarketSnapshot, direction: str = "long") -> float:
         pressure = snapshot.range_position
     liquidity = 1.0 - min(snapshot.spread_percent / 5, 1.0)
     return round(
-        (volume_surge * 0.40) + (velocity * 0.30) + (pressure * 0.20) + (liquidity * 0.10)
+        sum(value * weight for value, weight in zip((volume_surge, velocity, pressure, liquidity), RANK_WEIGHTS[profile]))
         + selection_bonus(snapshot, direction),
         4,
     )
@@ -189,7 +190,7 @@ def screen_prepop_candidates(
 ) -> list[RankedCandidate]:
     """Rank stocks showing quiet-accumulation signatures before a move."""
     candidates = [s for s in snapshots if _passes_prepop_filters(s, config)]
-    ranked = [RankedCandidate(snapshot, _prepop_score(snapshot)) for snapshot in candidates]
+    ranked = [RankedCandidate(snapshot, _prepop_score(snapshot, config.selection_profile)) for snapshot in candidates]
     return sorted(ranked, key=lambda candidate: candidate.score, reverse=True)
 
 
@@ -206,7 +207,7 @@ def _passes_prepop_filters(snapshot: MarketSnapshot, config: BotConfig) -> bool:
     )
 
 
-def _prepop_score(snapshot: MarketSnapshot) -> float:
+def _prepop_score(snapshot: MarketSnapshot, profile: int = 0) -> float:
     """Score quiet accumulation: relative volume is the star, tight coil helps."""
     volume = min(snapshot.relative_volume / 10, 1.0)
     # Coil: lower range position (nearer the low) is better for a pre-pop entry.
@@ -214,7 +215,8 @@ def _prepop_score(snapshot: MarketSnapshot) -> float:
     # Mild positive drift is a small plus; big pops are excluded by the filters.
     drift = min(max(snapshot.change_percent, 0.0) / PREPOP_MAX_CHANGE_PERCENT, 1.0)
     quote_penalty = 0.10 if not snapshot.live_quote_available else 0.0
-    return round(max(0.0, (volume * 0.50) + (coil * 0.30) + (drift * 0.20) - quote_penalty)
+    weights = ((0.50, 0.30, 0.20), (0.60, 0.25, 0.15), (0.40, 0.30, 0.30))[profile]
+    return round(max(0.0, sum(value * weight for value, weight in zip((volume, coil, drift), weights)) - quote_penalty)
                  + selection_bonus(snapshot, "long"), 4)
 
 
@@ -254,7 +256,7 @@ def screen_fade_candidates(
 ) -> list[RankedCandidate]:
     """Rank overextended gainers that are fading off their highs (short setups)."""
     candidates = [s for s in snapshots if _passes_fade_filters(s, config)]
-    ranked = [RankedCandidate(snapshot, _fade_score(snapshot)) for snapshot in candidates]
+    ranked = [RankedCandidate(snapshot, _fade_score(snapshot, config.selection_profile)) for snapshot in candidates]
     return sorted(ranked, key=lambda candidate: candidate.score, reverse=True)
 
 
@@ -270,12 +272,12 @@ def _passes_fade_filters(snapshot: MarketSnapshot, config: BotConfig) -> bool:
     )
 
 
-def _fade_score(snapshot: MarketSnapshot) -> float:
+def _fade_score(snapshot: MarketSnapshot, profile: int = 0) -> float:
     """Score the fade: big prior pop + deep slide, ranked by explosive downside."""
     pop = min(snapshot.change_percent / 50, 1.0)
     slide = 1.0 - snapshot.range_position
     fade_signature = (pop * 0.5) + (slide * 0.5)
-    return round((fade_signature * 0.5) + (explosive_score(snapshot, "short") * 0.5)
+    return round((fade_signature * 0.5) + (explosive_score(snapshot, "short", profile) * 0.5)
                  + selection_bonus(snapshot, "short") * 0.5, 4)
 
 
@@ -292,7 +294,7 @@ def screen_loser_candidates(
 ) -> list[RankedCandidate]:
     """Rank stocks sliding hard on volume near the day's low (bearish setups)."""
     candidates = [s for s in snapshots if _passes_loser_filters(s, config)]
-    ranked = [RankedCandidate(snapshot, _loser_score(snapshot)) for snapshot in candidates]
+    ranked = [RankedCandidate(snapshot, explosive_score(snapshot, "short", config.selection_profile)) for snapshot in candidates]
     return sorted(ranked, key=lambda candidate: candidate.score, reverse=True)
 
 

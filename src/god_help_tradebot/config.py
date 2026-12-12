@@ -32,6 +32,8 @@ class BotConfig:
     highest_score_priority: bool = False
     full_account_allocation: bool = False
     research_enabled: bool = False
+    selection_profile: int = 0
+    confirmation_profile: int = 0
     risk_per_trade_usd: float = 25.0
     reward_multiple: float = 3.0
     max_position_value_usd: float = 500.0
@@ -122,6 +124,9 @@ class BotConfig:
         )
 
     def __post_init__(self) -> None:
+        if any(type(value) is not int or not 0 <= value <= 2
+               for value in (self.selection_profile, self.confirmation_profile)):
+            raise ValueError("signal profiles must be integers from 0 to 2")
         if type(self.spread_cap_enabled) is not bool:
             raise ValueError("spread_cap_enabled must be a boolean")
         for value in (self.peak_reversal_percent, self.peak_review_tolerance_percent,

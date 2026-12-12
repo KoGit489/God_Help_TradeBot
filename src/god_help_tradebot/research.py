@@ -16,9 +16,11 @@ from .backtest import ExecutionStress, _snapshot_from, load_timeline, merge_obse
 from .config import LAB_BOUNDS, LAB_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .execution_evidence import ENTRY_CHAIN_SECONDS, entry_book_symbols, entry_report_known, observed_borrow, observed_quote
 from .schedule import EASTERN, order_window_open
+from .selection_policy import SELECTION_POLICY_RULES
 
 
 BOUNDS = {"max_limit_slippage_percent": (0.1, 0.5), "entry_chase_polls": (1, 4), "exit_chase_polls": (1, 4)}
+SIGNAL_BOUNDS = {"selection_profile": (0, 2), "confirmation_profile": (0, 2)}
 LAB_FINDINGS_VERSION = 7
 MINIMUMS = {"training": 100, "validation": 50, "holdout": 30, "shadow": 30}
 # The recorded tier works at roughly one trade a day, so its trade quotas are small but each stage is stricter
@@ -27,7 +29,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "regular-band-trailing-uncapped-spread-v20"
+EXECUTION_RULES = "joint-selection-execution-v21"
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
                    "rejected_stress", "rejected_shadow", "promotion_unapplied")
 # Every promotion must survive each scenario, including thin books while entries are open.
@@ -38,16 +40,32 @@ STRESS_SCENARIOS = (
     ExecutionStress(reject_stops=True, slippage_bps=10),
     ExecutionStress(entry_spread_multiplier=3, entry_partial_fraction=0.25, slippage_bps=10),
 )
-POLICY = {"version": 3, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
+POLICY = {"version": 4, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
           "minimum_trades": MINIMUMS, "requires_positive_net_pnl": True, "no_worse_drawdown": True,
-          "execution_only": True, "requires_flat_promotion": True,
-          "recorded": {"minimum_trades": RECORDED_MINIMUMS, **RECORDED_GATES, "folds": 3, "long_only": True}}
+          "execution_only": False, "requires_flat_promotion": True,
+          "signal_bounds": {key: list(value) for key, value in SIGNAL_BOUNDS.items()},
+          "signal_rules": SELECTION_POLICY_RULES, "logger_target": {"wins": 4, "batch": 5, "all_three": True},
+          "recorded": {"minimum_trades": RECORDED_MINIMUMS, **RECORDED_GATES, "folds": 3, "borrow_required_for_shorts": True}}
 
 
 def execution_grid(config: BotConfig) -> tuple:
     if config.timed_trailing_mode:
-        return (("exit_chase_polls", (1, 2, 4)),)
+        return (("selection_profile", (0, 1, 2)), ("confirmation_profile", (0, 1, 2)), ("exit_chase_polls", (1, 2, 4)))
     return (("max_limit_slippage_percent", (0.1, 0.3, 0.5)), ("entry_chase_polls", (1, 2, 4)), ("exit_chase_polls", (1, 2, 4)))
+
+
+def research_parameters(config: BotConfig) -> dict[str, Any]:
+    return {key: getattr(config, key) for key in (*BOUNDS, *(SIGNAL_BOUNDS if config.timed_trailing_mode else ()))}
+
+
+def research_variants(config: BotConfig) -> list[dict[str, Any]]:
+    from itertools import product
+    base = research_parameters(config)
+    grid = execution_grid(config)
+    if config.timed_trailing_mode:
+        return [trial for values in product(*(values for _, values in grid))
+                if (trial := {**base, **dict(zip((name for name, _ in grid), values))}) != base]
+    return [{**base, name: value} for name, values in grid for value in values if value != base[name]]
 
 
 class _BudgetExceeded(Exception):
@@ -91,15 +109,17 @@ def _archive_report(root: Path, name: str, payload: Any) -> Path:
 
 
 def valid_parameters(parameters: Any) -> bool:
-    return isinstance(parameters, dict) and set(parameters) == set(BOUNDS) and all(
-        type(value) in (int, float) and math.isfinite(value) and BOUNDS[key][0] <= value <= BOUNDS[key][1]
+    bounds = {**BOUNDS, **SIGNAL_BOUNDS}
+    return isinstance(parameters, dict) and set(parameters) in (set(BOUNDS), set(bounds)) and all(
+        type(value) in (int, float) and math.isfinite(value) and bounds[key][0] <= value <= bounds[key][1]
         and (key == "max_limit_slippage_percent" or type(value) is int) for key, value in parameters.items()
     )
 
 
 def compatible_parameters(config: BotConfig, parameters: Any) -> bool:
-    return valid_parameters(parameters) and (not config.timed_trailing_mode or all(
-        parameters[key] == getattr(config, key) for key in BOUNDS if key != "exit_chase_polls"))
+    return (valid_parameters(parameters) and set(parameters) == set(research_parameters(config))
+            and (not config.timed_trailing_mode or all(
+                parameters[key] == getattr(config, key) for key in BOUNDS if key != "exit_chase_polls")))
 
 
 def entry_policy(config: BotConfig) -> dict[str, Any]:
@@ -113,7 +133,9 @@ def entry_policy(config: BotConfig) -> dict[str, Any]:
 
 def fixed_fingerprint(config: BotConfig) -> str:
     from .selection_signals import SELECTION_RULES
-    fixed = {key: value for key, value in asdict(config).items() if key not in BOUNDS and key not in LAB_PARAMETERS}
+    fixed = {key: value for key, value in asdict(config).items()
+             if key not in BOUNDS and key not in SIGNAL_BOUNDS and key not in LAB_PARAMETERS}
+    fixed["signal_rules"] = SELECTION_POLICY_RULES
     fixed["execution_rules"] = EXECUTION_RULES
     fixed["selection_rules"] = SELECTION_RULES
     if config.timed_trailing_mode:
@@ -322,12 +344,19 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
             "fingerprint": fingerprint.hexdigest()}, steps
 
 
-def acceptable(baseline: dict[str, Any], candidate: dict[str, Any], minimum: int, *, improvement: bool = True) -> bool:
+def acceptable(baseline: dict[str, Any], candidate: dict[str, Any], minimum: int, *, improvement: bool = True,
+               logger_targets: bool = False) -> bool:
+    if logger_targets:
+        from .logger_evidence import logger_comparison
+        if (not logger_comparison(baseline, candidate)
+                or any(result.get("review_seed_gaps") for result in (baseline, candidate))):
+            return False
     keys = ("net_pnl", "drawdown", "loss_severity", "on_time_exit_rate", "win_rate")
     if any(not isinstance(result, dict) or any(not math.isfinite(float(result.get(key, float("nan")))) for key in keys)
            or result.get("errors") or result.get("missing_signals") or result.get("open_exposure")
            or result.get("entry_quote_gaps") or result.get("peak_input_gaps") or result.get("truncated_peak_replay")
            or result.get("trailing_quote_gaps") or result.get("truncated_trailing_replay")
+           or result.get("borrow_gaps")
            or result.get("trades", 0) < minimum for result in (baseline, candidate)):
         return False
     # Fills outrank profit: a setting that gets fewer orders filled than the baseline is never an improvement.
@@ -435,7 +464,8 @@ class ResearchPipeline:
     def evaluate(self, steps: list[dict[str, Any]], config: BotConfig, stress: ExecutionStress | None = None) -> dict[str, Any]:
         self.work["replays"] = self.work.get("replays", 0) + 1
         with tempfile.TemporaryDirectory(prefix="replay-", dir=self.root) as directory:
-            return self.evaluator(steps, config, Path(directory), stress)
+            return self.evaluator(steps, config, Path(directory), stress,
+                                  **({"logger_data": self.live_data} if config.timed_trailing_mode else {}))
 
     def _replay_key(self, entry: dict[str, Any], config: BotConfig, stress: ExecutionStress | None) -> str:
         return self.cache.key(entry["hash"], entry.get("compact_version"), asdict(config), fixed_fingerprint(config),
@@ -486,7 +516,7 @@ class ResearchPipeline:
         members = [item for item in self.store.days() if min(days) <= item["day"] <= max(days)]
         if not set(days) <= {item["day"] for item in members}:
             raise ValueError("recorded window lost a required day")
-        stamps = [(item["day"], item["hash"], item["compact_version"]) for item in members]
+        stamps = [(item["day"], item["hash"], item["compact_version"], item["fingerprint"]) for item in members]
         key = self.cache.key(stamps, asdict(config), fixed_fingerprint(config), asdict(stress) if stress else None,
                              starting_cash, "continuous")
         cached = self.cache.get(key)
@@ -498,7 +528,8 @@ class ResearchPipeline:
         self.work["replays"] = self.work.get("replays", 0) + 1
         with tempfile.TemporaryDirectory(prefix="replay-", dir=self.root) as directory:
             result = self.evaluator(chain.from_iterable(self.store.steps(item["day"]) for item in members),
-                                    config, Path(directory), stress, recorded=True, starting_cash=starting_cash)
+                                    config, Path(directory), stress, recorded=True, starting_cash=starting_cash,
+                                    **({"logger_data": self.live_data} if config.timed_trailing_mode else {}))
         self.cache.put(key, f"window:{key}", result)
         return result
 
@@ -578,7 +609,11 @@ class ResearchPipeline:
                 if flight == "history":
                     raise
                 history = {"status": "error", "error": type(error).__name__, "detail": str(error)[:200]}
-        tier = "history" if flight == "history" or (audit is not None and audit["ready"]) else "recorded"
+        # Current joint experiments need the same frozen, day-paired gates regardless of archive size.
+        # Older OHLC bundles remain diagnostic; they cannot bypass recorded logger/borrow/seed evidence.
+        tier = "history" if not config.timed_trailing_mode and (flight == "history" or (audit is not None and audit["ready"])) else "recorded"
+        if config.timed_trailing_mode and history.get("status") == "ready":
+            history = {**history, "promotion_scope": "joint experiments use observed recorded sessions, not bar proxies"}
         before = state.get("tier") or ("history" if "audit" in state or "candidate" in state else None)
         if before not in (None, tier):
             state = self._fresh_state(state, config, f"{before}-tier")
@@ -1014,19 +1049,30 @@ class ExecutionController:
                     equity *= 1 + pnl / float(trade["entry_notional"])
                     peak = max(peak, equity)
                     drawdown = max(drawdown, (peak - equity) / peak)
-                if net < 0 or drawdown > active["baseline_drawdown"]:
+                logger_failed = False
+                logger_pending = False
+                if "selection_profile" in active["parameters"]:
+                    from .logger_evidence import live_logger_evidence, logger_targets
+                    evidence = live_logger_evidence(trades, (ledger.data.get("top_movers") or {}).get("results", {}))
+                    logger_pending = (evidence["missing_boards"] > 0
+                                      or evidence["metrics"]["list"]["samples"] < 5)
+                    logger_failed = not logger_pending and not logger_targets(evidence)
+                    # Lack of usable outcomes cannot leave a selection experiment on probation indefinitely.
+                    logger_failed = logger_failed or (logger_pending and len(trades) >= 30)
+                if net < 0 or drawdown > active["baseline_drawdown"] or logger_failed:
                     if any(position.quantity for position in loop.broker.get_positions().values()):
                         return
                     loop._base_config = replace(loop._base_config, **active["previous"])
                     loop.config = ledger.effective_config(loop._base_config)
                     refinements["rejected"].append(active["version"])
                     refinements["history"].append({"action": "rollback", "version": active["version"], "at": loop._now().isoformat(),
-                                                   "net_pnl_after_modeled_fees": net, "closed_drawdown": drawdown})
+                                                   "net_pnl_after_modeled_fees": net, "closed_drawdown": drawdown,
+                                                   "logger_failure": logger_failed})
                     refinements["active"] = _confirmed_predecessor(active)
                     ledger.save()
                     write_json(self.root / "rollback.json", refinements["history"][-1])
                     summary.events.append(LoopEvent("research_rollback", "account", "execution refinement reverted after forward deterioration"))
-                elif active.get("probation"):
+                elif active.get("probation") and not logger_pending:
                     active["confirmed"] = True
                     active.pop("prior_active", None)
                     ledger.save()
@@ -1049,7 +1095,7 @@ class ExecutionController:
             return
         if hasattr(loop.broker, "assert_no_remote_open_orders"):
             loop.broker.assert_no_remote_open_orders()
-        previous = {key: getattr(loop._base_config, key) for key in BOUNDS}
+        previous = research_parameters(loop._base_config)
         recorded = promotion.get("tier") == "recorded"
         if promotion.get("previous") != previous:
             return  # judged against settings that are no longer the live ones
@@ -1111,13 +1157,6 @@ def main() -> None:
         except Exception as error:  # the study never blocks the execution research below
             companion_errors["top_mover"] = type(error).__name__
             write_json(pipeline.root / "top-mover-study-error.json", {"error": type(error).__name__, "detail": str(error)})
-        try:
-            from .strategy_lab import run_strategy_lab
-
-            run_strategy_lab(pipeline.root, config, log_dir=args.log_dir or pipeline.root, data_dir=Path(args.data))
-        except Exception as error:  # nor does the strategy lab
-            companion_errors["strategy_lab"] = type(error).__name__
-            write_json(pipeline.root / "strategy-lab-error.json", {"error": type(error).__name__, "detail": str(error)})
     try:
         if args.export_features:
             from .historical_inputs import HistoricalInputArchive
@@ -1131,6 +1170,13 @@ def main() -> None:
             print(json.dumps(report, indent=2, allow_nan=False))
         else:
             report = pipeline.run()
+            try:
+                from .strategy_lab import run_strategy_lab
+
+                run_strategy_lab(pipeline.root, config, log_dir=args.log_dir or pipeline.root, data_dir=Path(args.data))
+            except Exception as error:  # the audit cannot hide the joint pipeline's result
+                companion_errors["strategy_lab"] = type(error).__name__
+                write_json(pipeline.root / "strategy-lab-error.json", {"error": type(error).__name__, "detail": str(error)})
             audit = report.get("audit", {})
             recorded = report.get("recorded") or {}
             if args.worker_summary:

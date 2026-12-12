@@ -41,7 +41,7 @@ from typing import Any, Callable, Iterable, Iterator
 from .config import BotConfig, regular_session_strategy
 from .execution_evidence import (ENTRY_CHAIN_SECONDS, align_observations, entry_report_known, executable, fresh,
                                  observed_borrow, observed_quote, source_time)
-from .monitor import LoopSummary, MonitorLoop
+from .monitor import LoopEvent, LoopSummary, MonitorLoop
 from .paper import OrderSide, OrderStatus, OrderType, PaperOrder, PaperBroker, Position, Quote
 from .peak import PeakBar
 from .peakstudies import STUDY_RULES, clean_peak_input, valid_bar
@@ -629,9 +629,20 @@ class _MissingEntryReport(Exception):
 
 class _RecordedMonitor(MonitorLoop):
     observed_confirmation: Callable[[str, str], Any]
+    observed_borrow_required = False
+    known_borrow: dict[str, bool] = {}
+    borrow_gaps = 0
 
     def _confirm(self, symbol: str, direction: str = "bullish") -> Any:
         return self.observed_confirmation(symbol, direction)
+
+    def _enter_short(self, profiled: ProfiledCandidate, summary: LoopSummary) -> None:
+        symbol = profiled.candidate.snapshot.symbol
+        if self.observed_borrow_required and symbol not in self.known_borrow:
+            self.borrow_gaps += 1
+            summary.events.append(LoopEvent("research_borrow_gap", symbol, "no observed historical borrow decision"))
+            return
+        return super()._enter_short(profiled, summary)
 
     def _select_candidate(self, snapshots: list[MarketSnapshot], summary: LoopSummary) -> tuple[ProfiledCandidate, bool] | None:
         try:
@@ -645,16 +656,16 @@ class _RecordedMonitor(MonitorLoop):
 
 def run_research_backtest(timeline: Iterable[dict[str, Any]], config: BotConfig, directory: Path,
                           stress: ExecutionStress | None = None, *, starting_cash: float = 100000,
-                          recorded: bool = False) -> dict[str, Any]:
+                          recorded: bool = False, logger_data: Path | None = None) -> dict[str, Any]:
     """Replay the production monitor over observed steps (a list or a lazily read chronological iterable).
 
-    Bot recordings contain no historical borrow. The trailing strategy requires a report from this recorded
-    entry check; a pass from another scan is not a new confirmation. Archived peak studies retain their
-    original carry-forward semantics.
+    Joint replays require observed borrow for shorts and a restorable starting review ledger.
+    The trailing strategy requires a report from this recorded entry check; a pass from another scan
+    is not a new confirmation. Archived peak studies retain their original carry-forward semantics.
     """
     policy = research_strategy(config)
     return _run_observed_replay(timeline, policy, directory, stress or ExecutionStress(),
-                                starting_cash=starting_cash, recorded=recorded)
+                                starting_cash=starting_cash, recorded=recorded, logger_data=logger_data)
 
 
 def _chronological(timeline: Iterable[dict[str, Any]]) -> Iterator[tuple[datetime, dict[str, Any]]]:
@@ -760,7 +771,8 @@ def _settle_recorded_end(loop: MonitorLoop, broker: ResearchBroker, waits: _Wait
 
 def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, directory: Path, stress: ExecutionStress,
                          *, starting_cash: float, confirmation_override: Callable[[str], Any] | None = None,
-                         allow_shorts: bool | None = None, recorded: bool = False) -> dict[str, Any]:
+                         allow_shorts: bool | None = None, recorded: bool = False,
+                         logger_data: Path | None = None) -> dict[str, Any]:
     directory.mkdir(parents=True, exist_ok=True)
     ledger = EquityPerformanceStore(directory / "execution.json", "isolated-research")
     if ledger.data["trades"] or ledger.data["active"] or ledger.data["orders"] or ledger.data["fallback_scan_day"]:
@@ -768,7 +780,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     broker = ResearchBroker(starting_cash, stress)
     entry_limits = {tier: {"submitted": 0, "any_fill": 0, "fully_filled": 0} for tier in ("main", "fallback")}
     limit_tiers: dict[int, str] = {}
-    if recorded and allow_shorts is None:
+    if recorded and allow_shorts is None and logger_data is None:
         allow_shorts = False
     steps = _chronological(timeline)
     first = next(steps, None)
@@ -782,6 +794,23 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                 "order_attempts": 0, "max_entry_waits": 0, "max_exit_waits": 0,
                 "by_day": {}, "flat_days": [], "entry_quote_gaps": 0, "trailing_quote_gaps": 0, "truncated_trailing_replay": 0}
     broker.now = first[0]
+    archive = None
+    seed_gap = 0
+    min_confirmation = 0.5
+    if logger_data is not None:
+        from .topmovers import MoverListArchive
+        archive = MoverListArchive(logger_data / "top_movers")
+        seed = first[1].get("review_seed")
+        if seed is None:
+            seed_gap = 1
+        else:
+            payload = seed["ledger"]
+            if payload["account_id"] != "isolated-research" or payload["active"] or payload["orders"]:
+                raise ValueError("historical review seed must be isolated and flat")
+            (directory / "execution.json").write_text(json.dumps(payload), encoding="utf-8")
+            ledger = EquityPerformanceStore(directory / "execution.json", "isolated-research")
+            min_confirmation = seed["min_confirmation"]
+    initial_trades = len(ledger.data["trades"])
     current_signals: dict[str, Any] = {}
     missing = 0
     peak_input_gaps = 0
@@ -800,6 +829,13 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         if valid:
             valid = entry_report_known(record, broker.now,
                                        max_age_seconds=ENTRY_CHAIN_SECONDS if config.timed_trailing_mode else None)
+        if valid and config.timed_trailing_mode:
+            from .selection_policy import replay_confirmation
+            try:
+                record = replay_confirmation(record, direction, config.confirmation_profile,
+                                             min_score=loop.min_confirmation_score if archive is not None and not seed_gap else None)
+            except ValueError:
+                valid = False
         if not valid:
             missing += 1
             if loop._tape_check:
@@ -808,8 +844,12 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         return SimpleNamespace(**record)
 
     loop = _RecordedMonitor(broker, config, now_provider=lambda: broker.now, allow_entries=True, allow_shorts=allow_shorts,
-                            performance_store=ledger, confirmation=lambda symbol: confirmation(symbol))
+                            performance_store=ledger, confirmation=lambda symbol: confirmation(symbol),
+                            min_confirmation_score=min_confirmation)
     loop.observed_confirmation = confirmation
+    loop.observed_borrow_required = archive is not None
+    if archive is not None:
+        ledger.ensure_top_movers(broker.now)
     peak_equity = Decimal(str(starting_cash))
     drawdown = Decimal("0")
     intent_times = {}
@@ -823,6 +863,9 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             errors += _settle_recorded_end(loop, broker, waits)
             flat_by_day[broker.now.date().isoformat()] = not bool(ledger.data["active"] or ledger.data["orders"])
         broker.now = when
+        if archive is not None:
+            from .logger_evidence import review_closed_days
+            review_closed_days(ledger, archive, when)
         if config.timed_trailing_mode and order_window_open(when):
             missing += int(bool(step.get("invalid_entry_snapshots")))
         for symbol, raw in step.get("peak_inputs", {}).items():
@@ -847,6 +890,8 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         else:
             current_signals = step.get("confirmations", {})
         broker.shortable = {symbol for symbol, row in step.get("borrow", {}).items() if observed_borrow(row, when) is True}
+        loop.known_borrow = {symbol: value for symbol, row in step.get("borrow", {}).items()
+                             if (value := observed_borrow(row, when)) is not None}
         # Eligibility is an instrument attribute: keep it across steps that only carry held-position quotes.
         overnight_known.update({str(symbol).upper(): allowed is True for symbol, allowed in step.get("overnight", {}).items()})
         broker.overnight_symbols = {symbol for symbol, allowed in overnight_known.items() if allowed}
@@ -970,20 +1015,21 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         counts["submitted"] += 1
         counts["any_fill"] += order.filled_quantity > 0
         counts["fully_filled"] += order.filled_quantity == order.quantity
-    gross = sum((Decimal(trade["realized_pnl_usd"]) for trade in ledger.data["trades"]), Decimal("0"))
-    returns = [Decimal(trade["realized_pnl_usd"]) / Decimal(trade["entry_notional"]) for trade in ledger.data["trades"]]
+    completed = ledger.data["trades"][initial_trades:]
+    gross = sum((Decimal(trade["realized_pnl_usd"]) for trade in completed), Decimal("0"))
+    returns = [Decimal(trade["realized_pnl_usd"]) / Decimal(trade["entry_notional"]) for trade in completed]
     closed_equity = 1.0
     closed_peak = 1.0
     closed_drawdown = 0.0
     trade_returns = []
-    for trade in ledger.data["trades"]:
+    for trade in completed:
         net = float(Decimal(trade["realized_pnl_usd"]) - Decimal(str(stress.fee_per_share)) * (trade["entry_quantity"] + trade["exit_quantity"]))
         trade_returns.append(net / float(trade["entry_notional"]))
         closed_equity *= 1 + net / float(trade["entry_notional"])
         closed_peak = max(closed_peak, closed_equity)
         closed_drawdown = max(closed_drawdown, (closed_peak - closed_equity) / closed_peak)
     # Both tiers may stop early or fill during the closing minute; the bell is the deadline.
-    attempts = ledger.data["trades"] + list(ledger.data["active"].values())
+    attempts = completed + list(ledger.data["active"].values())
     on_time = 0
     missed = 0
     for trade in attempts:
@@ -992,17 +1038,20 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         timely = session is not None and completed_at is not None and datetime.fromisoformat(completed_at) < session.market_close
         on_time += int(timely)
         missed += int(not timely and session is not None and broker.now >= session.market_close)
-    wins = sum(trade["outcome"] == "win" for trade in ledger.data["trades"])
+    wins = sum(trade["outcome"] == "win" for trade in completed)
     # Entry orders still working when a recorded day ends are DAY orders that lapse at the bell, not exposure.
     exposed = (bool(ledger.data["active"]) or any(position.quantity for position in broker.positions.values())
                if recorded and not config.timed_trailing_mode else bool(ledger.data["active"] or ledger.data["orders"]))
     by_day = {day: {"net_pnl": 0.0, "trades": 0} for day in flat_by_day}
-    for trade in ledger.data["trades"]:
+    for trade in completed:
         day = datetime.fromisoformat(trade["last_exit_fill_at"]).astimezone(EASTERN).date().isoformat()
         by_day[day]["trades"] += 1
         by_day[day]["net_pnl"] += float(Decimal(trade["realized_pnl_usd"]) - Decimal(str(stress.fee_per_share)) * (
             trade["entry_quantity"] + trade["exit_quantity"]))
-    return {"trades": len(ledger.data["trades"]), "net_pnl": float(gross - broker.costs + income), "drawdown": float(drawdown),
+    from .logger_evidence import logger_evidence
+    return {**({"logger_evidence": logger_evidence(completed, archive), "review_seed_gaps": seed_gap,
+                "borrow_gaps": loop.borrow_gaps} if archive is not None else {}),
+            "trades": len(completed), "net_pnl": float(gross - broker.costs + income), "drawdown": float(drawdown),
             "peak_input_gaps": peak_input_gaps, "truncated_peak_replay": truncated_peak_replay,
             "entry_quote_gaps": entry_quote_gaps,
             "trailing_quote_gaps": trailing_quote_gaps,
@@ -1016,11 +1065,11 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             "open_exposure": exposed,
             "wins": wins, "exit_attempts": len(attempts), "on_time_exits": on_time, "trade_returns": trade_returns,
             "order_attempts": broker.order_attempts, "max_entry_waits": waits.entry, "max_exit_waits": waits.exit,
-            "traded_notional": float(sum((Decimal(trade["entry_notional"]) for trade in ledger.data["trades"]), Decimal("0"))),
+            "traded_notional": float(sum((Decimal(trade["entry_notional"]) for trade in completed), Decimal("0"))),
             "errors": errors, "missing_signals": missing,
             "fill_events": broker.fill_events, "entry_limits": entry_limits, "fees": float(broker.costs), "gross_pnl": float(gross),
-            "overnight_trades": sum(trade.get("overnight_hold") is True for trade in ledger.data["trades"]),
-            "overnight_gross_pnl": float(sum((Decimal(trade["realized_pnl_usd"]) for trade in ledger.data["trades"]
+            "overnight_trades": sum(trade.get("overnight_hold") is True for trade in completed),
+            "overnight_gross_pnl": float(sum((Decimal(trade["realized_pnl_usd"]) for trade in completed
                                               if trade.get("overnight_hold") is True), Decimal("0"))),
             "profit_reserve": float(Decimal(str(ledger.data["profit_reserve_usd"]))),
-            "trade_keys": [f"{trade['symbol']}:{trade['direction']}:{trade['research_intent']}" for trade in ledger.data["trades"] if trade.get("research_intent")]}
+            "trade_keys": [f"{trade['symbol']}:{trade['direction']}:{trade['research_intent']}" for trade in completed if trade.get("research_intent")]}

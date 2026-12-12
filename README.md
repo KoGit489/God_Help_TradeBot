@@ -91,34 +91,60 @@ The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per 
   be a win without being on that final in-band leaderboard.
   The separate mover study compares 25 combinations of rank restrictions; it reports
   recommendations but cannot change a live setting on that in-sample evidence.
-- **Strategy Lab (fixed-policy audit).** The research worker replays the bot's own recorded
+- **Strategy Lab (joint selection/execution evidence).** The research worker replays the bot's own recorded
   quotes through the real order logic for the fixed 10:00 / 0.5% policy with the
   closing-minute market exit, continuously across days, and reports trades, P&L, drawdown,
   the same-session exit rate and the five
   execution stress scenarios (wider spreads, slippage, partial fills, rejected orders and
   refused stop amends) in `strategy_lab.log`. It never publishes parameters: the 10% stop,
   the 0.5% trail, the 10:00 activation and the closing-minute exit are fixed. Results are
-  cached and re-used. Because the recorder stops following a symbol once the live position
-  closes, a replayed market exit whose recorded path ends there fills once against the last
+  cached and re-used. It includes all three logger scores and the joint experiment's status,
+  training search, significance and shadow progress. A replayed market exit whose recorded path ends fills once against the last
   observed book (with the modeled slippage and fees) instead of drifting into a later session.
-- **Execution backtester.** A separate, credential-free worker can tune only
-  `exit_chase_polls` (1, 2 or 4) for the market exits. It replays completed recorded days
-  using simulated buying power and observed quotes. The recorded tier validates long
-  execution only because it lacks point-in-time short borrow. It needs 10 eligible days
+- **Joint signal research.** The separate, credential-free worker tests a predeclared
+  3 x 3 x 3 grid: three ranking blends, three confirmation blends and
+  `exit_chase_polls` (1, 2 or 4). The default blends retain the live strategy;
+  alternatives emphasize volume/flow or follow-through/news. Screening, inverse fallback,
+  signal quorum, double confirmation, sizing, stops and fills run through the production
+  monitor, not an end-of-day winner picker. Completed historical observations seed the
+  actual starting logger/adaptive state. Final lists grade outcomes, and influence later
+  reviews only after their recorded capture time, never the earlier selection.
+  It needs 10 eligible days
   (including valid wide books, without inventing missing depth), models fills on the
   appropriate bid/ask side plus slippage and fees, and preserves those costs under stress.
   It requires a 58-trade baseline window (20 training, three
   folds of 10, 8 holdout), and promotes a setting only if it fills at least as many trades as
   the baseline, beats it on training and is no worse on each validation fold, holdout and stress scenario,
-  with a 5 bps effect and a positive day-clustered bootstrap bound, and then wins 8 more
-  paired trades on later days. Any replay where the trail could not be followed (a quote gap
+  with a 5 bps effect and a positive day-clustered bootstrap bound, and then improves over 8 more
+  paired trading days after candidate selection. Different selected tickers are paired by
+  market day, not by identical symbol. **Each stage must also meet all three logger targets**:
+  at least five observations per logger, at least 80% hits overall and 4/5 in every complete
+  five-trade batch, with no loss of main-trade coverage or logger hit rates against baseline.
+  Win-rate includes both tiers; mover and Top-3 grade main only, using the live in-band grader.
+  Missing final boards, starting review state, confirmation inputs or historical short-borrow
+  decisions veto promotion; unknown borrow is not treated as a rejection that authorizes a different pick.
+  Any replay where the trail could not be followed (a quote gap
   while armed, or a position still open when the data ends) vetoes promotion, and a candidate
   may not lower the same-session exit rate. The bot applies
-  a promotion only while flat and rolls it back if its first 8 live trades lose money. At one
+  a promotion only while flat and watches its first 8 live trades for losses, drawdown and
+  logger regression. Confirmation waits for at least five graded main picks; after 30 trades
+  without usable logger evidence it rolls back rather than declaring success. At one
   trade a day a first promotion is months away, and most runs will honestly report no change.
   The hourly `[execution_research]` log reports the tier, days, trades, replay and cache counts
   and the blocker. An old global mover rank is not substituted for an in-band rank,
   and backfilling an old recording is not prospective shadow evidence.
+- **Collection and retained history.** The recorder stores confirmation components and their
+  observed thresholds for a bounded three-read main cohort before selection (the live check
+  reuses those same-poll reports), plus a daily isolated review-state seed. After position management,
+  a bounded watch follows up to three observed main contenders with timestamped execution
+  books every ten seconds through the close, even after the live trade ends. Missing or
+  stale books are reported as `research_capture_gap`. This is a sampled universe, not
+  every listed stock; it does not manufacture historical depth, news, short availability
+  or paths for unseen candidates. Older bar-only archives cannot validate this strategy's
+  sub-minute execution and cannot bypass the joint recorded-data gates. No historical
+  borrow feed is supplied automatically. Incomplete old sessions remain diagnostics.
+  This research upgrade preserves the v3 logger history and live defaults; only incompatible
+  research experiments/caches reset. Logs and realized trades are not cleared.
 - **Rationale, not proof of an edge.** [SoundHound after Nvidia's stake disclosure](https://finance.yahoo.com/news/nvidias-investment-soundhound-sends-shares-225213724.html)
   traded at $3.42 (+55%) after the open, below its premarket surge;
   [Summit after trial results](https://www.yahoo.com/news/summit-shares-surge-cancer-drug-113132518.html)

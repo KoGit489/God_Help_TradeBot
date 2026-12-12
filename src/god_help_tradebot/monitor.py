@@ -2022,11 +2022,24 @@ class MonitorLoop:
         """Persist this cycle's decision data for later study (best effort)."""
         if self.recorder is None:
             return
+        if (self.config.timed_trailing_mode and self.performance_store is not None
+                and hasattr(self.recorder, "record_review_seed")):
+            try:
+                self.recorder.record_review_seed(self._now(), self.performance_store, self._base_confirmation_score)
+            except (OSError, TypeError, ValueError) as error:
+                logging.getLogger("god_help_tradebot").warning("[recording_gap] review seed: %s", type(error).__name__)
         quotes = [
             Quote(s.symbol, Decimal(str(s.bid)), Decimal(str(s.ask)), Decimal(str(s.price)))
             for s in snapshots if s.live_quote_available
         ]
-        self._record_step(snapshots, quotes)
+        # Put actual main contenders first in the bounded counterfactual watch, not alphabetical discovery rows.
+        if self.config.timed_trailing_mode and hasattr(self.recorder, "watched"):
+            ranked = self._ranked_profiles(snapshots)
+            priority = {item.candidate.snapshot.symbol: index for index, item in reversed(list(enumerate(ranked)))}
+            watched = sorted(snapshots, key=lambda row: priority.get(row.symbol, len(priority)))
+            self._record_step(watched, quotes)
+        else:
+            self._record_step(snapshots, quotes)
 
     def _record_quotes(self, quotes: list[Quote]) -> None:
         """Persist live quotes for held positions (best effort)."""
@@ -2099,6 +2112,7 @@ class MonitorLoop:
         Returns (profiled_candidate, is_fallback) or None when nothing qualifies.
         """
         self._selection_budget = None
+        self._research_confirmations = {}
         if self.config.account_price_priority or self.config.full_account_allocation:
             from .risk import MARKET_ORDER_HEADROOM
 
@@ -2122,6 +2136,9 @@ class MonitorLoop:
         work = sorted((key for key in ranked if not carried.get(key)), key=lambda key: (
             key not in carried, (key[0], self._profile_side(key[1])) not in self._confirmed_last_poll,
         ))
+        if (self.config.timed_trailing_mode and self.config.research_enabled and self.recorder is not None
+                and isinstance(self.broker, WebullSandboxBroker)):
+            self._prime_research_confirmations(work[:3])
         examined = {key for key in ranked if carried.get(key)}
         pending: set[tuple[str, str]] = set()
         deferred: set[tuple[str, str]] = set()
@@ -2427,9 +2444,9 @@ class MonitorLoop:
             tier = self._fallback_tier(snapshot, snapshot.spread_percent if snapshot.live_quote_available else None,
                                       level, base_cap)
             if snapshot.change_percent > 0:
-                pool.append((tier, explosive_score(snapshot, "long"), snapshot.symbol, snapshot, "fallback"))
+                pool.append((tier, explosive_score(snapshot, "long", self.config.selection_profile), snapshot.symbol, snapshot, "fallback"))
             else:
-                pool.append((tier, explosive_score(snapshot, "short"), snapshot.symbol, snapshot, "fallback_loser"))
+                pool.append((tier, explosive_score(snapshot, "short", self.config.selection_profile), snapshot.symbol, snapshot, "fallback_loser"))
         pool.sort(key=lambda item: (-item[0], item[1], item[2]))
         budget = self._selection_budget
         picks: list[tuple[int, int, int, float, MarketSnapshot, str]] = []
@@ -3311,6 +3328,9 @@ class MonitorLoop:
 
         Main-strategy entry checks (`_tape_check`) also supply the broad-index trend.
         """
+        cached = getattr(self, "_research_confirmations", {}).get((symbol, direction, self._tape_check))
+        if cached is not None:
+            return cached
         if (self.confirmation in (confirm_candidate, None)) and isinstance(self.broker, WebullSandboxBroker):
             confirm = confirm_candidate if direction == "bullish" else confirm_candidate_bearish
             report = confirm(
@@ -3320,15 +3340,38 @@ class MonitorLoop:
                 market_news=self._market_news_report(),
                 include_orderflow=self.config.daily_peak_mode,
                 market_tape=self._market_tape() if self._tape_check else None,
+                signal_profile=self.config.confirmation_profile,
             )
         else:
             report = self.confirmation(symbol)
         if self.recorder is not None:
             try:
                 self.recorder.record_confirmation(self._now(), symbol, direction, report)
-            except (OSError, TypeError, ValueError):
-                pass
+            except (OSError, TypeError, ValueError) as error:
+                logging.getLogger("god_help_tradebot").warning(
+                    "[recording_gap] confirmation %s: %s", symbol, type(error).__name__)
         return report
+
+    def _prime_research_confirmations(self, work: list[tuple[str, str]]) -> None:
+        """Observe a bounded cohort before selection; the live check reuses this poll's same report."""
+        prior = self._tape_check
+        quotes = []
+        try:
+            self._tape_check = True
+            for symbol, profile in work:
+                direction = self._profile_side(profile)
+                key = (symbol, direction, True)
+                if key not in self._research_confirmations:
+                    self._research_confirmations[key] = self._confirm(symbol, direction)
+                quote = self.broker.get_execution_quote(symbol)
+                if quote is not None:
+                    quotes.append(quote)
+            self._record_quotes(quotes)
+        except Exception as error:
+            logging.getLogger("god_help_tradebot").warning(
+                "[research_capture_gap] confirmation cohort: %s; ordinary entry checks continue", type(error).__name__)
+        finally:
+            self._tape_check = prior
 
     def _market_news_report(self) -> Any | None:
         """Fetch the broad market backdrop and refresh it every 30 minutes."""

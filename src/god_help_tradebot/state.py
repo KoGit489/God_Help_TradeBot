@@ -229,13 +229,10 @@ class EquityPerformanceStore:
                     raise ValueError("invalid execution refinement history")
                 active_refinement = refinements.get("active")
                 if active_refinement is not None:
-                    bounds = {"max_limit_slippage_percent": (0.1, 0.5), "entry_chase_polls": (1, 4), "exit_chase_polls": (1, 4)}
+                    from .research import valid_parameters
                     for group in ("parameters", "previous"):
                         values = active_refinement[group]
-                        if not isinstance(values, dict) or set(values) != set(bounds) or any(
-                            type(value) not in (int, float) or not Decimal(str(value)).is_finite()
-                            or not bounds[key][0] <= value <= bounds[key][1] for key, value in values.items()
-                        ):
+                        if not valid_parameters(values):
                             raise ValueError("execution refinement exceeds approved bounds")
                     if type(active_refinement["through_trade"]) is not int or not 0 <= active_refinement["through_trade"] <= len(loaded["trades"]):
                         raise ValueError("invalid refinement observation offset")

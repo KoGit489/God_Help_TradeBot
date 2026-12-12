@@ -14,6 +14,7 @@ from .broker import WebullSandboxBroker, US_STOCK_CATEGORY
 from .news import NewsReport, fetch_news_sentiment
 from .patterns import PatternReport, bear_pattern_score_for_symbol, pattern_score_for_symbol
 from .worldnews import MarketNewsReport, fetch_market_news, market_adjustment
+from .selection_policy import blend_confirmation
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,9 @@ class ConfirmationReport:
     passed: bool = False
     orderflow_score: float | None = None
     market_tape: str | None = None
+    threshold: float = 0.5
+    base_threshold: float = 0.5
+    signal_profile: int = 0
 
 
 # Broad-market (SPY/QQQ) tape trading against the entry adds this to the bar; weights are unchanged.
@@ -138,6 +142,7 @@ def confirm_candidate(
     include_patterns: bool = True,
     include_orderflow: bool = False,
     market_tape: str | None = None,
+    signal_profile: int = 0,
 ) -> ConfirmationReport:
     """Combine flow, analyst, news, and market-backdrop signals into a pass/fail.
 
@@ -194,16 +199,7 @@ def confirm_candidate(
 
     # Blend whichever signals are present, normalizing weights to sum to 1.
     # Flow leads, then analysts, news, and chart pattern.
-    weighted = [
-        (flow_score, 0.45),
-        (rating_score, 0.20),
-        (news_score, 0.20),
-        (pattern_score, 0.15),
-        (tape_flow, 0.25),
-    ]
-    present = [(value, weight) for value, weight in weighted if value is not None]
-    total_weight = sum(weight for _, weight in present)
-    score = round(sum(value * weight for value, weight in present) / total_weight, 4) if present else 0.5
+    score = blend_confirmation((flow_score, rating_score, news_score, pattern_score, tape_flow), signal_profile)
 
     # Count signal groups backed by real data (not neutral fallbacks).
     signals_present = (
@@ -230,6 +226,9 @@ def confirm_candidate(
         passed=score >= threshold,
         orderflow_score=tape_flow,
         market_tape=market_tape,
+        threshold=threshold,
+        base_threshold=min_score,
+        signal_profile=signal_profile,
     )
 
 
@@ -261,6 +260,7 @@ def confirm_candidate_bearish(
     include_patterns: bool = True,
     include_orderflow: bool = False,
     market_tape: str | None = None,
+    signal_profile: int = 0,
 ) -> ConfirmationReport:
     """Bearish mirror of confirm_candidate: every signal read in reverse.
 
@@ -316,16 +316,7 @@ def confirm_candidate_bearish(
         except Exception:
             pattern_score = None
 
-    weighted = [
-        (flow_score, 0.45),
-        (rating_score, 0.20),
-        (news_score, 0.20),
-        (pattern_score, 0.15),
-        (tape_flow, 0.25),
-    ]
-    present = [(value, weight) for value, weight in weighted if value is not None]
-    total_weight = sum(weight for _, weight in present)
-    score = round(sum(value * weight for value, weight in present) / total_weight, 4) if present else 0.5
+    score = blend_confirmation((flow_score, rating_score, news_score, pattern_score, tape_flow), signal_profile)
 
     signals_present = (
         (1 if large_ratio is not None else 0)
@@ -351,6 +342,9 @@ def confirm_candidate_bearish(
         passed=score >= threshold,
         orderflow_score=tape_flow,
         market_tape=market_tape,
+        threshold=threshold,
+        base_threshold=min_score,
+        signal_profile=signal_profile,
     )
 
 

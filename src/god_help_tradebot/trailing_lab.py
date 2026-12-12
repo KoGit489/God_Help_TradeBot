@@ -6,11 +6,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import STRATEGY_EPOCH, BotConfig
+from .recorded_history import seeded_window
 from .research import (LAB_FINDINGS_VERSION, STRESS_SCENARIOS, ResearchPipeline, _archive_report, entry_policy, fixed_fingerprint,
                        _BudgetExceeded, read_json, write_json)
 from .trailing import TRAILING_RULES
 
-BLOCKERS = ("errors", "missing_signals", "entry_quote_gaps", "trailing_quote_gaps", "truncated_trailing_replay", "open_exposure")
+BLOCKERS = ("errors", "missing_signals", "entry_quote_gaps", "trailing_quote_gaps", "truncated_trailing_replay",
+            "open_exposure", "borrow_gaps", "review_seed_gaps")
 
 
 def run_trailing_lab(root: Path, data: Path, config: BotConfig, moment: datetime,
@@ -29,7 +31,7 @@ def run_trailing_lab(root: Path, data: Path, config: BotConfig, moment: datetime
     inventory = pipeline.store.refresh(moment.date(), deadline=pipeline.deadline, clock=pipeline.clock)
     inventory["any_price_book_days"] = inventory["eligible_days"]
     inventory["eligible_days"] = inventory["band_eligible_days"]
-    days = [item["day"] for item in pipeline.store.days()][-180:]
+    days = [item["day"] for item in seeded_window(pipeline.store.days()[-180:])]
     report: dict[str, Any] = {
         "version": 1, "strategy_epoch": STRATEGY_EPOCH, "rules": TRAILING_RULES, "fixed_fingerprint": fingerprint,
         "generated_at": moment.isoformat(), "status": "waiting_for_data", "days": days,
@@ -42,11 +44,12 @@ def run_trailing_lab(root: Path, data: Path, config: BotConfig, moment: datetime
             "observed quotes and the production monitor; no OHLC ordering assumption; a market exit whose "
             "recorded path ends fills once against the last observed book (with modeled slippage and fees)",
             "bar archives still support entry studies, but cannot establish the path of a 0.5% trailing stop",
-            "recorded replay is long-only without historical borrow; no validation of short execution",
+            "shorts use observed historical borrow; missing borrow decisions block promotion",
             "only observed decision polls are replayed; no end-of-day winner list or inferred depth; "
             "the best eligible affordable read is decided by the production monitor using simulated buying power",
             "missing held-price paths and positions still open at the data boundary are unresolved",
-            "execution promotions separately require training, three folds, holdout, stresses and prospective shadow",
+            "joint selection/execution promotions require all three logger targets, training, three folds, holdout, "
+            "stresses and prospective shadow; the lab audit cannot bypass those gates",
         ],
     }
     log("lab_start", f"{TRAILING_RULES}; {len(days)} recorded days; fixed policy, no peak studies")
@@ -57,6 +60,8 @@ def run_trailing_lab(root: Path, data: Path, config: BotConfig, moment: datetime
             base = pipeline.replay_window(days, config, starting_cash=starting_cash)
             report["baseline"] = base
             blockers = [key for key in BLOCKERS if base.get(key)]
+            if base.get("logger_evidence", {}).get("missing_boards"):
+                blockers.append("missing_final_boards")
             report["blockers"] = blockers
             report["status"] = "incomplete_evidence" if blockers else "measured" if base["trades"] else "waiting_for_trades"
             report["stress"] = []
@@ -71,6 +76,10 @@ def run_trailing_lab(root: Path, data: Path, config: BotConfig, moment: datetime
         report["status"] = "time_budget_exceeded"
         log("lab_progress", "recorded replay budget reached; completed windows cached for the next run")
     report["work"] = pipeline.work
+    research = read_json(root / "report.json", {})
+    report["joint_research"] = {key: research[key] for key in
+                                ("status", "reason", "training_search", "progress", "significance", "shadow")
+                                if key in research}
     summary = (f"{TRAILING_RULES}: {report['status']}; fixed 10:00 / 0.5% trail with closing-minute market exit, "
                "no peak-settings promotion")
     write_json(root / "strategy-lab.json", report)

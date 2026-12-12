@@ -385,7 +385,8 @@ def test_real_recording_replays_market_trail_and_lab_stresses_without_peak_data(
             report["entry_policy"]["max_spread_percent"]) == (1, 20, None)
     assert report["entry_policy"]["spread_cap_enabled"] is False
     assert report["entry_policy"]["fallback_max_spread_percent"] is None
-    assert report["status"] == "measured" and len(report["stress"]) == len(STRESS_SCENARIOS)
+    assert report["status"] == "incomplete_evidence" and len(report["stress"]) == len(STRESS_SCENARIOS)
+    assert set(report["blockers"]) == {"review_seed_gaps", "missing_final_boards"}
     assert report["published"] == {} and read_json(root / "lab-findings.json")["parameters"] == {}
     assert report["work"] == {"replays": 1 + len(STRESS_SCENARIOS), "cache_hits": 0, "skipped": 0}
     again = run_strategy_lab(root, config, data_dir=data, now=datetime(2026, 12, 10, 9, tzinfo=EASTERN))
@@ -459,10 +460,13 @@ def test_continuous_replay_cache_is_invalidated_by_a_trailing_rule_change(tmp_pa
 
 
 def test_new_research_never_promotes_inactive_peak_or_limit_knobs():
-    from god_help_tradebot.research import compatible_parameters, execution_grid, BOUNDS
+    from god_help_tradebot.research import compatible_parameters, execution_grid, research_parameters, research_variants
     config = regular_session_strategy(BotConfig())
-    assert execution_grid(config) == (("exit_chase_polls", (1, 2, 4)),)
-    parameters = {key: getattr(config, key) for key in BOUNDS}
+    assert execution_grid(config) == (("selection_profile", (0, 1, 2)), ("confirmation_profile", (0, 1, 2)),
+                                      ("exit_chase_polls", (1, 2, 4)))
+    parameters = research_parameters(config)
+    assert len(research_variants(config)) == 26
+    assert compatible_parameters(config, {**parameters, "selection_profile": 2, "confirmation_profile": 1})
     assert compatible_parameters(config, {**parameters, "exit_chase_polls": 4})
     assert not compatible_parameters(config, {**parameters, "entry_chase_polls": 1})
     assert not compatible_parameters(config, {**parameters, "max_limit_slippage_percent": 0.1})

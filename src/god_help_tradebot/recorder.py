@@ -8,6 +8,7 @@ the weekly study and the backtest harness — same data the bot decided on.
 from __future__ import annotations
 
 import json
+import copy
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,11 @@ class SessionRecorder:
     def __init__(self, data_dir: str | Path = DEFAULT_DATA_DIR) -> None:
         self.data_dir = Path(data_dir)
         self._peak_bars: dict[str, Any] = {}
+        self._seed_day = None
+        self.watched: dict[str, None] = {}
+        self._watch_day = None
+        self._watch_at: datetime | None = None
+        self._warning_at: datetime | None = None
 
     def _path_for(self, when: datetime) -> Path:
         return self.data_dir / f"{when.date().isoformat()}.jsonl"
@@ -39,8 +45,14 @@ class SessionRecorder:
         """Append one cycle's data to that day's timeline file."""
         if not snapshots and not quotes:
             return
+        if self._watch_day != when.date():
+            self.watched.clear()
+            self._watch_day = when.date()
+        for snapshot in snapshots:
+            if len(self.watched) < 3:
+                self.watched.setdefault(snapshot.symbol, None)
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        step = {
+        step: dict[str, Any] = {
             "time": when.isoformat(),
             "snapshots": [self._snapshot_to_dict(s) for s in snapshots],
             "quotes": [self._quote_to_dict(q) for q in quotes],
@@ -60,6 +72,42 @@ class SessionRecorder:
             handle.write(json.dumps(step, allow_nan=False) + "\n")
         for symbol, raw in (peak_inputs or {}).items():
             self._peak_bars[symbol] = raw.get("bars")
+
+    def record_review_seed(self, when: datetime, ledger: Any, min_confirmation: float) -> None:
+        if self._seed_day == when.date():
+            return
+        seed = copy.deepcopy(ledger.data)
+        seed.update(account_id="isolated-research", active={}, orders={}, fills={}, allocation=None,
+                    submission_uncertain=None, paused=False)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        with self._path_for(when).open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"time": when.isoformat(),
+                                     "review_seed": {"ledger": seed, "min_confirmation": min_confirmation}},
+                                    allow_nan=False) + "\n")
+        self._seed_day = when.date()
+
+    def follow_candidates(self, broker: Any, when: datetime, now_provider: Any = None) -> None:
+        """Follow three observed alternatives after protection; use the real timestamped book endpoint."""
+        from .schedule import get_trading_session
+        from .execution_evidence import executable
+
+        session = get_trading_session(when.date())
+        if (session is None or not session.market_open <= when <= session.market_close
+                or self._watch_day != when.date() or not self.watched
+                or self._watch_at is not None and (when - self._watch_at).total_seconds() < 10):
+            return
+        self._watch_at = when
+        quotes = [broker.get_execution_quote(symbol) for symbol in self.watched]
+        observed_at = now_provider() if now_provider is not None else when
+        observed = [quote for quote in quotes if quote is not None and executable(quote, observed_at)]
+        self.record_step(observed_at, [], observed)
+        if (len(observed) < len(self.watched)
+                and (self._warning_at is None or (when - self._warning_at).total_seconds() >= 60)):
+            self._warning_at = when
+            import logging
+            logging.getLogger("god_help_tradebot").warning(
+                "[research_capture_gap] executable candidate paths=%s/%s; missing books cannot support promotion",
+                len(observed), len(self.watched))
 
     @staticmethod
     def _snapshot_to_dict(snapshot: MarketSnapshot) -> dict[str, Any]:
@@ -107,7 +155,8 @@ class SessionRecorder:
 
     def record_confirmation(self, when: datetime, symbol: str, direction: str, report: Any) -> None:
         fields = ("score", "passed", "signals_present", "large_flow_ratio", "analyst_buy_ratio", "net_capital_flow",
-                  "news_score", "news_article_count", "pattern_score", "pattern_name", "orderflow_score")
+                  "news_score", "news_article_count", "pattern_score", "pattern_name", "orderflow_score",
+                  "market_score", "market_article_count", "market_tape", "threshold", "base_threshold", "signal_profile")
         observed = {name: getattr(report, name) for name in fields if hasattr(report, name)}
         observed["asof"] = when.isoformat()
         self.data_dir.mkdir(parents=True, exist_ok=True)

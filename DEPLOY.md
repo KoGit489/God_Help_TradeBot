@@ -28,7 +28,7 @@ Discovery reads the live regular-session price, change and volume; the pre-open
 scan reads the pre-market lists. A screener estimate may nominate a candidate,
 but cannot authorize a CORE MARKET entry. Both tiers refresh
 the timestamped Webull book (at most 30 seconds old), require positive bid,
-ask and displayed depth on both sides, and enforce their own spread limit.
+ask and displayed depth on both sides. The installed strategy has no hard spread cap.
 The final sizing check uses current account buying power. A quote isn't a
 promise that the full order will fill at the displayed price.
 
@@ -89,14 +89,13 @@ replays and tests); none of it runs in the installed bot.
   `trailing_stop_exit`, `eod_flatten`. The three review logs are `win_rate.log`, `top_mover.log` and
   `top3_mover.log`; `peak_study.log` is no longer written.
 - **Research.** The execution backtester replays recorded days continuously through the real
-  monitor, so the closing-minute exit happens in the replay exactly as live. The recorder
-  stops following a symbol once the live position closes, so a replayed market exit (trail
+  monitor, so the closing-minute exit uses the live decision logic. A replayed market exit (trail
   crossing or closing minute) whose recorded path ends there fills once, within a second,
   against the last observed book with the modeled slippage and fees; it is never left to fill
   in a later session. A position with no exit in flight is never given a fabricated one: an
   armed-trail quote gap or a position still open at the end of the data vetoes promotion. It
-  searches only `exit_chase_polls` (1/2/4) and a candidate may not lower the same-session exit
-  rate (`exit_metric=before_entry_session_close`). The Strategy Lab is a fixed-policy audit
+  searches joint ranking/confirmation blends and `exit_chase_polls` (1/2/4); a candidate may not lower the same-session exit
+  rate (`exit_metric=before_entry_session_close`). The Strategy Lab reports this joint evidence with a fixed-exit audit
   (`lab_trailing ... same-session exits=...`, `[lab_decision] ... no peak-settings
   promotion`): it measures the policy and its stress scenarios and never publishes parameters.
   Both use the uncapped entry policy, count valid wide books as eligible evidence, and
@@ -107,6 +106,51 @@ replays and tests); none of it runs in the installed bot.
   promotions and review batches while retaining raw recordings and actual trade history.
   Promotion still requires the existing training, fold, holdout, stress and prospective
   shadow gates; removing a cap is not evidence that the policy is profitable.
+
+### Joint selection research (current policy v4)
+
+This supersedes the execution-only and long-only research descriptions below.
+The 27 predeclared combinations use `selection_profile` and `confirmation_profile`
+(0 baseline, 1 volume/flow, 2 continuation/news), plus exit retry cadence. At most
+26 alternatives compete on training only; one winner proceeds to independent
+walk-forward folds, holdout, execution stresses, effect-size/bootstrap checks and
+eight later day-paired trades. A different ticker on the same session is a valid
+selection comparison. No holdout result is used to choose another candidate.
+
+Each stage additionally requires all three actual logger definitions to pass:
+at least five samples each, >=80% hits overall and >=4 wins in every complete
+five-trade batch. Main coverage and logger rates cannot regress. A profitable
+fallback-only replay cannot satisfy the two main-only mover targets. Final
+Webull boards are filtered by final $1-$20 prices with the live grader; they
+are outcome labels, never future information given to an earlier entry.
+Replayed mover tightening occurs only after the archived board's capture time.
+
+Raw recordings now retain confirmation components/thresholds for a bounded
+three-read main cohort before selection (reused by the same live poll), and a daily
+isolated logger/adaptive-state seed. Replayed confirmations use their own evolving
+logger threshold, preserving the observed macro/tape adjustment rather than
+reusing the live run's adaptive threshold. A bounded three-candidate watch uses actual
+timestamped depth reads after position management, every ten seconds through
+the close. `research_capture_gap` / `recording_gap` identify unusable observations.
+Missing original review state, confirmations, borrow decisions, executable
+books, price paths or final boards block promotion rather than being invented.
+The recorder compaction retains supplied dated borrow observations, but no
+historical borrow provider is automatically available. The sampled recorded
+universe is not the entire stock market. OHLC-only historical archives remain
+diagnostic, not a substitute for executable evidence.
+Once a restorable starting ledger is recorded, new joint windows begin there;
+earlier unseeded sessions remain archived for diagnostics. Every subsequent day,
+including sessions with data gaps, stays in the window rather than being cherry-picked.
+
+Startup must include `[joint_research_ready] rules=joint-signal-blends-v1`.
+`research/report.json` explains the current blocker; `strategy-lab.json` includes
+logger metrics and joint-search progress. Research rules/cache version v21 and
+compaction version 6 invalidate old experiment results. **Do not clear logs or
+the account ledger:** the default trading blends and strategy epoch are unchanged.
+Old realized outcomes and logger tightening remain. Accepted promotions apply
+only while flat, survive restart, and roll back on live P&L/drawdown or logger
+failure; probation cannot be confirmed without enough graded main picks and is
+rolled back after 30 trades if logger evidence remains insufficient.
 
 ### Selection inputs: matched volume and market-relative strength
 

@@ -33,7 +33,7 @@ from .peakstudies import STUDY_RULES, clean_peak_input
 from .schedule import EASTERN, get_trading_session, order_window_open
 from .selection_signals import validate
 
-COMPACT_VERSION = 5
+COMPACT_VERSION = 6
 CAPTURE_BEFORE_OPEN = timedelta(minutes=60)
 CAPTURE_AFTER_CLOSE = timedelta(minutes=5)
 MAX_LINE_BYTES = 4 * 1024 * 1024
@@ -148,6 +148,9 @@ class _DayBuilder:
         self.peak_inputs: dict[str, dict[str, Any]] = {}
         self.peak_steps = 0
         self.peak_sources: Counter[str] = Counter()
+        self.review_seed: dict[str, Any] | None = None
+        self.seeded_start = False
+        self.borrow: dict[str, Any] = {}
 
     def drop(self, reason: str) -> None:
         self.drops[reason] += 1
@@ -195,6 +198,15 @@ class _DayBuilder:
         quotes = [quote for quote in quotes if isinstance(quote, dict)] if isinstance(quotes, list) else []
         if self.group is not None and (snapshots or (quotes and (when - self.group.start).total_seconds() > ENTRY_CHAIN_SECONDS)):
             self._close()
+        if isinstance(row.get("review_seed"), dict):
+            self.review_seed = row["review_seed"]
+        if isinstance(row.get("borrow"), dict):
+            from .execution_evidence import observed_borrow
+            for symbol, item in row["borrow"].items():
+                if observed_borrow(item, when) is not None:
+                    self.borrow[symbol] = item
+                else:
+                    self.drop("bad_borrow")
         for symbol, raw in (row.get("peak_inputs") or {}).items() if isinstance(row.get("peak_inputs"), dict) else ():
             peak = clean_peak_input(raw, when.timestamp())
             if peak is None:
@@ -208,7 +220,7 @@ class _DayBuilder:
             self._quotes(when, quotes)
         if isinstance(confirmations, dict) and confirmations:
             self._confirm(when, confirmations)
-        elif not snapshots and not quotes:
+        elif not snapshots and not quotes and not row.get("review_seed") and not row.get("borrow"):
             self.drop("empty")
 
     def finish(self) -> None:
@@ -326,6 +338,12 @@ class _DayBuilder:
         confirmations = {symbol: dict(directions) for symbol, directions in self.pending.items()}
         _merge(confirmations, group.confirmations)
         step: dict[str, Any] = {"time": when.isoformat(), "snapshots": rows, "quotes": quotes, "bars": bars}
+        if self.review_seed is not None:
+            step["review_seed"] = self.review_seed
+        if self.borrow:
+            from .execution_evidence import observed_borrow
+            step["borrow"] = {symbol: item for symbol, item in self.borrow.items()
+                              if observed_borrow(item, when) is not None}
         if invalid:
             step["invalid_entry_snapshots"] = invalid
         peak_inputs: dict[str, dict[str, Any]] = {}
@@ -347,6 +365,9 @@ class _DayBuilder:
             _merge(self.pending, group.confirmations)
             return
         self.out.write(text + "\n")
+        if self.steps == 0:
+            self.seeded_start = self.review_seed is not None
+        self.review_seed = None
         current = [item for item in peak_inputs.values() if item["rules"] == STUDY_RULES]
         if current:
             self.peak_steps += 1
@@ -367,11 +388,17 @@ class _DayBuilder:
     def summary(self) -> dict[str, Any]:
         return {"day": self.day.isoformat(), "lines": self.lines, "steps": self.steps, "quotes": self.quotes,
                 "bars": self.bars, "entry_steps": self.entry_steps, "eligible": self.entry_steps > 0,
-                "band_entry_steps": self.band_entry_steps,
+                "band_entry_steps": self.band_entry_steps, "seeded_start": self.seeded_start,
                 "symbols": sorted(self.symbols)[:40], "placeholders": self.placeholders,
                 "first": self.first.isoformat() if self.first else None,
                 "last": self.last.isoformat() if self.last else None, "drops": dict(self.drops),
                 "peak_steps": self.peak_steps, "peak_source_polls": dict(self.peak_sources)}
+
+
+def seeded_window(days: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Start joint evidence at the first restorable ledger; retain every subsequent day, including gaps."""
+    first = next((index for index, item in enumerate(days) if item.get("seeded_start")), 0)
+    return days[first:]
 
 
 def _lines(handle: BinaryIO, digest: Any) -> Iterator[bytes | None]:
@@ -502,7 +529,12 @@ class RecordedStore:
                 continue
             entry = self.days_index[key]
             if entry.get("compact_version") == COMPACT_VERSION and (self.directory / str(entry["compact"])).is_file():
-                found.append({**entry, "fingerprint": str(entry.get("hash", ""))[:16]})
+                from .logger_evidence import board_fingerprint
+                board = board_fingerprint(self.live_data, key)
+                fingerprint = str(entry.get("hash", ""))[:16]
+                if board != "missing":
+                    fingerprint = hashlib.sha256((fingerprint + board).encode()).hexdigest()[:16]
+                found.append({**entry, "fingerprint": fingerprint, "board_fingerprint": board})
         return found
 
     def steps(self, day: str) -> Iterator[dict[str, Any]]:

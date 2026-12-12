@@ -1,9 +1,9 @@
 """Recorded-data tier of the execution research pipeline.
 
-The bot's own recorder files are the dataset: no vendor bundle, delisted universe or borrow history exists, so the
-tier validates long-only execution settings against what the bot actually saw. One experiment freezes a window of
+The bot's own recorder files are the dataset; missing historical inputs are not reconstructed from bars.
+Joint research requires observed borrow for shorts. One experiment freezes a window of
 completed recorded days (training, three walk-forward folds, holdout; fingerprinted by file hashes), selects at most
-one single-setting candidate on the training days, and must then pass every gate below. Days recorded after the
+one candidate on the training days, and must then pass every gate below. Days recorded after the
 window never touch it: they are the forward shadow and, later, the next experiment's fresh holdout.
 
 Gates (RECORDED_MINIMUMS / RECORDED_GATES in research.py, mirrored in policy.json):
@@ -33,7 +33,7 @@ from .recorded_history import combine_days, paired_bootstrap, plan_window, windo
 from .research import (BOUNDS, EXECUTION_RULES, POLICY, RECORDED_GATES, RECORDED_MINIMUMS, STRESS_SCENARIOS,
                        TERMINAL_STAGES, _archive_report, _candidate_version, _config_from, acceptable,
                        fixed_fingerprint, read_json, valid_parameters, write_json)
-from .research import entry_policy, execution_grid
+from .research import entry_policy, research_parameters, research_variants
 from .schedule import EASTERN
 
 SOURCE = "bot-recorder"
@@ -49,7 +49,14 @@ NOTES = ("new recordings replay the observed completed minute bars, dated contex
 
 
 def _knobs(config: BotConfig) -> dict[str, Any]:
-    return {key: getattr(config, key) for key in BOUNDS}
+    return research_parameters(config)
+
+
+def paired_count(baseline: dict[str, Any], candidate: dict[str, Any], *, selection: bool) -> int:
+    if selection:
+        return sum(min(row["trades"], candidate["by_day"].get(day, {}).get("trades", 0))
+                   for day, row in baseline["by_day"].items())
+    return len(set(baseline.get("trade_keys", [])) & set(candidate.get("trade_keys", [])))
 
 
 def confirm_peak_forward(root: Any, config: BotConfig, proposal: dict[str, Any],
@@ -182,6 +189,8 @@ def failed_gate(baseline: dict[str, Any], candidate: dict[str, Any], minimum: in
             return f"the {name} replay needed a later price path than the recorder captured"
         if result.get("trailing_quote_gaps") or result.get("truncated_trailing_replay"):
             return f"the {name} trailing replay has missing price-path evidence or an unobserved exit"
+        if result.get("borrow_gaps") or result.get("review_seed_gaps"):
+            return f"the {name} lacks observed borrow decisions or the starting logger review state"
         if result.get("trades", 0) < minimum:
             return f"the {name} made {result.get('trades', 0)} trades (needs {minimum})"
     if candidate["trades"] < baseline["trades"]:
@@ -196,6 +205,10 @@ def failed_gate(baseline: dict[str, Any], candidate: dict[str, Any], minimum: in
     for key, label in (("on_time_exit_rate", "on-time exit rate"), ("win_rate", "win rate")):
         if not baseline[key] <= candidate[key]:
             return f"candidate {label} is lower than the baseline"
+    if "logger_evidence" in candidate:
+        from .logger_evidence import logger_comparison
+        if not logger_comparison(baseline, candidate):
+            return "all three logger targets need complete boards, >=5 samples each, >=4/5 in every full batch, and no coverage/rate regression"
     return "a metric is not finite"
 
 
@@ -278,9 +291,12 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
             "continuous quote replay keeps GTC stops across polls; positions exit at the closing minute, and a "
             "market exit whose recorded path ends fills once against the last observed book",
             "missing regular-hours price paths, unresolved exits and overnight carries veto promotion",
-            "only the market-exit retry cadence is searched; 10:00, 0.5% and the closing-minute exit are fixed",
-            LONG_ONLY_NOTE,
+            "joint signal blends and exit retry cadence are searched; price band, stops and closing exit are fixed",
+            "all three logger targets are required in training, each fold, holdout, stress and prospective shadow",
+            "short attempts need observed historical borrow; unknown borrow or confirmation inputs veto promotion",
         ]
+        recorded["directions"] = "long_and_short_with_observed_borrow"
+        recorded["directions_note"] = "short attempts require dated borrow evidence; unknown availability blocks promotion"
     pipeline.work["compacted_days"] = summary["compacted_now"]
     feedback = _read(pipeline.root / "rollback.json", {})
     changed = _stamp_day(feedback.get("at")) if isinstance(feedback, dict) else None
@@ -351,6 +367,9 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
         write_json(pipeline.root / "baseline.json", asdict(config))
     prior = state.get("tested_through") or state.get("prior_holdout_end")
     days = store.days()
+    if config.timed_trailing_mode:
+        from .recorded_history import seeded_window
+        days = seeded_window(days[-180:])
     eligible = [item["day"] for item in days if item["eligible"]]
     fingerprints = {item["day"]: item["fingerprint"] for item in days}
     pipeline.activity = "replaying the baseline over recorded days"
@@ -358,10 +377,12 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
     unverifiable: dict[str, list[str]] = {}
     plan: dict[str, Any] | None = None
     if config.timed_trailing_mode:
-        members = [item["day"] for item in days][-180:]
+        members = [item["day"] for item in days]
         base = evaluate(pipeline, members, config)
         problems = [key for key in ("errors", "missing_signals", "open_exposure", "entry_quote_gaps", "trailing_quote_gaps",
-                                    "truncated_trailing_replay") if base.get(key)]
+                                    "truncated_trailing_replay", "borrow_gaps", "review_seed_gaps") if base.get(key)]
+        if base.get("logger_evidence", {}).get("missing_boards"):
+            problems.append("missing_final_boards")
         if problems:
             recorded.update(baseline_trades=base["trades"], unverifiable_window=problems)
             return _finish(pipeline, state, "blocked_price_path",
@@ -416,25 +437,21 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
                            f"no setting beat the baseline at the last search (through {searched}); the next search needs "
                            f"{gates['search_every_days'] - newer} more verified days",
                            _progress("next_search", newer, gates["search_every_days"], "verified days", 1.0, "searches again automatically"))
-    pipeline.activity = "searching single-setting variants on the training days"
+    pipeline.activity = "searching joint signal/execution variants on training days"
     training = plan["training"]
     base_train = evaluate(pipeline, training, config)
     baseline_knobs = _knobs(config)
     search = {"tested": 0, "improved_net_pnl": 0, "with_minimum_trades": 0, "with_replay_errors": 0}
     skipped_before = pipeline.work["skipped"]
     candidates = []
-    for name, values in execution_grid(config):
-        for value in values:
-            parameters = dict(baseline_knobs, **{name: value})
-            if parameters == baseline_knobs:
-                continue
-            result = evaluate(pipeline, training, replace(config, **parameters), baseline=config)
-            search["tested"] += 1
-            search["improved_net_pnl"] += int(result["net_pnl"] > base_train["net_pnl"])
-            search["with_minimum_trades"] += int(result["trades"] >= quotas["training"])
-            search["with_replay_errors"] += int(result["errors"] != 0)
-            if acceptable(base_train, result, quotas["training"]):
-                candidates.append((result["net_pnl"], parameters, result))
+    for parameters in research_variants(config):
+        result = evaluate(pipeline, training, replace(config, **parameters), baseline=config)
+        search["tested"] += 1
+        search["improved_net_pnl"] += int(result["net_pnl"] > base_train["net_pnl"])
+        search["with_minimum_trades"] += int(result["trades"] >= quotas["training"])
+        search["with_replay_errors"] += int(result["errors"] != 0)
+        if acceptable(base_train, result, quotas["training"], logger_targets=config.timed_trailing_mode):
+            candidates.append((result["net_pnl"], parameters, result))
     search["identical_to_baseline"] = pipeline.work["skipped"] - skipped_before
     # Only now (a spent time budget above leaves the old state untouched) does the new experiment replace it.
     old, state = state, _begin(state, config)
@@ -444,7 +461,7 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
                  searched_through=max(plan["holdout"]), searched_knobs=baseline_knobs)
     if not candidates:
         return _finish(pipeline, state, "no_supported_refinement",
-                       f"searched {search['tested']} single-setting variants on {len(training)} training days "
+                       f"searched {search['tested']} bounded variants on {len(training)} training days "
                        f"({base_train['trades']} trades): none beat the baseline on every training gate; the next search needs "
                        f"{gates['search_every_days']} more verified days", None)
     _, parameters, training_result = max(candidates, key=lambda item: item[0])
@@ -505,7 +522,7 @@ def _walk_forward(pipeline: Any, state: dict[str, Any], config: BotConfig, candi
         days = window["fold_days"][index]
         base, cand = evaluate(pipeline, days, config), evaluate(pipeline, days, candidate, baseline=config)
         results.append({"baseline": base, "candidate": cand, "days": days})
-        if not acceptable(base, cand, RECORDED_MINIMUMS["validation"], improvement=False):
+        if not acceptable(base, cand, RECORDED_MINIMUMS["validation"], improvement=False, logger_targets=config.timed_trailing_mode):
             state["experiments"].append(window["dataset_id"])
             return _reject(pipeline, state, "rejected_validation",
                            f"walk-forward fold {index + 1} of {FOLDS} failed: "
@@ -524,7 +541,8 @@ def _holdout(pipeline: Any, state: dict[str, Any], config: BotConfig, candidate:
                             "days": days}
         state["experiments"].append(window["dataset_id"])
     held = state["holdout"]
-    if not acceptable(held["baseline"], held["candidate"], RECORDED_MINIMUMS["holdout"], improvement=False):
+    if not acceptable(held["baseline"], held["candidate"], RECORDED_MINIMUMS["holdout"], improvement=False,
+                      logger_targets=config.timed_trailing_mode):
         return _reject(pipeline, state, "rejected_holdout",
                        "holdout failed: " + failed_gate(held["baseline"], held["candidate"], RECORDED_MINIMUMS["holdout"], improvement=False))
     pipeline.save(state, "validating_significance", reason="holdout passed; testing effect size and significance", progress=None)
@@ -552,7 +570,7 @@ def _stress(pipeline: Any, state: dict[str, Any], config: BotConfig, candidate: 
         base = evaluate(pipeline, days, config, scenario)
         cand = evaluate(pipeline, days, candidate, scenario, baseline=config)
         results.append({"scenario": asdict(scenario), "baseline": base, "candidate": cand})
-        if not acceptable(base, cand, 1, improvement=False):
+        if not acceptable(base, cand, 1, improvement=False, logger_targets=config.timed_trailing_mode):
             return _reject(pipeline, state, "rejected_stress",
                            f"stress scenario {index + 1} {asdict(scenario)} failed: " + failed_gate(base, cand, 1, improvement=False))
         pipeline.save(state, "validating_stress", reason=f"stress scenario {index + 1} of {len(STRESS_SCENARIOS)} passed", progress=None)
@@ -586,11 +604,11 @@ def _shadow(pipeline: Any, state: dict[str, Any], config: BotConfig, candidate: 
             days.append(item["day"])
             base_all = evaluate(pipeline, days, config)
             cand_all = evaluate(pipeline, days, candidate)
-            if len(set(base_all["trade_keys"]) & set(cand_all["trade_keys"])) >= need:
+            if paired_count(base_all, cand_all, selection=True) >= need:
                 break
         return {"baseline": base_all, "candidate": cand_all, "days": days,
                 "first_day": days[0] if days else None, "last_day": days[-1] if days else None,
-                "paired_trades": len(set(base_all["trade_keys"]) & set(cand_all["trade_keys"])),
+                "paired_trades": paired_count(base_all, cand_all, selection=True), "pairing": "same_market_day",
                 "required_paired_trades": need, "unverifiable_days": {}}
     for item in forward:
         day = item["day"]
@@ -635,7 +653,7 @@ def _shadow_stage(pipeline: Any, state: dict[str, Any], config: BotConfig, candi
                        f"{cutoff}) has {paired} of {need} paired trades; about "
                        f"{_days_text(max(1, math.ceil((need - paired) / rate)))}",
                        _progress("forward_shadow", paired, need, "paired trades", rate, "promotes automatically if the shadow passes"))
-    if not acceptable(shadow["baseline"], shadow["candidate"], need) or not math.isfinite(float(shadow["baseline"]["closed_drawdown"])):
+    if not acceptable(shadow["baseline"], shadow["candidate"], need, logger_targets=config.timed_trailing_mode) or not math.isfinite(float(shadow["baseline"]["closed_drawdown"])):
         _reject(pipeline, state, "rejected_shadow",
                 "forward shadow failed: " + failed_gate(shadow["baseline"], shadow["candidate"], need))
         return state
@@ -665,7 +683,8 @@ def _promote(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datet
     audit = {"tier": "recorded", "coverage_mode": COVERAGE, "source": SOURCE, "ready": True, "dataset_id": window["dataset_id"],
              **({"entry_policy": entry_policy(config)} if config.timed_trailing_mode else {}),
              "fingerprint": window["fingerprint"], "first_day": window["first_day"], "last_day": window["last_day"],
-             "trading_days": len(window["days"]), "day_hashes": window["days"], "directions": "long_only",
+             "trading_days": len(window["days"]), "day_hashes": window["days"],
+             "directions": "observed_borrow" if config.timed_trailing_mode else "long_only",
              "provenance_scope": "Recorded by the bot's own recorder and fingerprinted by file hash; no vendor provenance, "
                                  "delisted universe or borrow history exists."}
     promotion = {"version": selected["version"], "parameters": selected["parameters"], "previous": _knobs(config),
@@ -693,6 +712,9 @@ def valid_recorded_promotion(promotion: Any) -> bool:
                 or promotion["parameters"] == promotion["previous"]):
             return False
         quotas, gates = RECORDED_MINIMUMS, RECORDED_GATES
+        joint = "selection_profile" in promotion["parameters"]
+        if joint != ("selection_profile" in promotion["previous"]):
+            return False
         evidence = promotion["evidence"]
         audit = evidence["audit"]
         hashes = audit["day_hashes"]
@@ -706,13 +728,14 @@ def valid_recorded_promotion(promotion: Any) -> bool:
         if promotion["version"] != expected or promotion["rollback_trades"] != quotas["shadow"]:
             return False
         training = promotion["training"]
-        if not acceptable(training["baseline"], training["candidate"], quotas["training"]):
+        if not acceptable(training["baseline"], training["candidate"], quotas["training"], logger_targets=joint):
             return False
         folds, held = evidence["walk_forward"], evidence["holdout"]
-        if len(folds) != FOLDS or not all(acceptable(fold["baseline"], fold["candidate"], quotas["validation"], improvement=False)
+        if len(folds) != FOLDS or not all(acceptable(fold["baseline"], fold["candidate"], quotas["validation"], improvement=False,
+                                                  logger_targets=joint)
                                           for fold in folds):
             return False
-        if not acceptable(held["baseline"], held["candidate"], quotas["holdout"], improvement=False):
+        if not acceptable(held["baseline"], held["candidate"], quotas["holdout"], improvement=False, logger_targets=joint):
             return False
         previous = ""
         for part in (training, *folds, held):
@@ -726,17 +749,17 @@ def valid_recorded_promotion(promotion: Any) -> bool:
         stress = evidence["stress"]
         if (len(stress) != len(STRESS_SCENARIOS)
                 or not all(item.get("scenario") == asdict(scenario)
-                           and acceptable(item["baseline"], item["candidate"], 1, improvement=False)
+                           and acceptable(item["baseline"], item["candidate"], 1, improvement=False, logger_targets=joint)
                            for item, scenario in zip(stress, STRESS_SCENARIOS))):
             return False
         shadow = evidence["shadow"]
         base, cand, days = shadow["baseline"], shadow["candidate"], shadow["days"]
-        paired = len(set(base.get("trade_keys", [])) & set(cand.get("trade_keys", [])))
+        paired = paired_count(base, cand, selection=joint)
         cutoff = _shadow_cutoff(audit["last_day"], promotion["selected_at"])
         if (not days or len(days) > gates["max_shadow_days"] or days != sorted(set(days))
                 or days[0] <= cutoff or set(base["by_day"]) != set(days)
                 or set(cand["by_day"]) != set(days) or shadow["paired_trades"] != paired or paired < quotas["shadow"]
-                or not acceptable(base, cand, quotas["shadow"]) or not math.isfinite(float(base["closed_drawdown"]))):
+                or not acceptable(base, cand, quotas["shadow"], logger_targets=joint) or not math.isfinite(float(base["closed_drawdown"]))):
             return False
         waited = evidence["interval"]["days_since_last_change"]
         if evidence["interval"]["required"] != gates["min_interval_days"] or (waited is not None and waited < gates["min_interval_days"]):

@@ -556,7 +556,7 @@ def rank_fallback(snapshots: list[MarketSnapshot], config: BotConfig) -> list[tu
                     snapshot.spread_percent, config.fallback_max_spread_percent)):
             continue
         bullish = snapshot.change_percent > 0
-        score = explosive_score(snapshot, "long" if bullish else "short")
+        score = explosive_score(snapshot, "long" if bullish else "short", config.selection_profile)
         pool.append((score, snapshot.symbol, snapshot, bullish != config.paradox_fallback))
     pool.sort(key=lambda item: (item[0], item[1]))
     return [(score, snapshot, long) for score, _, snapshot, long in pool]
@@ -569,8 +569,8 @@ def rank_explosive(snapshots: list[MarketSnapshot], config: BotConfig, buying_po
         if (snapshot.change_percent == 0 or not config.accepts_price(snapshot.price)
                 or snapshot.price > buying_power or snapshot.volume < FALLBACK_MIN_VOLUME):
             continue
-        long_score = explosive_score(snapshot, "long")
-        short_score = explosive_score(snapshot, "short")
+        long_score = explosive_score(snapshot, "long", config.selection_profile)
+        short_score = explosive_score(snapshot, "short", config.selection_profile)
         ranked.append((-max(long_score, short_score), snapshot.symbol, long_score >= short_score))
     ranked.sort()
     return tuple((symbol, long) for _, symbol, long in ranked[:RANKED_PER_DAY])

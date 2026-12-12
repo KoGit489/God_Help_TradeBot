@@ -116,6 +116,11 @@ def _poll_interval(loop, config: BotConfig, poll_seconds: float) -> float:
         or session.exit_time - timedelta(minutes=3) <= now < session.market_close + timedelta(minutes=1)
     ):
         return fast
+    recorder = getattr(loop, "recorder", None)
+    if (config.timed_trailing_mode and config.research_enabled and session is not None
+            and session.market_open <= now <= session.market_close
+            and getattr(recorder, "_watch_day", None) == now.date() and getattr(recorder, "watched", None)):
+        return min(poll_seconds, 10.0)
     return poll_seconds
 
 
@@ -427,6 +432,13 @@ def run_bot(
             webull_history = WebullHistoryResearch(root / "webull", broker.session.data_client.market_data.get_batch_history_bar,
                                                   broker.session.data_client)
 
+    if config.timed_trailing_mode:
+        from .selection_policy import SELECTION_POLICY_RULES
+        logger.info("[joint_research_ready] rules=%s; selection=%s confirmation=%s; "
+                    "27 signal/execution combinations; all three logger targets=4/5; "
+                    "observed inputs, holdout, stress and prospective shadow required; review history retained",
+                    SELECTION_POLICY_RULES, loop.config.selection_profile, loop.config.confirmation_profile)
+
     if config.account_price_priority or config.full_account_allocation:
         buying_power = loop._account_value()
         if buying_power is not None and Decimal(str(buying_power)).is_finite() and buying_power >= 0:
@@ -470,6 +482,12 @@ def run_bot(
                 except Exception as error:
                     logger.warning("[research_wait] %s: strategy-lab sync error; account execution continues", type(error).__name__)
             loop.run_once(summary)
+            if (config.timed_trailing_mode and loop.recorder is not None and isinstance(broker, WebullSandboxBroker)
+                    and not loop._account_recovery_required and not loop._consecutive_errors):
+                try:
+                    loop.recorder.follow_candidates(broker, loop._now(), loop._now)
+                except Exception as error:
+                    logger.warning("[research_capture_gap] %s; position management continues", type(error).__name__)
             if webull_history is not None and not loop._account_recovery_required:
                 try:
                     collection = webull_history.tick(loop)

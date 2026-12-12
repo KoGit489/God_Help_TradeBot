@@ -875,7 +875,7 @@ def test_without_a_history_bundle_the_recorded_tier_says_what_is_missing(tmp_pat
     assert (result["status"], result["tier"]) == ("blocked_data", "recorded")
     assert result["history_bundle"] == {"status": "not_supplied"} and "audit" not in result
     assert "0 of 10 regular-session days" in result["reason"] and "10 more trading days" in result["reason"]
-    assert result["recorded"]["completed_days"] == 0 and result["recorded"]["directions"] == "long_only"
+    assert result["recorded"]["completed_days"] == 0 and result["recorded"]["directions"] == "long_and_short_with_observed_borrow"
     assert result["recorded"]["required_eligible_days"] == 10
     assert result["progress"]["missing"] == 10 and result["work"]["replays"] == 0
     assert read_json(pipeline.root / "report.json") == result
@@ -2321,7 +2321,7 @@ def test_the_worker_summary_says_where_the_recorded_research_stands_and_reuses_i
     assert summary["status"] == "blocked_price_path" and summary["tier"] == "recorded"
     recorded = summary["recorded"]
     assert (recorded["completed_days"], recorded["eligible_days"], recorded["required_eligible_days"]) == (12, 12, 10)
-    assert recorded["directions"] == "long_only" and summary["history_bundle"] == {"status": "not_supplied"}
+    assert recorded["directions"] == "long_and_short_with_observed_borrow" and summary["history_bundle"] == {"status": "not_supplied"}
     assert "trailing_quote_gaps" in recorded["unverifiable_window"]
     assert "continuous baseline cannot validate" in summary["reason"]
     assert summary["work"]["replays"] == 1 and summary["work"]["cache_hits"] == 0 and summary["work"]["reuse"] is None
