@@ -203,14 +203,14 @@ def test_missing_historical_signals_are_not_invented(tmp_path):
     assert result["missing_signals"] > 0
 
 
-def test_current_replay_ranks_continuing_gainers_within_band_spread_and_buying_power(tmp_path):
+def test_current_replay_ranks_continuing_gainers_within_band_and_buying_power(tmp_path):
     from god_help_tradebot.config import regular_session_strategy as current_strategy
 
     stale = replace(current_strategy(BotConfig()), min_symbol_price=.01, max_symbol_price=1000,
                     account_price_priority=True, max_spread_percent=1)
     steps = sample_day()
     stocks = [("PENNY", .5, 65, 20), ("ABOVE", 45, 70, 20), ("LARGE", 17, 65, 20),
-              ("RUN", 3, 45, 12), ("WEAK", 3, 3, 3), ("WIDE", 2, 70, 20)]
+              ("RUN", 3, 45, 12), ("WEAK", 3, 3, 3), ("BADBOOK", 2, 70, 20)]
     for step in steps:
         rows, quotes, reports = [], [], {}
         for symbol, price, change, rvol in stocks:
@@ -218,7 +218,7 @@ def test_current_replay_ranks_continuing_gainers_within_band_spread_and_buying_p
                 rows.append(dict(symbol=symbol, price=price, change_percent=change, volume=100000 * rvol,
                                  average_volume=100000, bid=price, ask=price, day_low=price * .8, day_high=price,
                                  open_price=price * .82, previous_close=price / (1 + change / 100)))
-            spread = .06 if symbol == "WIDE" else .04
+            spread = 1.2 if symbol == "BADBOOK" else .04  # bid below $1 remains ineligible
             quotes.append({**step["quotes"][0], "symbol": symbol, "bid": price * (1 - spread / 2),
                            "ask": price * (1 + spread / 2), "last": price})
             if step.get("confirmations"):
@@ -287,8 +287,13 @@ def test_only_band_books_count_for_current_research_readiness_and_depth_is_never
     write_json(bundle / "day.json", [step])
     write_json(bundle / "manifest.json", {"files": ["day.json"]})
     audit, timeline = audit_dataset(bundle, datetime.fromisoformat(step["time"]), config)
-    assert (audit["trading_days"], audit["executable_quotes"]) == (0, 0)
+    assert (audit["trading_days"], audit["executable_quotes"]) == (1, 1)  # valid >5% books now count
     assert timeline[0]["quotes"] == step["quotes"]  # still usable for managing an existing position
+    for depth in (None, 0):
+        step["quotes"][0].update(bid_volume=depth, ask_volume=depth)
+        write_json(bundle / "day.json", [step])
+        audit, _ = audit_dataset(bundle, datetime.fromisoformat(step["time"]), config)
+        assert (audit["trading_days"], audit["executable_quotes"]) == (0, 0)
 
 
 @pytest.mark.parametrize("fallback", [False, True])

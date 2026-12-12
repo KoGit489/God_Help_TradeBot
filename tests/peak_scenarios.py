@@ -8,7 +8,8 @@ def legacy_peak_config(config=None):
     """Explicitly exercise archived peak-policy behavior, not the installed trailing policy."""
     config = config or BotConfig()
     return replace(regular_session_strategy(config), timed_trailing_mode=False, account_price_priority=True,
-                   max_spread_percent=config.max_spread_percent, fallback_max_spread_percent=config.fallback_max_spread_percent)
+                   max_spread_percent=config.max_spread_percent, fallback_max_spread_percent=config.fallback_max_spread_percent,
+                   spread_cap_enabled=config.spread_cap_enabled)
 
 ENTRY_INDEX = 20
 ENTRY_PRICE = 10.0

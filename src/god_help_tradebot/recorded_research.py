@@ -272,7 +272,7 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
         recorded["eligible_days"] = summary["band_eligible_days"]
         recorded["entry_policy"] = entry_policy(config)
         recorded["notes"] = [
-            "eligible days have an in-band candidate and a same-symbol fresh in-band book inside the spread cap; "
+            "eligible days have an in-band candidate and a same-symbol fresh in-band book satisfying the entry spread policy; "
             "actual selection also requires affordability against simulated buying power",
             "ranked full-market ordinals in older recordings are not band ranks; unknown ranks stay unknown",
             "continuous quote replay keeps GTC stops across polls; positions exit at the closing minute, and a "

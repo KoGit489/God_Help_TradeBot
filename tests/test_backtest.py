@@ -345,6 +345,25 @@ def test_compact_day_rebuilds_each_entry_attempt_as_one_executable_step(tmp_path
     assert sum(len(step["bars"]) for step in steps) == meta["bars"] == 3
 
 
+def test_capped_recording_inventory_is_rebuilt_for_uncapped_policy(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from god_help_tradebot import recorded_history as history
+
+    day = rd.trading_days(1)[0]
+    data, root = tmp_path / "data", tmp_path / "research"
+    rd.write_day(data, day, spread=1)
+    strategy = history.regular_session_strategy
+    with monkeypatch.context() as old:
+        old.setattr(history, "COMPACT_VERSION", 4)
+        old.setattr(history, "regular_session_strategy", lambda config: replace(strategy(config), spread_cap_enabled=True))
+        store = history.RecordedStore(root, data)
+        assert store.refresh(rd.after(day).date())["band_eligible_days"] == 0
+    restored = history.RecordedStore(root, data)
+    report = restored.refresh(rd.after(day).date())
+    assert report["compacted_now"] == 1 and report["band_eligible_days"] == 1
+    assert restored.refresh(rd.after(day).date())["compacted_now"] == 0
+
+
 def test_compact_day_drops_bad_lines_instead_of_failing(tmp_path):
     from god_help_tradebot.recorded_history import compact_day, read_compact
 

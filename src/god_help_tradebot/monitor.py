@@ -2405,7 +2405,7 @@ class MonitorLoop:
         The quality bar is deliberately loose so a trade happens on as many days as possible:
         an affordable, tradable quote with some volume and a read in either direction
         qualifies. A weak bullish read is shorted and a weak bearish read is bought. The base
-        floors, the live base spread cap and the buying-power ceiling are hard limits. Learned
+        floors and buying-power ceiling are hard limits; a spread cap applies only if enabled. Learned
         tightening is a preference ladder, never a veto: a pick clearing more tightened rungs
         wins, but a base-eligible pick still trades when nothing better is on offer. The tape
         is only a tiebreak.
@@ -2421,7 +2421,7 @@ class MonitorLoop:
                 or not self.config.accepts_price(snapshot.price)
                 or not 0 < snapshot.bid <= snapshot.ask
                 or snapshot.volume < FALLBACK_MIN_VOLUME
-                or snapshot.live_quote_available and snapshot.spread_percent > base_cap
+                or snapshot.live_quote_available and not self.config.accepts_spread(snapshot.spread_percent, base_cap)
             ):
                 continue
             tier = self._fallback_tier(snapshot, snapshot.spread_percent if snapshot.live_quote_available else None,
@@ -3173,10 +3173,10 @@ class MonitorLoop:
             summary.events.append(self._fallback_entry_event(snapshot.symbol))
 
     def _entry_spread_cap(self, fallback: bool) -> float | None:
-        """The fallback tier tolerates a far wider spread than the main tier (None = the main cap).
+        """The configured cap when enabled (None = main); uncapped mode still ranks spread quality.
 
         In daily mode learned tightening only ranks fallback picks (see `_loose_fallback`), so the
-        base cap stays the hard limit through submission and limit chases.
+        base cap, when enabled, stays the hard limit through submission and limit chases.
         """
         if not fallback:
             return None
@@ -3208,7 +3208,7 @@ class MonitorLoop:
             summary.events.append(LoopEvent("entry_price_rejected", symbol, "live bid, ask or last outside entry price band"))
             return False
         spread_pct = (quote.ask - quote.bid) * 200 / (quote.bid + quote.ask)
-        if spread_pct > (self.config.max_spread_percent if max_spread is None else max_spread):
+        if not self.config.accepts_spread(spread_pct, max_spread):
             summary.events.append(
                 LoopEvent("spread_rejected", symbol, f"live spread {spread_pct:.2f}% too wide at entry")
             )

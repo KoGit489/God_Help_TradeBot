@@ -62,13 +62,13 @@ def observed_quote(row: Row, when: datetime) -> Quote | None:
 
 
 def entry_book_symbols(snapshots: list[Row], quotes: list[Row], when: datetime, config: BotConfig) -> set[str]:
-    """Coverage only, not a selection screen: observed, in-band books within the widest permitted spread."""
+    """Coverage only: observed, in-band books satisfying the current spread policy."""
     session = get_trading_session(when.astimezone(EASTERN).date())
     if session is None or not session.market_open <= when < session.exit_time:
         return set()
     candidates = {row["symbol"] for row in snapshots if type(row.get("price")) in (int, float)
                   and config.accepts_price(row["price"])}
-    cap = Decimal(str(max(config.max_spread_percent, config.fallback_max_spread_percent)))
+    cap = max(config.max_spread_percent, config.fallback_max_spread_percent)
     result = set()
     for row in quotes:
         if row.get("symbol") not in candidates:
@@ -76,7 +76,7 @@ def entry_book_symbols(snapshots: list[Row], quotes: list[Row], when: datetime, 
         quote = observed_quote(row, when)
         if (quote is not None and quote.asof is not None and quote.asof >= session.market_open
                 and all(config.accepts_price(float(value)) for value in (quote.bid, quote.ask, quote.last))
-                and (quote.ask - quote.bid) * 200 <= cap * (quote.bid + quote.ask)):
+                and config.accepts_spread((quote.ask - quote.bid) * 200 / (quote.bid + quote.ask), cap)):
             result.add(quote.symbol)
     return result
 

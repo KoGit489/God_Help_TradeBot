@@ -27,7 +27,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "regular-band-trailing-gainer-execution-v19"
+EXECUTION_RULES = "regular-band-trailing-uncapped-spread-v20"
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
                    "rejected_stress", "rejected_shadow", "promotion_unapplied")
 # Every promotion must survive each scenario, including thin books while entries are open.
@@ -105,7 +105,9 @@ def compatible_parameters(config: BotConfig, parameters: Any) -> bool:
 def entry_policy(config: BotConfig) -> dict[str, Any]:
     from .topmovers import MOVER_RANK_RULES
     return {"strategy_epoch": STRATEGY_EPOCH, "min_price": config.min_symbol_price, "max_price": config.max_symbol_price,
-            "max_spread_percent": config.max_spread_percent, "fallback_max_spread_percent": config.fallback_max_spread_percent,
+            "spread_cap_enabled": config.spread_cap_enabled,
+            "max_spread_percent": config.max_spread_percent if config.spread_cap_enabled else None,
+            "fallback_max_spread_percent": config.fallback_max_spread_percent if config.spread_cap_enabled else None,
             "mover_rank_rules": MOVER_RANK_RULES, "affordability": "simulated buying power including market-order headroom"}
 
 

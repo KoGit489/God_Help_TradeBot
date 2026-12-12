@@ -35,7 +35,7 @@ promise that the full order will fill at the displayed price.
 ## Regular-session strategy: 09:00 scan, main tier, fallback tier
 
 The installed sandbox command, CLI replay and research worker use this strategy
-(ledger epoch `regular-band-trailing-v2`). Direct library callers can still select legacy bracket mode.
+(ledger epoch `regular-band-trailing-v3`). Direct library callers can still select legacy bracket mode.
 
 ### Current exit policy: 10% stop, 0.5% trail from 10:00 ET, closing-minute market exit
 
@@ -45,8 +45,12 @@ kept only as the record of the archived `regular-peak-v3` policy (still used for
 replays and tests); none of it runs in the installed bot.
 
 - **Entries and exits are CORE MARKET orders.** Main and fallback require an affordable
-  $1-$20 stock, an in-band last, bid and ask, and a spread no wider than 5% of midpoint.
-  Main reviews can tighten that cap to 4%. Main momentum accepts outsized gainers only
+  $1-$20 stock and a valid in-band last, bid and ask. **Neither tier has a hard spread cap**,
+  including the final fresh quote check before submission. Reviews cannot restore a cap.
+  Spread still influences ranking, but its score saturates at 5% of midpoint; selecting
+  a strong read (or a weak inverse fallback) does not guarantee a cheap fill. Very wide
+  books can trigger an immediate stop and MARKET fills can slip beyond the quote.
+  Main momentum accepts outsized gainers only
   with continued strength above the open and in the upper quarter of the range, subject
   to the usual volume and confirmation checks. The entry itself is a
   market order sized with headroom for a fill above the quote. Market orders are CORE-only.
@@ -78,8 +82,8 @@ replays and tests); none of it runs in the installed bot.
 - **Logs.** Startup: `[regular_session_mode] ... CORE MARKET entries ... if the trail is not
   hit, a closing-minute MARKET exit (15:59 ET); no peak exit, no overnight carry ...`,
   `[fallback_policy] ... closing-minute market exit ... market_only=True ...`,
-  `[entry_universe] $1-$20 inclusive; base spread cap main=5% fallback=5%`,
-  `[daily_reviews_ready] strategy=regular-band-trailing-v2` and
+  `[entry_universe] $1-$20 inclusive; spread cap=disabled (both tiers)`,
+  `[daily_reviews_ready] strategy=regular-band-trailing-v3` and
   `[trailing_stop_ready] ten-am-trail-close-market-v2; activation=10:00 America/New_York;
   trail=0.5%`. Trading: `trailing_stop_armed`, `trailing_stop_confirmed`,
   `trailing_stop_exit`, `eod_flatten`. The three review logs are `win_rate.log`, `top_mover.log` and
@@ -95,6 +99,14 @@ replays and tests); none of it runs in the installed bot.
   rate (`exit_metric=before_entry_session_close`). The Strategy Lab is a fixed-policy audit
   (`lab_trailing ... same-session exits=...`, `[lab_decision] ... no peak-settings
   promotion`): it measures the policy and its stress scenarios and never publishes parameters.
+  Both use the uncapped entry policy, count valid wide books as eligible evidence, and
+  fill on the appropriate bid/ask side with modeled slippage and fees, including under
+  the wider-spread stress scenarios. Missing depth is never fabricated. Reports expose
+  `spread_cap_enabled=false` and null effective numeric caps, not a misleading 5% limit.
+  The new epoch and execution fingerprint invalidate capped-policy caches, pending
+  promotions and review batches while retaining raw recordings and actual trade history.
+  Promotion still requires the existing training, fold, holdout, stress and prospective
+  shadow gates; removing a cap is not evidence that the policy is profitable.
 
 ### Selection inputs: matched volume and market-relative strength
 
@@ -1354,7 +1366,7 @@ rotations to the release backup's `logs/` directory
 while the service is stopped; `research/worker.log` is archived too. The epoch
 comparison is read from the new release's source before the service is stopped. Use
 `TRADEBOT_ARCHIVE_LOGS=1` to force a fresh operational log set or `=0` to retain
-the current files. The `regular-band-trailing-v2` deploy changes the epoch, so the default
+the current files. The `regular-band-trailing-v3` deploy changes the epoch, so the default
 archives the previous epoch's logs and the new logs start clean. The bot exits any open
 position at market in the closing minute, but a position can still be open after an outage,
 so check the sandbox for positions before
@@ -1467,11 +1479,12 @@ five fallback trades, the number of winners, batch and cumulative fallback
 P&L through that batch, and the current tightening level. A 4/5 batch can
 still lose money, so check both figures.
 
-A score below 4/5 raises the fallback screening level by one, up to four.
-Each level adds 0.25 to the fallback relative-volume minimum and reduces the
-snapshot spread cap by 0.5 percentage points. Good batches retain the current
-level. This review changes only fallback screening and does not itself pause
-entries. Fallback trades still count toward the separate all-trades review.
+A score below 4/5 raises the fallback quality-preference level by one, up to four.
+In the installed strategy, volume, relative volume and spread thresholds only
+rank fallback picks; they never impose a spread veto. Both entry tiers remain
+uncapped after a loss or restart. Good batches retain the current level. Legacy
+library modes may still enforce their configured caps. This review does not
+itself pause entries. Fallback trades still count toward the separate all-trades review.
 History and tightening survive restarts and upgrades as long as the account's
 `equity_performance.json` is retained and backed up. These tighter filters are
 a heuristic, not evidence that future trades will be more accurate.
@@ -1630,7 +1643,7 @@ Live order submission remains disabled.
 
 ### Preactivation review
 
-- The strategy requires affordable $1-$20 entries and up to a 5% base spread.
+- The strategy requires affordable $1-$20 entries with no hard spread cap on either tier.
   Low-priced stocks can gap or have very little executable depth. The strategy retains pre-pop
   tie priority, a momentum chase cap except for volume-backed continuation, normal confirmation gates,
   and opposite-direction weakest-score fallback when main finds nothing from the open.

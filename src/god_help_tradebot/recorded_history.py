@@ -33,7 +33,7 @@ from .peakstudies import STUDY_RULES, clean_peak_input
 from .schedule import EASTERN, get_trading_session, order_window_open
 from .selection_signals import validate
 
-COMPACT_VERSION = 4
+COMPACT_VERSION = 5
 CAPTURE_BEFORE_OPEN = timedelta(minutes=60)
 CAPTURE_AFTER_CLOSE = timedelta(minutes=5)
 MAX_LINE_BYTES = 4 * 1024 * 1024

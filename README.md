@@ -4,7 +4,7 @@ Private workspace for a Webull trading bot; test and validate before live tradin
 
 ## Current status
 
-The sandbox strategy (`regular-band-trailing-v2`) trades at most one ticker per day in the
+The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per day in the
 **regular session** (holidays and early closes come from the exchange calendar).
 
 - **09:00 ET pre-open scan, main tier.** The strongest confirmed read (news, patterns,
@@ -12,7 +12,7 @@ The sandbox strategy (`regular-band-trailing-v2`) trades at most one ticker per 
   the account's available buying power in whole shares (never a ticker it cannot
   afford), with headroom for a market fill above the quote. No order is sent premarket.
   From the 09:30 open entries are **CORE MARKET orders**, still gated by a current
-  two-sided book and the tier's spread limit. Positions above 199,999 shares are entered
+  valid two-sided book, with **no hard spread cap**. Positions above 199,999 shares are entered
   and protected in several chunks, each with a distinct share count, because Webull rejects
   a second working order with identical details.
 - **Fallback tier.** At the open the bot refreshes discovery instead of recycling the
@@ -56,15 +56,17 @@ The sandbox strategy (`regular-band-trailing-v2`) trades at most one ticker per 
   with $12 available, for example, the ask must be at most $11.76 for one whole share
   after 2% market-order headroom. It tries the best eligible affordable pick rather than
   the cheapest ticker; it never dips below $1 to force a trade. A market fill can slip
-  outside the quoted band. Neither this rule nor the spread cap blocks protective exits.
+  outside the quoted band. The price band never blocks protective exits.
 - **Main targets continuing gainers, not just large overnight gaps.** Unusual volume,
   position in the day's range and existing confirmation still matter. A momentum long
   above the usual gain ceiling (default +20%) can qualify if it is above its observed
   open and in the upper quarter of its range. This continuation gets a bounded +0.05
   ranking preference. Pre-pop, fade, bearish momentum and inverse fallback remain.
-  Both tiers start with a 5% bid-ask spread ceiling (percent of midpoint); main loss
-  reviews can tighten it to 4%, and tighter books still score better. Crossing a 5%
-  spread can cost more than the entire 0.5% trail distance.
+  **Both tiers have no hard bid-ask spread ceiling.** Reviews cannot restore one.
+  The spread component still rewards tighter books but saturates at 5% of midpoint;
+  it does not distinguish all wider books or guarantee cheap execution. Inverse fallback
+  deliberately chooses weak reads. A wide spread can cost more than the entire 0.5%
+  trail distance or trigger a stop immediately; MARKET orders and stops can slip further.
 - **Two additional selection inputs.** Completed five-minute bars provide
   same-time-of-day relative volume and price strength relative to the mean SPY/QQQ
   return over the same window. Each contributes at most +/-0.05 to ranking. Missing,
@@ -79,9 +81,9 @@ The sandbox strategy (`regular-band-trailing-v2`) trades at most one ticker per 
   archived by the deploy script, not deleted. Startup logs `[trailing_stop_ready]`, and every
   trail step is logged as `trailing_stop_armed` / `trailing_stop_confirmed` (or
   `trailing_stop_exit` when the bot exits itself).
-- **Review epoch (`regular-band-trailing-v2`).** Actual fills and previous reviews are
+- **Review epoch (`regular-band-trailing-v3`).** Actual fills and previous reviews are
   retained, but win-rate, mover-list and Top-3 batches, adaptive levels and execution
-  refinements restart: unfiltered ranks are not evidence about the new universe.
+  refinements restart: capped-policy results are not evidence for the uncapped policy.
   Both tiers' actual wins and losses count even if the market fill slipped outside
   the entry band. The two mover reviews grade main trades against Webull's returned
   gainer/loser rows, filtered by each row's **final board price** before ranking.
@@ -103,7 +105,9 @@ The sandbox strategy (`regular-band-trailing-v2`) trades at most one ticker per 
   `exit_chase_polls` (1, 2 or 4) for the market exits. It replays completed recorded days
   using simulated buying power and observed quotes. The recorded tier validates long
   execution only because it lacks point-in-time short borrow. It needs 10 eligible days
-  and a 58-trade baseline window (20 training, three
+  (including valid wide books, without inventing missing depth), models fills on the
+  appropriate bid/ask side plus slippage and fees, and preserves those costs under stress.
+  It requires a 58-trade baseline window (20 training, three
   folds of 10, 8 holdout), and promotes a setting only if it fills at least as many trades as
   the baseline, beats it on training and is no worse on each validation fold, holdout and stress scenario,
   with a 5 bps effect and a positive day-clustered bootstrap bound, and then wins 8 more

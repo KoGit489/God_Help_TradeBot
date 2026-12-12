@@ -455,8 +455,8 @@ def test_full_allocation_tries_next_eligible_fallback_or_stands_down(tmp_path, p
     broker = PaperBroker(10_000)
     broker.get_buying_power = lambda: broker.cash
     for snap in _two_bullish_survivors():
-        # Only the permitted symbol has a live spread inside the loose fallback's 5% cap.
-        bid, ask = (Decimal("3.99"), Decimal("4.01")) if snap.symbol == permitted else (Decimal("3.60"), Decimal("4.40"))
+        # A wide valid book is eligible; crossed books still block submission.
+        bid, ask = (Decimal("3.60"), Decimal("4.40")) if snap.symbol == permitted else (Decimal("4.40"), Decimal("3.60"))
         broker.last_quotes[snap.symbol] = Quote(snap.symbol, bid, ask, Decimal("4"))
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "sandbox")
     loop = MonitorLoop(
@@ -471,6 +471,26 @@ def test_full_allocation_tries_next_eligible_fallback_or_stands_down(tmp_path, p
         order, = summary.entries
         assert (order.symbol, order.side, order.order_type) == (permitted, OrderSide.SHORT, OrderType.MARKET)
         assert ledger.data["orders"][ledger.key(order)]["fallback"] is True
+
+
+def test_live_and_lab_fallback_allow_wide_spread_without_a_hidden_cap(tmp_path):
+    from dataclasses import replace
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.monitor import LoopSummary
+    from god_help_tradebot.state import EquityPerformanceStore
+    from god_help_tradebot.strategy_lab import rank_fallback
+
+    config = regular_session_strategy(BotConfig())
+    wide = replace(_two_bullish_survivors()[0], bid=1, ask=19)
+    broker = PaperBroker(100)
+    broker.last_quotes[wide.symbol] = Quote(wide.symbol, Decimal("1"), Decimal("19"), Decimal(str(wide.price)))
+    loop = MonitorLoop(broker, config,
+                       performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "test"),
+                       now_provider=_open_now)
+    chosen = loop._loose_fallback([wide], LoopSummary())
+    assert chosen is not None and chosen[0].candidate.snapshot.symbol == wide.symbol
+    assert rank_fallback([wide], config)[0][1].symbol == wide.symbol
+    assert not rank_fallback([wide], replace(config, spread_cap_enabled=True))
 
 
 @pytest.mark.parametrize("trends, expected", [

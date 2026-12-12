@@ -562,8 +562,9 @@ def test_daily_startup_announces_the_regular_session_policy_and_opens_the_review
     assert "[fallback_policy] enabled=True inverse=True starts=0m after the open; 10% initial stop; 0.5% trail from 10:00 ET; closing-minute market exit;" in caplog.text
     # deploy-vps.sh refuses a deploy whose startup log lacks this exact ending.
     assert "scan_until=eligible_pick_or_cutoff; market_only=True; pages_per_poll=3; stop_chunks=distinct" in caplog.text
-    assert "[daily_reviews_ready] strategy=regular-band-trailing-v2 " in caplog.text and "historical_carried=0" in caplog.text
-    assert "[entry_universe] $1-$20 inclusive; base spread cap main=5% fallback=5%" in caplog.text
+    assert "[daily_reviews_ready] strategy=regular-band-trailing-v3 " in caplog.text and "historical_carried=0" in caplog.text
+    assert "[entry_universe] $1-$20 inclusive; spread cap=disabled (both tiers)" in caplog.text
+    assert "floors volume>=50000 spread cap=disabled" in caplog.text
     assert "paused=False" in caplog.text and "[selection_signal_policy] rules=matched-m5-volume-market-strength-v1 " in caplog.text  # also deploy gates
     assert "[trailing_stop_ready] ten-am-trail-close-market-v2;" in caplog.text
     assert "contingency MARKET exit in the closing minute" in caplog.text

@@ -333,10 +333,11 @@ def run_bot(
         logger.info("[selection_signal_policy] rules=%s matched-time M5 volume and SPY/QQQ-relative strength; "
                     "bounded ranking only; missing data is reported; no exit authority", SELECTION_RULES)
         if config.timed_trailing_mode:
-            logger.info("[entry_universe] $%g-$%g inclusive; base spread cap main=%g%% fallback=%g%%; "
+            logger.info("[entry_universe] $%g-$%g inclusive; spread cap=%s; "
                         "rank affordable picks; main favors volume-backed upside continuation",
-                        config.min_symbol_price, config.max_symbol_price, config.max_spread_percent,
-                        config.fallback_max_spread_percent)
+                        config.min_symbol_price, config.max_symbol_price,
+                        f"main={config.max_spread_percent:g}% fallback={config.fallback_max_spread_percent:g}%"
+                        if config.spread_cap_enabled else "disabled (both tiers); ranking is not an execution-cost guarantee")
 
     loop = MonitorLoop(
         broker,
@@ -357,12 +358,14 @@ def run_bot(
     if config.daily_peak_mode:
         daily = performance_store.data["daily_reviews"]
         logger.info("[fallback_policy] enabled=%s inverse=%s starts=%sm after the open; %s; "
-                    "floors volume>=%s spread<=%.1f%% (persistent tightening %s/4 ranks picks, never vetoes); shorts_enabled=%s main_checks_per_poll=%s; "
+                    "floors volume>=%s spread cap=%s (persistent tightening %s/4 ranks picks, never vetoes); shorts_enabled=%s main_checks_per_poll=%s; "
                     "scan_until=eligible_pick_or_cutoff; market_only=%s; pages_per_poll=%s; stop_chunks=distinct",
                     loop.config.allow_fallback, loop.config.paradox_fallback, loop.config.fallback_after_minutes,
                     "10% initial stop; 0.5% trail from 10:00 ET; closing-minute market exit" if config.timed_trailing_mode else
                     "broker-held 10% stop, no target; peak exit or closing-minute LIMIT exit",
-                    FALLBACK_MIN_VOLUME, loop.config.fallback_max_spread_percent, performance_store.fallback_tightening_level,
+                    FALLBACK_MIN_VOLUME,
+                    f"{loop.config.fallback_max_spread_percent:g}%" if loop.config.spread_cap_enabled else "disabled",
+                    performance_store.fallback_tightening_level,
                     loop.allow_shorts, loop.config.max_confirmations_per_cycle, config.timed_trailing_mode, ENTRY_ATTEMPTS_PER_CYCLE)
         movers = performance_store.ensure_top_movers(loop._now())
         win_carried = set(daily["carried_trade_ids"])

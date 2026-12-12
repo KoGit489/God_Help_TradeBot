@@ -552,7 +552,8 @@ def rank_fallback(snapshots: list[MarketSnapshot], config: BotConfig) -> list[tu
     for snapshot in snapshots:
         if (not snapshot.symbol.strip() or snapshot.change_percent == 0 or not config.accepts_price(snapshot.price)
                 or snapshot.volume < FALLBACK_MIN_VOLUME or not 0 < snapshot.bid <= snapshot.ask
-                or snapshot.live_quote_available and snapshot.spread_percent > config.fallback_max_spread_percent):
+                or snapshot.live_quote_available and not config.accepts_spread(
+                    snapshot.spread_percent, config.fallback_max_spread_percent)):
             continue
         bullish = snapshot.change_percent > 0
         score = explosive_score(snapshot, "long" if bullish else "short")

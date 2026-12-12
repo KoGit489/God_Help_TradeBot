@@ -1,13 +1,14 @@
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from math import isfinite
 
 from .peak import THRESHOLD_BOUNDS
 
 # Ledger epoch for the regular-session main + fallback strategy. A ledger carrying any other
 # label is archived and its win-rate reviews restarted once, so those loggers start from a clean slate.
-STRATEGY_EPOCH = "regular-band-trailing-v2"
+STRATEGY_EPOCH = "regular-band-trailing-v3"
 # Labels still found on recorded trades; Top Mover grading treats them like the current epoch.
-EARLIER_EPOCHS = ("regular-v1", "regular-close-v2", "regular-peak-v3", "regular-trailing-v1")
+EARLIER_EPOCHS = ("regular-v1", "regular-close-v2", "regular-peak-v3", "regular-trailing-v1", "regular-band-trailing-v2")
 REGULAR_SCAN_LEAD_MINUTES = 30
 BAND_MIN_PRICE = 1.0
 BAND_MAX_PRICE = 20.0
@@ -108,13 +109,21 @@ class BotConfig:
     scan_lead_minutes: int = REGULAR_SCAN_LEAD_MINUTES
     # Fallback quality gate: deliberately loose so a trade happens every session.
     fallback_max_spread_percent: float = 5.0
+    spread_cap_enabled: bool = True
 
     def accepts_price(self, price: float) -> bool:
         return isfinite(price) and price > 0 and (
             self.account_price_priority or self.min_symbol_price <= price <= self.max_symbol_price
         )
 
+    def accepts_spread(self, spread_percent: float | Decimal, maximum: float | None = None) -> bool:
+        return isfinite(spread_percent) and spread_percent >= 0 and (
+            not self.spread_cap_enabled or spread_percent <= (self.max_spread_percent if maximum is None else maximum)
+        )
+
     def __post_init__(self) -> None:
+        if type(self.spread_cap_enabled) is not bool:
+            raise ValueError("spread_cap_enabled must be a boolean")
         for value in (self.peak_reversal_percent, self.peak_review_tolerance_percent,
                       self.max_limit_slippage_percent):
             if not isfinite(value) or not 0 < value <= 5:
@@ -188,7 +197,7 @@ class BotConfig:
 def regular_session_strategy(config: BotConfig) -> BotConfig:
     """Pin the regular-session contract, even when upgrading an older VPS configuration.
 
-    Main and inverse fallback require affordable $1-$20 entries. Entries
+    Main and inverse fallback require affordable $1-$20 entries without a hard spread cap. Entries
     are CORE market orders. The initial 10% broker stop becomes a fixed 0.5%
     trailing stop at 10:00 Eastern (immediately for later entries). The bot
     tightens a GTC stop-market order. A position the trail has not closed is
@@ -198,7 +207,7 @@ def regular_session_strategy(config: BotConfig) -> BotConfig:
     return replace(config, daily_peak_mode=True, timed_trailing_mode=True,
                    scan_lead_minutes=REGULAR_SCAN_LEAD_MINUTES, fallback_after_minutes=0, account_price_priority=False,
                    min_symbol_price=BAND_MIN_PRICE, max_symbol_price=BAND_MAX_PRICE,
-                   max_spread_percent=5.0, fallback_max_spread_percent=5.0,
+                   max_spread_percent=5.0, fallback_max_spread_percent=5.0, spread_cap_enabled=False,
                    highest_score_priority=True, full_account_allocation=True,
                    allow_shorts=True, allow_fallback=True, paradox_fallback=True, stop_pct=0.10, native_stop_orders=True,
                    trade_review_enabled=True, research_enabled=True, max_trades_per_day=1)

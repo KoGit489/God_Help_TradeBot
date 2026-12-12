@@ -332,7 +332,7 @@ def _close(ledger, number, profit, *, fallback=False, now=None, exit_at=None, sh
     return ledger.finalize({}, exit_at, config or BotConfig(daily_peak_mode=True), 0.5)[0][0]
 
 
-def test_band_loss_reviews_keep_main_spread_in_four_to_five_percent_range(tmp_path):
+def test_loss_reviews_cannot_restore_spread_cap_after_restart(tmp_path):
     from god_help_tradebot.config import regular_session_strategy
 
     config = regular_session_strategy(BotConfig())
@@ -340,9 +340,15 @@ def test_band_loss_reviews_keep_main_spread_in_four_to_five_percent_range(tmp_pa
     store.start_daily_reviews(_open())
     for n in range(1, 16):
         _close(store, n, -1, config=config)
+    assert "max_spread_percent" not in store.data["loss_adaptive"]
+    assert all("max_spread_percent" not in review["changes"] for review in store.data["reviews"])
+    store.data["adaptive"]["max_spread_percent"] = 0.3
+    store.data["loss_adaptive"]["max_spread_percent"] = 0.3
+    store.save()
     restored = EquityPerformanceStore(store.path, "account")
-    assert restored.effective_config(config).max_spread_percent == 4
-    assert restored.effective_config(config).fallback_max_spread_percent == 5
+    effective = restored.effective_config(config)
+    assert effective.accepts_spread(150) and effective.max_spread_percent == config.max_spread_percent
+    assert effective.min_signals_present > config.min_signals_present
 
 
 def test_each_loss_tightens_and_persists_entry_gates_across_days_and_restarts(tmp_path):
@@ -2297,7 +2303,7 @@ def test_the_loader_refuses_a_corrupt_peak_study_and_accepts_an_intact_one(tmp_p
         EquityPerformanceStore(ledger.path, "account")
 
 
-@pytest.mark.parametrize("old_epoch", ["regular-close-v2", "regular-trailing-v1"])
+@pytest.mark.parametrize("old_epoch", ["regular-close-v2", "regular-trailing-v1", "regular-band-trailing-v2"])
 def test_pre_band_ledger_preserves_reserve_but_resets_selection_and_win_reviews(tmp_path, old_epoch):
     from god_help_tradebot.config import STRATEGY_EPOCH
 

@@ -878,6 +878,8 @@ class EquityPerformanceStore:
     }
 
     def _gate_rules(self, config: BotConfig) -> dict[str, tuple[float, float]]:
+        if not config.spread_cap_enabled:
+            return {name: rule for name, rule in self._GATE_RULES.items() if name != "max_spread_percent"}
         if config.timed_trailing_mode:
             return {**self._GATE_RULES, "max_spread_percent": (-0.1, min(4.0, config.max_spread_percent))}
         return self._GATE_RULES
@@ -915,6 +917,8 @@ class EquityPerformanceStore:
                 continue
             current = overrides.get(name, getattr(config, name))
             overrides[name] = min(current, value) if name == "max_spread_percent" else max(current, value)
+        if not config.spread_cap_enabled:
+            overrides.pop("max_spread_percent", None)
         return replace(config, **overrides)
 
     @property

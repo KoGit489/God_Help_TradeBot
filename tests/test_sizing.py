@@ -78,11 +78,13 @@ def test_buying_power_is_refreshed_before_each_candidate_scan(monkeypatch):
 
 
 @pytest.mark.parametrize("bid,ask,last,allowed", [
-    ("9.75", "10.25", "9.75", True), ("9.74", "10.26", "10", False),
+    ("9.75", "10.25", "9.75", True), ("9.74", "10.26", "10", True),
+    ("1", "19", "10", True), ("11", "9", "10", False), ("NaN", "10", "10", False),
     ("19.99", "20.01", "20", False), ("0.99", "1.01", "1", False),
     ("19.98", "20", "20.01", False),
 ])
-def test_final_market_submission_enforces_live_band_and_midpoint_spread(tmp_path, bid, ask, last, allowed):
+@pytest.mark.parametrize("fallback", [False, True])
+def test_uncapped_submission_still_enforces_live_price_band_and_valid_book(tmp_path, bid, ask, last, allowed, fallback):
     from datetime import datetime
     from god_help_tradebot import MonitorLoop, PaperBroker
     from god_help_tradebot.config import regular_session_strategy
@@ -100,11 +102,11 @@ def test_final_market_submission_enforces_live_band_and_midpoint_spread(tmp_path
     summary = LoopSummary()
     if allowed:
         assert loop._submit_execution_order("TEST", OrderSide.BUY, 1, OrderType.MARKET, summary,
-                                            trading_session="CORE", entry=True).quantity == 1
+                                            trading_session="CORE", entry=True, fallback=fallback).quantity == 1
     else:
         with pytest.raises(ValueError, match="quote"):
             loop._submit_execution_order("TEST", OrderSide.BUY, 1, OrderType.MARKET, summary,
-                                         trading_session="CORE", entry=True)
+                                         trading_session="CORE", entry=True, fallback=fallback)
         assert not broker.orders
 
 

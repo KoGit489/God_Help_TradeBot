@@ -56,9 +56,25 @@ def test_band_momentum_rewards_confirmable_continuation_not_just_a_large_gap():
         replace(runner, symbol="NOOPEN", open_price=None),
         replace(runner, symbol="OFFHIGH", day_high=3),
         replace(runner, symbol="THIN", average_volume=runner.volume),
-        replace(runner, symbol="WIDE", ask=2.06),
     ]
     assert [r.snapshot.symbol for r in screen_candidates([*alternatives, runner], config)] == ["RUN"]
+
+
+@pytest.mark.parametrize("screen,change,high", [
+    (screen_candidates, 10, 2.125), (screen_prepop_candidates, 2, 3),
+    (screen_fade_candidates, 30, 3), (screen_loser_candidates, -10, 3),
+])
+def test_installed_screens_allow_wide_spreads_but_still_require_valid_books(screen, change, high):
+    from god_help_tradebot.config import regular_session_strategy
+
+    config = regular_session_strategy(BotConfig(max_spread_percent=0.3))
+    wide = replace(snapshot("WIDE", change, 8, 40), day_high=high)
+    crossed = replace(wide, symbol="CROSSED", bid=wide.ask, ask=wide.bid)
+    missing_bid = replace(wide, symbol="NOBID", bid=0)
+    assert [item.snapshot.symbol for item in screen([wide, crossed, missing_bid], config)] == ["WIDE"]
+    assert not screen([wide], replace(config, spread_cap_enabled=True))
+    tight = replace(wide, bid=1.99, ask=2.01)
+    assert explosive_score(tight) > explosive_score(wide)
 
 
 @pytest.mark.parametrize("direction, prior, continuing_open, reversing_open", [

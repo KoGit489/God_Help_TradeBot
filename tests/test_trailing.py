@@ -297,7 +297,7 @@ def test_corrupt_pending_amend_refuses_restart(tmp_path, pending):
         EquityPerformanceStore(ledger.path, "test-account")
 
 
-def recorded_trail(directory, day, *, end=None):
+def recorded_trail(directory, day, *, end=None, spread=0):
     """Use the production serializer for entry reports and a dense, dated held-price path.
 
     Without `end` the price path ends where the live 0.5% trail exit happened; with `end` a trail that is
@@ -308,7 +308,8 @@ def recorded_trail(directory, day, *, end=None):
     from god_help_tradebot.screen import MarketSnapshot
 
     recorder = SessionRecorder(directory)
-    for step in rd.raw_day_lines(day, path=(), closing=(("09:30:05", 10),)):
+    half = Decimal(str(spread)) / 2
+    for step in rd.raw_day_lines(day, path=(), closing=(("09:30:05", 10),), spread=spread):
         when = datetime.fromisoformat(step["time"])
         for symbol, directions in step.get("confirmations", {}).items():
             for direction, report in directions.items():
@@ -316,17 +317,43 @@ def recorded_trail(directory, day, *, end=None):
         quotes = [Quote(row["symbol"], *[Decimal(str(row[key])) for key in ("bid", "ask", "last", "bid_volume", "ask_volume")],
                         asof=datetime.fromisoformat(row["asof"]) if row["asof"] else None)
                   for row in step.get("quotes", [])]
-        recorder.record_step(when, [MarketSnapshot(**row) for row in step.get("snapshots", [])], quotes)
+        snapshots = [MarketSnapshot(**{**row, "bid": row["price"] - spread / 2,
+                                      "ask": row["price"] + spread / 2}) for row in step.get("snapshots", [])]
+        recorder.record_step(when, snapshots, quotes)
     when = rd.at(day, "09:30:10")
     stop = rd.at(day, end or "10:00:00")
     while when < stop:
         price = Decimal("11" if when.hour >= 10 else "10")
-        recorder.record_step(when, [], [Quote("TEST", price, price, price, Decimal("100000"), Decimal("100000"), asof=when)])
+        recorder.record_step(when, [], [Quote("TEST", price - half, price + half, price, Decimal("100000"), Decimal("100000"), asof=when)])
         when += timedelta(seconds=30)
     if end is None:
         for clock, price in (("10:00:00", "11"), ("10:00:05", "12"), ("10:00:10", "11.9"), ("10:00:15", "11.9")):
             when, value = rd.at(day, clock), Decimal(price)
-            recorder.record_step(when, [], [Quote("TEST", value, value, value, Decimal("100000"), Decimal("100000"), asof=when)])
+            recorder.record_step(when, [], [Quote("TEST", value - half, value + half, value, Decimal("100000"), Decimal("100000"), asof=when)])
+
+
+def test_wide_recorded_books_are_eligible_and_replay_charges_spread_and_slippage(tmp_path):
+    from datetime import date
+    from god_help_tradebot.backtest import ExecutionStress
+    from god_help_tradebot.research import ResearchPipeline
+
+    day = date(2026, 12, 9)
+    config = regular_session_strategy(BotConfig())
+    results = []
+    for name, spread, stress in (("tight", 0, ExecutionStress()),
+                                ("wide", 1, ExecutionStress()),
+                                ("slippage", 1, ExecutionStress(slippage_bps=50))):
+        data = tmp_path / name / "data"
+        recorded_trail(data, day, spread=spread)
+        pipeline = ResearchPipeline(tmp_path / name / "research", data)
+        pipeline.initialize(config)
+        report = pipeline.run(datetime(2026, 12, 10, 8, tzinfo=EASTERN))
+        assert report["recorded"]["eligible_days"] == 1 and report["status"] == "blocked_data"
+        result = pipeline.replay_window([day.isoformat()], config, stress)
+        assert result["trades"] == 1 and result["on_time_exit_rate"] == 1
+        assert not any(result[key] for key in ("errors", "missing_signals", "open_exposure", "trailing_quote_gaps"))
+        results.append(result["net_pnl"])
+    assert results[0] > results[1] > results[2]
 
 
 def test_real_recording_replays_market_trail_and_lab_stresses_without_peak_data(tmp_path):
@@ -351,11 +378,13 @@ def test_real_recording_replays_market_trail_and_lab_stresses_without_peak_data(
     assert "peak_inputs" not in (data / f"{day.isoformat()}.jsonl").read_text()
     stale = {"strategy_epoch": "regular-trailing-v1", "rules": "ten-am-trail-close-market-v2", "status": "measured"}
     write_json(root / "strategy-lab.json", stale)
-    report = run_strategy_lab(root, replace(config, account_price_priority=True, max_spread_percent=1),
+    report = run_strategy_lab(root, replace(config, account_price_priority=True, max_spread_percent=1, spread_cap_enabled=True),
                               data_dir=data, now=datetime(2026, 12, 10, 8, tzinfo=EASTERN))
     assert read_json(root / "reports" / "strategy-lab-before-trailing.json") == stale
     assert (report["entry_policy"]["min_price"], report["entry_policy"]["max_price"],
-            report["entry_policy"]["max_spread_percent"]) == (1, 20, 5)
+            report["entry_policy"]["max_spread_percent"]) == (1, 20, None)
+    assert report["entry_policy"]["spread_cap_enabled"] is False
+    assert report["entry_policy"]["fallback_max_spread_percent"] is None
     assert report["status"] == "measured" and len(report["stress"]) == len(STRESS_SCENARIOS)
     assert report["published"] == {} and read_json(root / "lab-findings.json")["parameters"] == {}
     assert report["work"] == {"replays": 1 + len(STRESS_SCENARIOS), "cache_hits": 0, "skipped": 0}
