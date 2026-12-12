@@ -349,35 +349,18 @@ class EquityPerformanceStore:
         return order.client_order_id or str(order.order_id)
 
     def start_daily_reviews(self, now: datetime) -> None:
-        """Archive obsolete reviews once, retaining the verified historical HIHO result by reference.
-
-        A ledger from the previous epoch keeps its Top Mover reviews (they grade the picks, which exits do not
-        change), its HIHO carry and its profit reserve; the win-rate reviews, the gates they tightened and the
-        execution refinement restart, because the exit policy they measured is gone.
-        """
+        """Start new review batches: neither wins nor ranks from the unbounded universe are band evidence."""
         previous = self.data["daily_reviews"]
         if previous is not None and previous.get("strategy") == STRATEGY_EPOCH:
             return
-        old_movers = self.data["top_movers"]
-        keep_movers = (previous is not None and previous.get("strategy") in EARLIER_EPOCHS[1:]
-                       and old_movers is not None)
-        carried = []
-        if previous is not None and previous.get("strategy") == "regular-v1" and old_movers is not None:
-            for trade in reversed(_epoch_trades(self.data["trades"], previous)):
-                result = old_movers["results"].get(trade["trade_id"], {})
-                if (trade["symbol"] == "HIHO" and self._is_main_trade(trade) and trade["outcome"] == "win"
-                        and result.get("status") == "graded" and result.get("best_rank") == 22
-                        and result.get("on_list") is True and result.get("top3") is False):
-                    carried = [trade["trade_id"]]
-                    break
         self.data["review_archives"].append({
             "archived_at": now.isoformat(), "reviews": self.data["reviews"],
             "fallback_reviews": self.data["fallback_reviews"], "adaptive": self.data["adaptive"],
             "loss_adaptive": self.data["loss_adaptive"],
             "loss_refinement_history": self.data["loss_refinement_history"],
             "take_profit_sessions": self.data["take_profit_sessions"],
-            "daily_reviews": previous, "top_movers": None if keep_movers else self.data["top_movers"],
-            "top_movers_retained": keep_movers,
+            "daily_reviews": previous, "top_movers": self.data["top_movers"],
+            "top_movers_retained": False,
             "profit_reserve_usd": self.data["profit_reserve_usd"],
             "execution_refinement": self.data["execution_refinements"]["active"],
             "paused": self.data["paused"], "pause_reason": self.data.get("pause_reason"),
@@ -385,29 +368,19 @@ class EquityPerformanceStore:
         self.data["daily_reviews"] = {
             "strategy": STRATEGY_EPOCH,
             "started_at": now.isoformat(), "trade_offset": len(self.data["trades"]),
-            "carried_trade_ids": carried,
+            "carried_trade_ids": [],
             # Peak study: one graded result per trade, and one review list per tier. Each review stores the
             # tier's peak sensitivity after it, so the adaptation survives restarts and resets only with the epoch.
             "main": [], "fallback": [], "peak_results": {},
         }
-        if carried:
-            self.data["daily_reviews"]["carry_note"] = (
-                "Historical actual HIHO win and #22 list hit / Top-3 miss; not a replay of the new strategy.")
         self.data["reviews"] = []
         self.data["fallback_reviews"] = []
         self.data["adaptive"] = {}
         # Gate tightening learned under another strategy does not describe this one.
         self.data["loss_adaptive"] = {}
         self.data["loss_refinement_history"] = []
-        if not keep_movers:
-            self.data["top_movers"] = None
-            if carried:
-                self.data["top_movers"] = {
-                    "started_at": now.isoformat(), "trade_offset": len(self.data["trades"]),
-                    "carried_trade_ids": carried,
-                    "results": {key: dict(old_movers["results"][key]) for key in carried},
-                    "list": [], "top3": [], "research_floor": {"list": 0, "top3": 0}, "floor_history": [],
-                }
+        self.data["top_movers"] = None
+        if previous is None or previous.get("strategy") not in EARLIER_EPOCHS[1:]:
             self.data["profit_reserve_usd"] = "0.00"
         self.data["execution_refinements"]["active"] = None
         self.data["take_profit_sessions"] = {}
@@ -419,7 +392,16 @@ class EquityPerformanceStore:
 
     def review_trades(self) -> list[dict[str, Any]]:
         daily = self.data["daily_reviews"]
-        return _epoch_trades(self.data["trades"], daily) if daily is not None else self.data["trades"]
+        if daily is None:
+            return self.data["trades"]
+        return [trade for trade in _epoch_trades(self.data["trades"], daily) if self.win_review_eligible(trade)]
+
+    def win_review_eligible(self, trade: dict[str, Any]) -> bool:
+        """All actual outcomes from the band entry policy count, including adverse market fills."""
+        daily = self.data["daily_reviews"]
+        if daily is None or daily.get("strategy") != STRATEGY_EPOCH:
+            return True
+        return trade.get("strategy") == STRATEGY_EPOCH  # an older position can close after migration
 
     @property
     def recovery_ids(self) -> frozenset[str]:
@@ -538,7 +520,7 @@ class EquityPerformanceStore:
                       "outcome": "win" if pnl > 0 else "loss" if pnl < 0 else "flat"}
             self.data["trades"].append(record)
             # Each tier's losses teach only its own entry gates.
-            if pnl < 0 and (self.data["daily_reviews"] is None or trade.get("fallback") is not True):
+            if pnl < 0 and self.win_review_eligible(record) and (self.data["daily_reviews"] is None or trade.get("fallback") is not True):
                 record["loss_refinement"] = self._refine_after_loss(record, now, config, min_confirmation)
             completed.append(record)
             del self.data["active"][symbol]
@@ -565,7 +547,7 @@ class EquityPerformanceStore:
             # Each tier answers for its own losses: main losses tighten the main gates, fallback losses
             # raise the fallback floors (see fallback_tightening_level).
             if wins < 4 and (not daily or any(trade["outcome"] != "win" for trade in main)):
-                for name, (step, limit) in self._GATE_RULES.items():
+                for name, (step, limit) in self._gate_rules(config).items():
                     current = self.data["adaptive"].get(name, min_confirmation if name == "min_confirmation_score" else getattr(config, name))
                     updated = min(current + step, limit) if step > 0 else max(current + step, limit)
                     if (step > 0 and updated > current) or (step < 0 and updated < current):
@@ -582,6 +564,8 @@ class EquityPerformanceStore:
             if daily:
                 review["realized_pnl_usd"] = str(sum((Decimal(trade["realized_pnl_usd"]) for trade in window), Decimal("0.00")))
                 review["cumulative_pnl_usd"] = str(sum((Decimal(trade["realized_pnl_usd"]) for trade in eligible[:start + 5]), Decimal("0.00")))
+                if self.data["daily_reviews"].get("strategy") == STRATEGY_EPOCH:
+                    review["price_basis"] = "entry_quote; all realized fills included"
                 review.update({
                     "main_trades": len(main), "main_wins": sum(trade["outcome"] == "win" for trade in main),
                     "fallback_trades": len(fallback), "fallback_wins": sum(trade["outcome"] == "win" for trade in fallback),
@@ -592,10 +576,8 @@ class EquityPerformanceStore:
             if daily:
                 review["fallback_level"] = self.fallback_tightening_level
             start += 5
-            self.data["reviewed_count"] = (
-                self.data["daily_reviews"]["trade_offset"] + start
-                - len(self.data["daily_reviews"].get("carried_trade_ids", [])) if daily else start
-            )
+            # Keep the ledger cursor on the actual last reviewed trade even when some fills were ineligible.
+            self.data["reviewed_count"] = self.data["trades"].index(window[-1]) + 1 if daily else start
             reviews.append(review)
         if completed and not daily:
             reviews.extend(self._review_fallback(now))
@@ -780,7 +762,8 @@ class EquityPerformanceStore:
         section = self.data.get("top_movers")
         if section is None:
             return []
-        return [trade for trade in _epoch_trades(self.data["trades"], section) if self._is_main_trade(trade)]
+        return [trade for trade in _epoch_trades(self.data["trades"], section)
+                if self._is_main_trade(trade) and self.win_review_eligible(trade)]
 
     def top_mover_pending(self) -> list[dict[str, Any]]:
         section = self.data.get("top_movers")
@@ -789,18 +772,22 @@ class EquityPerformanceStore:
         return [trade for trade in self.top_mover_trades() if trade["trade_id"] not in section["results"]]
 
     def top_mover_level(self, kind: str) -> int:
-        """Persistent tightening level 0-4: missed 4/5 reviews, never below the research floor."""
+        """Only actual missed 4/5 reviews tighten band-era selection; legacy floors remain auditable."""
         from .topmovers import review_level
 
         section = self.data.get("top_movers")
         if section is None:
             return 0
-        return max(review_level(section[kind]), section["research_floor"][kind])
+        level = review_level(section[kind])
+        return level if self._band_mover_reviews() else max(level, section["research_floor"][kind])
+
+    def _band_mover_reviews(self) -> bool:
+        return (self.data["daily_reviews"] or {}).get("strategy") == STRATEGY_EPOCH
 
     def record_top_mover(self, trade: dict[str, Any], result: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
         """Store one trade's list placement (or unavailability) and run any due 5-trade reviews."""
         section = self.data["top_movers"]
-        if trade["trade_id"] in section["results"] or not self._is_main_trade(trade):
+        if trade["trade_id"] in section["results"] or not self._is_main_trade(trade) or not self.win_review_eligible(trade):
             return []
         from .topmovers import trade_day
 
@@ -848,9 +835,11 @@ class EquityPerformanceStore:
         return reviews
 
     def raise_top_mover_floor(self, kind: str, level: int, now: datetime, source: str) -> bool:
-        """Research can only raise (never lower) a persistent minimum level."""
+        """Legacy floor setter; no independently validated floor authority exists for the band epoch."""
         from .topmovers import MAX_LEVEL
 
+        if self._band_mover_reviews():
+            return False
         section = self.ensure_top_movers(now)
         level = max(0, min(MAX_LEVEL, int(level)))
         if level <= section["research_floor"][kind]:
@@ -888,6 +877,11 @@ class EquityPerformanceStore:
         "max_spread_percent": (-0.1, 0.3), "min_confirmation_score": (0.03, 0.90),
     }
 
+    def _gate_rules(self, config: BotConfig) -> dict[str, tuple[float, float]]:
+        if config.timed_trailing_mode:
+            return {**self._GATE_RULES, "max_spread_percent": (-0.1, min(4.0, config.max_spread_percent))}
+        return self._GATE_RULES
+
     def _refine_after_loss(self, trade: dict[str, Any], now: datetime, config: BotConfig,
                            min_confirmation: float) -> dict[str, Any]:
         """Tighten entry gates one bounded step after every losing main trade; survives restarts.
@@ -897,7 +891,7 @@ class EquityPerformanceStore:
         """
         gates = self.data["loss_adaptive"]
         changes = {}
-        for name, (step, limit) in self._GATE_RULES.items():
+        for name, (step, limit) in self._gate_rules(config).items():
             current = gates.get(name, min_confirmation if name == "min_confirmation_score" else getattr(config, name))
             updated = min(current + step, limit) if step > 0 else max(current + step, limit)
             if updated != current:

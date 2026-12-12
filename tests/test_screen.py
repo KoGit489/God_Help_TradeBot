@@ -46,6 +46,21 @@ def test_screen_rejects_overextended_move() -> None:
     assert ranked == []
 
 
+def test_band_momentum_rewards_confirmable_continuation_not_just_a_large_gap():
+    from god_help_tradebot.config import regular_session_strategy
+
+    config = regular_session_strategy(BotConfig())
+    runner = replace(snapshot("RUN", 55, 8, 5), previous_close=1.29, open_price=1.75)
+    alternatives = [
+        replace(runner, symbol="GAP", open_price=2.05),
+        replace(runner, symbol="NOOPEN", open_price=None),
+        replace(runner, symbol="OFFHIGH", day_high=3),
+        replace(runner, symbol="THIN", average_volume=runner.volume),
+        replace(runner, symbol="WIDE", ask=2.06),
+    ]
+    assert [r.snapshot.symbol for r in screen_candidates([*alternatives, runner], config)] == ["RUN"]
+
+
 @pytest.mark.parametrize("direction, prior, continuing_open, reversing_open", [
     ("long", 1.8, 1.81, 2.10), ("short", 2.2, 2.19, 1.9),
 ])

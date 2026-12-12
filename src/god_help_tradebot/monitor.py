@@ -1749,18 +1749,20 @@ class MonitorLoop:
             if lists is None:
                 if not capture_closed(day, now):
                     continue
-                reviews = store.record_top_mover(trade, {"status": "unavailable", "best_rank": None}, now)
-                summary.events.append(LoopEvent("top_mover_unavailable", trade["symbol"],
-                                                f"{day.isoformat()} final lists were never archived; excluded from the 4/5 reviews"))
+                result = {"status": "unavailable", "best_rank": None, "reason": "final lists were never archived"}
             else:
                 result = grade_trade(trade, lists)
-                reviews = store.record_top_mover(trade, result, now)
+            reviews = store.record_top_mover(trade, result, now)
+            if result["status"] == "unavailable":
+                summary.events.append(LoopEvent("top_mover_unavailable", trade["symbol"],
+                                                f"{day.isoformat()} {result['reason']}; excluded from the 4/5 reviews"))
+            else:
                 side = "Top Gainer" if result["side"] == "gainers" else "Top Loser"
                 where = f"#{result['best_rank']} on {result['best_list']}" if result["on_list"] else "not listed"
                 summary.events.append(LoopEvent("top_mover_result", trade["symbol"],
-                                                f"{trade['direction']} {day.isoformat()}: {side} list {'hit' if result['on_list'] else 'miss'} ({where})"))
+                                                f"{trade['direction']} {day.isoformat()}: $1-$20 {side} list {'hit' if result['on_list'] else 'miss'} ({where})"))
                 summary.events.append(LoopEvent("top3_mover_result", trade["symbol"],
-                                                f"{trade['direction']} {day.isoformat()}: {side} top {TOP_RANK} {'hit' if result['top3'] else 'miss'} ({where})"))
+                                                f"{trade['direction']} {day.isoformat()}: $1-$20 {side} top {TOP_RANK} {'hit' if result['top3'] else 'miss'} ({where})"))
             for review in reviews:
                 kind = "top_mover" if review["kind"] == "list" else "top3_mover"
                 listed = "finished on their Top Gainer/Loser list" if review["kind"] == "list" else f"finished top {TOP_RANK} on their list"
@@ -1975,7 +1977,7 @@ class MonitorLoop:
             self._enter(chosen, summary)
             if len(summary.entries) > entries:
                 return
-            if any(e.kind in {"spread_rejected", "quote_rejected", "entry_quote_wait", "sizing_blocked"}
+            if any(e.kind in {"spread_rejected", "quote_rejected", "entry_price_rejected", "entry_quote_wait", "sizing_blocked"}
                    for e in summary.events[events:]):
                 skipped.add(chosen[0].candidate.snapshot.symbol)
             elif len(self._entry_blocked) == blocked:
@@ -3201,6 +3203,10 @@ class MonitorLoop:
                 summary.events.append(LoopEvent("quote_rejected", symbol, "waiting for a regular-session execution quote"))
                 return False
         self._record_quotes([quote])
+        if self.config.timed_trailing_mode and not all(
+                self.config.accepts_price(float(value)) for value in (quote.bid, quote.ask, quote.last)):
+            summary.events.append(LoopEvent("entry_price_rejected", symbol, "live bid, ask or last outside entry price band"))
+            return False
         spread_pct = (quote.ask - quote.bid) * 200 / (quote.bid + quote.ask)
         if spread_pct > (self.config.max_spread_percent if max_spread is None else max_spread):
             summary.events.append(

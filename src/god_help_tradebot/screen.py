@@ -33,6 +33,7 @@ class MarketSnapshot:
     selection_history_days: int = 0
     selection_asof: str | None = None
     selection_rules: str | None = None
+    mover_rank_rules: str | None = None
 
     @property
     def gap_percent(self) -> float | None:
@@ -54,7 +55,7 @@ class MarketSnapshot:
     def spread_percent(self) -> float:
         if not self.live_quote_available:
             return float("inf")
-        spread = ((self.ask - self.bid) / self.price) * 100 if self.price else float("inf")
+        spread = 200 * (self.ask - self.bid) / (self.ask + self.bid) if 0 < self.bid <= self.ask else float("inf")
         return round(spread, 4)
 
     @property
@@ -86,17 +87,28 @@ def screen_candidates(
     config: BotConfig,
 ) -> list[RankedCandidate]:
     candidates = [snapshot for snapshot in snapshots if _passes_filters(snapshot, config)]
-    ranked = [RankedCandidate(snapshot, _score(snapshot)) for snapshot in candidates]
+    ranked = []
+    for snapshot in candidates:
+        score = explosive_score(snapshot)
+        if config.timed_trailing_mode and _gainer_continuation(snapshot):
+            score = round(score + 0.05, 4)
+        ranked.append(RankedCandidate(snapshot, score))
     return sorted(ranked, key=lambda candidate: candidate.score, reverse=True)
+
+
+def _gainer_continuation(snapshot: MarketSnapshot) -> bool:
+    """Distinguish a continuing advance from a gap that is already fading."""
+    return (_positive_price(snapshot.open_price) and snapshot.price > snapshot.open_price
+            and 0.75 <= snapshot.range_position <= 1)
 
 
 def _passes_filters(snapshot: MarketSnapshot, config: BotConfig) -> bool:
     return (
         bool(snapshot.symbol.strip())
         and config.accepts_price(snapshot.price)
-        # Coil-not-spike: anything already up more than momentum_max_change_percent
-        # is too late to buy — we want the move BEFORE it happens.
-        and config.min_change_percent <= snapshot.change_percent <= config.momentum_max_change_percent
+        and isfinite(snapshot.change_percent) and config.min_change_percent <= snapshot.change_percent
+        and (snapshot.change_percent <= config.momentum_max_change_percent
+             or config.timed_trailing_mode and _gainer_continuation(snapshot))
         and snapshot.volume >= config.min_average_volume
         and snapshot.relative_volume >= config.min_relative_volume
         and 0 < snapshot.bid <= snapshot.ask
@@ -159,11 +171,6 @@ def selection_bonus(snapshot: MarketSnapshot, direction: str) -> float:
     if strength is not None and isfinite(strength):
         bonus += 0.05 * max(-1, min(1, strength * (-1 if direction == "short" else 1) / 2))
     return bonus
-
-
-def _score(snapshot: MarketSnapshot) -> float:
-    """Momentum ranking = explosive upside potential."""
-    return explosive_score(snapshot, "long")
 
 
 # --- Pre-pop (accumulation) profile ---------------------------------------

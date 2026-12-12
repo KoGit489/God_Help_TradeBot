@@ -87,6 +87,17 @@ PREPOP_MIN_CHANGE = -2.0
 PREPOP_MAX_CHANGE = 4.0
 
 
+def _mover_rows(response: Any, limit: int) -> list[dict[str, Any]]:
+    status = getattr(response, "status_code", 200)
+    if status != 200:
+        raise RuntimeError(f"HTTP Status: {status}; mover screener unavailable")
+    payload = response.json()
+    rows = payload.get("data") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("invalid mover screener rows")
+    return rows[:limit]
+
+
 def fetch_top_gainers(broker: WebullSandboxBroker, limit: int = SCREENER_MAX_ROWS, *, rank_type: str = GAINER_RANK_TYPE) -> list[dict[str, Any]]:
     """Fetch the top gainers list from the broker's data client."""
     response = broker.session.data_client.screener.list_gainers_losers(
@@ -95,11 +106,7 @@ def fetch_top_gainers(broker: WebullSandboxBroker, limit: int = SCREENER_MAX_ROW
         sort_by=GAINER_SORT,
         direction=DESCENDING,
     )
-    payload = response.json()
-    rows = payload.get("data") if isinstance(payload, dict) else payload
-    if not isinstance(rows, list):
-        return []
-    return [row for row in rows[:limit] if isinstance(row, dict)]
+    return _mover_rows(response, limit)
 
 
 def fetch_most_active(broker: WebullSandboxBroker, limit: int = SCREENER_MAX_ROWS, *, rank_type: str = MOST_ACTIVE_RANK_TYPE) -> list[dict[str, Any]]:
@@ -125,11 +132,7 @@ def fetch_top_losers(broker: WebullSandboxBroker, limit: int = SCREENER_MAX_ROWS
         sort_by=GAINER_SORT,
         direction=ASCENDING,
     )
-    payload = response.json()
-    rows = payload.get("data") if isinstance(payload, dict) else payload
-    if not isinstance(rows, list):
-        return []
-    return [row for row in rows[:limit] if isinstance(row, dict)]
+    return _mover_rows(response, limit)
 
 
 def enrich_with_quotes(
@@ -288,7 +291,7 @@ def discover_market_snapshots(
     Top Gainer / Top Loser rank for the top-mover reviews.
     """
     from .schedule import equity_order_session
-    from .topmovers import live_ranks, session_rank_lists
+    from .topmovers import MOVER_RANK_RULES, live_ranks, session_rank_lists
 
     session_lists = session_rank_lists(now) if now is not None else ()
     rank_sources = set(session_lists)
@@ -307,26 +310,39 @@ def discover_market_snapshots(
         sources.sort(key=lambda source: source[1] != "PRE_MARKET")
     seen: dict[str, MarketSnapshot] = {}
     ranked_lists: dict[str, list[dict[str, Any]]] = {}
+    rank_failed = False
     for fetch, rank in sources:
+        rank_source = rank in rank_sources and fetch in (fetch_top_gainers, fetch_top_losers)
         try:
-            rows = fetch(broker, limit=config.screener_list_limit, rank_type=rank)
+            rows = fetch(broker, limit=SCREENER_MAX_ROWS if config.timed_trailing_mode else config.screener_list_limit,
+                         rank_type=rank)
         except Exception as exc:
             if is_rate_limit_error(exc):
                 raise
+            rank_failed |= rank_source
             logging.getLogger("god_help_tradebot").warning(
                 "[scan_source_error] %s %s: %s", fetch.__name__, rank, webull_error_code(exc)
             )
             continue
-        if rank in rank_sources and fetch in (fetch_top_gainers, fetch_top_losers):
+        if rank_source:
             ranked_lists[f"{'gainers' if fetch is fetch_top_gainers else 'losers'}:{rank}"] = rows
+        retained = 0
         for row in rows:
             snapshot = screener_row_to_snapshot(row)
             if snapshot is not None:
+                if config.timed_trailing_mode and (not config.accepts_price(snapshot.price)
+                        or (buying_power is not None and snapshot.price > buying_power)):
+                    continue
                 seen.setdefault(snapshot.symbol, snapshot)
-    if ranked_lists:
+                retained += 1
+                if retained >= config.screener_list_limit:
+                    break
+    if ranked_lists and not rank_failed:
         ranks = live_ranks(ranked_lists)
-        seen = {symbol: replace(snapshot, gainer_rank=ranks["gainers"].get(symbol), loser_rank=ranks["losers"].get(symbol))
-                for symbol, snapshot in seen.items()}
+        if any(ranks.values()):
+            seen = {symbol: replace(snapshot, gainer_rank=ranks["gainers"].get(symbol),
+                                    loser_rank=ranks["losers"].get(symbol), mover_rank_rules=MOVER_RANK_RULES)
+                    for symbol, snapshot in seen.items()}
     eligible = sorted(
         (snapshot for snapshot in seen.values()
          if config.accepts_price(snapshot.price) and (buying_power is None or snapshot.price <= buying_power)),

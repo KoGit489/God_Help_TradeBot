@@ -28,15 +28,17 @@ def test_account_price_priority_preserves_share_cap_and_allows_sub_dollar_prices
 
 
 @pytest.mark.parametrize("build,stop_ratio", [(build_trade_plan, 0.9), (build_short_plan, 1.1)])
-@pytest.mark.parametrize("price", [0.50, 300.0])
-def test_regular_strategy_ignores_saved_price_band_but_keeps_whole_share_sizing(build, stop_ratio, price):
+def test_regular_strategy_pins_inclusive_band_and_keeps_market_headroom(build, stop_ratio):
     from god_help_tradebot.config import regular_session_strategy
 
-    config = regular_session_strategy(BotConfig(min_symbol_price=2, max_symbol_price=5))
-    plan = build(price, price * stop_ratio, config, account_value=1000)
-    assert plan.quantity == int(Decimal("980") / Decimal(str(price)))
-    with pytest.raises(ValueError, match="one share"):
-        build(price, price * stop_ratio, config, account_value=price / 2)
+    config = regular_session_strategy(BotConfig(min_symbol_price=2, max_symbol_price=5, account_price_priority=True))
+    for price in (1, 20):
+        assert build(price, price * stop_ratio, config, account_value=1000).quantity == 980 // price
+        with pytest.raises(ValueError, match="one share"):
+            build(price, price * stop_ratio, config, account_value=price)
+    for price in (0.99, 20.01):
+        with pytest.raises(ValueError, match="price limit"):
+            build(price, price * stop_ratio, config, account_value=1000)
 
 
 @pytest.mark.parametrize("buying_power", [None, Decimal("0"), Decimal("-1"), Decimal("NaN")])
@@ -73,6 +75,37 @@ def test_buying_power_is_refreshed_before_each_candidate_scan(monkeypatch):
     assert "$1,000,000.00" in summary.events[0].detail
     assert "$500.00" in summary.events[1].detail
     assert budgets == [1000000, 500]
+
+
+@pytest.mark.parametrize("bid,ask,last,allowed", [
+    ("9.75", "10.25", "9.75", True), ("9.74", "10.26", "10", False),
+    ("19.99", "20.01", "20", False), ("0.99", "1.01", "1", False),
+    ("19.98", "20", "20.01", False),
+])
+def test_final_market_submission_enforces_live_band_and_midpoint_spread(tmp_path, bid, ask, last, allowed):
+    from datetime import datetime
+    from god_help_tradebot import MonitorLoop, PaperBroker
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.monitor import LoopSummary
+    from god_help_tradebot.paper import OrderSide, OrderType, Quote
+    from god_help_tradebot.schedule import EASTERN
+    from god_help_tradebot.state import EquityPerformanceStore
+
+    broker = PaperBroker(100)
+    broker.get_buying_power = lambda: broker.cash
+    now = datetime(2026, 12, 11, 9, 45, tzinfo=EASTERN)
+    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=lambda: now,
+                       performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "test"))
+    broker.last_quotes["TEST"] = Quote("TEST", Decimal(bid), Decimal(ask), Decimal(last))
+    summary = LoopSummary()
+    if allowed:
+        assert loop._submit_execution_order("TEST", OrderSide.BUY, 1, OrderType.MARKET, summary,
+                                            trading_session="CORE", entry=True).quantity == 1
+    else:
+        with pytest.raises(ValueError, match="quote"):
+            loop._submit_execution_order("TEST", OrderSide.BUY, 1, OrderType.MARKET, summary,
+                                         trading_session="CORE", entry=True)
+        assert not broker.orders
 
 
 def test_pct_mode_deploys_fraction_of_account() -> None:

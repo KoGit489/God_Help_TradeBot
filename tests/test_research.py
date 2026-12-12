@@ -203,6 +203,94 @@ def test_missing_historical_signals_are_not_invented(tmp_path):
     assert result["missing_signals"] > 0
 
 
+def test_current_replay_ranks_continuing_gainers_within_band_spread_and_buying_power(tmp_path):
+    from god_help_tradebot.config import regular_session_strategy as current_strategy
+
+    stale = replace(current_strategy(BotConfig()), min_symbol_price=.01, max_symbol_price=1000,
+                    account_price_priority=True, max_spread_percent=1)
+    steps = sample_day()
+    stocks = [("PENNY", .5, 65, 20), ("ABOVE", 45, 70, 20), ("LARGE", 17, 65, 20),
+              ("RUN", 3, 45, 12), ("WEAK", 3, 3, 3), ("WIDE", 2, 70, 20)]
+    for step in steps:
+        rows, quotes, reports = [], [], {}
+        for symbol, price, change, rvol in stocks:
+            if step.get("snapshots"):
+                rows.append(dict(symbol=symbol, price=price, change_percent=change, volume=100000 * rvol,
+                                 average_volume=100000, bid=price, ask=price, day_low=price * .8, day_high=price,
+                                 open_price=price * .82, previous_close=price / (1 + change / 100)))
+            spread = .06 if symbol == "WIDE" else .04
+            quotes.append({**step["quotes"][0], "symbol": symbol, "bid": price * (1 - spread / 2),
+                           "ask": price * (1 + spread / 2), "last": price})
+            if step.get("confirmations"):
+                reports[symbol] = step["confirmations"]["TEST"]
+        step.update(snapshots=rows, quotes=quotes, confirmations=reports)
+    for cash, pick in ((4.5, "RUN"), (100, "LARGE")):
+        result = _run_research_backtest(steps, stale, tmp_path / pick, starting_cash=cash, recorded=True)
+        assert result["trade_keys"] == [f"{pick}:long:2026-11-24T09:30:00-05:00"]
+        assert result["entry_limits"]["fallback"]["submitted"] == 0
+
+
+def test_replay_does_not_consume_future_rank_inputs_or_reuse_yesterdays_confirmation(tmp_path):
+    from god_help_tradebot.config import regular_session_strategy as current_strategy
+    from god_help_tradebot.selection_signals import SELECTION_RULES
+
+    stale = sample_day()
+    for step in stale:
+        for report in step.get("confirmations", {}).get("TEST", {}).values():
+            report["asof"] = "2026-11-23T12:00:00-05:00"
+    config = current_strategy(BotConfig())
+    old = _run_research_backtest(stale, config, tmp_path / "old", recorded=True)
+    assert old["trades"] == 0 and old["missing_signals"] > 0
+    assert not acceptable(old, old, 0)
+    stale[0]["snapshots"][0].update(market_relative_strength=10, selection_rules=SELECTION_RULES,
+                                    selection_asof="2026-11-24T14:00:00-05:00")
+    with pytest.raises(ValueError, match="completed decision window"):
+        _run_research_backtest(stale, config, tmp_path / "future", recorded=True)
+
+
+def test_unobserved_book_for_stronger_read_is_not_clean_selection_evidence(tmp_path):
+    from god_help_tradebot.config import regular_session_strategy as current_strategy
+
+    day = DAYS[0]
+    lines = rd.raw_day_lines(day)
+    for line in lines:
+        if line.get("snapshots"):
+            candidate = {**line["snapshots"][0], "symbol": "LEADER", "volume": 2_000_000,
+                         "open_price": 8, "day_high": 10, "change_percent": 45}
+            line["snapshots"].append(candidate)
+    pipeline = ResearchPipeline(tmp_path / "research", tmp_path / "data")
+    rd.write_lines(tmp_path / "data", day, lines)
+    pipeline.store.refresh(rd.after(day).date())
+    result = pipeline.replay_window([day.isoformat()], current_strategy(BotConfig()))
+    assert result["entry_quote_gaps"] > 0
+    assert not acceptable(result, {**result, "net_pnl": result["net_pnl"] + 10}, 0)
+
+
+def test_only_band_books_count_for_current_research_readiness_and_depth_is_never_fabricated(tmp_path):
+    from god_help_tradebot.config import regular_session_strategy as current_strategy
+    from god_help_tradebot.research import audit_dataset
+
+    config = current_strategy(BotConfig())
+    day = DAYS[0]
+    data = tmp_path / "data"
+    rd.write_day(data, day, price=20, spread=0.1)  # ask is outside, even though last is inside
+    pipeline = ResearchPipeline(tmp_path / "research", data)
+    pipeline.initialize(replace(config, account_price_priority=True, min_symbol_price=.01, max_symbol_price=999,
+                                max_spread_percent=1))
+    result = pipeline.run(rd.after(day))
+    assert result["recorded"]["eligible_days"] == 0
+    assert read_json(pipeline.root / "baseline.json") == asdict(config)
+    step = sample_day()[3]
+    step["quotes"][0].update(bid=9.7, ask=10.3, last=10)
+    step["snapshots"][0].update(price=10, bid=9.7, ask=10.3)
+    bundle = tmp_path / "history"
+    write_json(bundle / "day.json", [step])
+    write_json(bundle / "manifest.json", {"files": ["day.json"]})
+    audit, timeline = audit_dataset(bundle, datetime.fromisoformat(step["time"]), config)
+    assert (audit["trading_days"], audit["executable_quotes"]) == (0, 0)
+    assert timeline[0]["quotes"] == step["quotes"]  # still usable for managing an existing position
+
+
 @pytest.mark.parametrize("fallback", [False, True])
 def test_opening_limit_does_not_fill_on_next_book_outside_its_price(tmp_path, fallback):
     steps = fallback_day(10)[:4] if fallback else sample_day()[:5]
@@ -1848,6 +1936,16 @@ def test_a_failing_forward_shadow_rejects_the_candidate(tmp_path):
     assert result["shadow"]["paired_trades"] == 9 and not (tmp_path / "research" / "promotion.json").exists()
 
 
+def test_backfilling_sessions_before_candidate_freeze_does_not_count_as_forward_shadow(tmp_path):
+    replay = ScriptedReplay()
+    now = rd.at(DAYS[24], "14:00:00")
+    selected = hourly_run(tmp_path, replay, DAYS[:22], now=now)
+    assert selected["status"] == "awaiting_forward_shadow"
+    backfilled = hourly_run(tmp_path, replay, DAYS[:25])
+    assert backfilled["shadow"]["days"] == []
+    assert not (tmp_path / "research" / "promotion.json").exists()
+
+
 def test_a_recent_execution_change_delays_a_promotion_until_the_minimum_interval(tmp_path):
     replay = ScriptedReplay()
     assert hourly_run(tmp_path, replay, DAYS[:22])["status"] == "awaiting_forward_shadow"
@@ -1908,6 +2006,7 @@ TAMPERS = {
     "fractional_poll_count": lambda p: p["parameters"].update(entry_chase_polls=1.5),
     "nothing_changes": lambda p: p.update(parameters=dict(p["previous"])),
     "missing_fold": lambda p: p["evidence"]["walk_forward"].pop(),
+    "repeated_fold": lambda p: p["evidence"]["walk_forward"].__setitem__(1, p["evidence"]["walk_forward"][0]),
     "failed_fold": lambda p: p["evidence"]["walk_forward"][1]["candidate"].update(net_pnl=0.0),
     "failed_holdout": lambda p: p["evidence"]["holdout"]["candidate"].update(net_pnl=-1.0),
     "fewer_fills_on_the_holdout": lambda p: p["evidence"]["holdout"]["candidate"].update(
@@ -1919,6 +2018,7 @@ TAMPERS = {
     "policy_minimum": lambda p: p["policy"]["recorded"]["minimum_trades"].update(holdout=1),
     "forged_day_hash": lambda p: p["evidence"]["audit"]["day_hashes"].update({DAYS[0].isoformat(): "forged"}),
     "shadow_inside_window": lambda p: p["evidence"]["shadow"]["days"].__setitem__(0, p["evidence"]["audit"]["last_day"]),
+    "shadow_before_selection": lambda p: p.update(selected_at=p["promoted_at"]),
     "inflated_pairs": lambda p: p["evidence"]["shadow"].update(paired_trades=p["evidence"]["shadow"]["paired_trades"] + 1),
     "losing_shadow": lambda p: p["evidence"]["shadow"]["candidate"].update(net_pnl=-1.0),
     "history_tier": lambda p: p.update(tier="history"),

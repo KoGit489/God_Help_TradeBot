@@ -6,28 +6,35 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import STRATEGY_EPOCH, BotConfig
-from .research import (LAB_FINDINGS_VERSION, STRESS_SCENARIOS, ResearchPipeline, _archive_report,
+from .research import (LAB_FINDINGS_VERSION, STRESS_SCENARIOS, ResearchPipeline, _archive_report, entry_policy, fixed_fingerprint,
                        _BudgetExceeded, read_json, write_json)
 from .trailing import TRAILING_RULES
+
+BLOCKERS = ("errors", "missing_signals", "entry_quote_gaps", "trailing_quote_gaps", "truncated_trailing_replay", "open_exposure")
 
 
 def run_trailing_lab(root: Path, data: Path, config: BotConfig, moment: datetime,
                      log: Callable, *, budget_seconds: float, starting_cash: float) -> dict[str, Any]:
     pipeline = ResearchPipeline(root, data, budget_seconds=budget_seconds)
+    pipeline.deadline = pipeline.started + budget_seconds
     pipeline.work = {"replays": 0, "cache_hits": 0, "skipped": 0}
     previous = read_json(root / "strategy-lab.json")
-    if previous is not None and previous.get("rules") != TRAILING_RULES:
+    fingerprint = fixed_fingerprint(config)
+    if previous is not None and previous.get("fixed_fingerprint") != fingerprint:
         _archive_report(root, "strategy-lab-before-trailing", previous)
     for filename in ("lab-findings.json", "strategy-lab-state.json"):
         old = read_json(root / filename)
         if old is not None and old.get("strategy_epoch") != STRATEGY_EPOCH:
             _archive_report(root, filename.replace(".json", "") + "-before-trailing", old)
     inventory = pipeline.store.refresh(moment.date(), deadline=pipeline.deadline, clock=pipeline.clock)
+    inventory["any_price_book_days"] = inventory["eligible_days"]
+    inventory["eligible_days"] = inventory["band_eligible_days"]
     days = [item["day"] for item in pipeline.store.days()][-180:]
     report: dict[str, Any] = {
-        "version": 1, "strategy_epoch": STRATEGY_EPOCH, "rules": TRAILING_RULES,
+        "version": 1, "strategy_epoch": STRATEGY_EPOCH, "rules": TRAILING_RULES, "fixed_fingerprint": fingerprint,
         "generated_at": moment.isoformat(), "status": "waiting_for_data", "days": days,
         "inventory": inventory, "published": {}, "starting_cash": starting_cash,
+        "entry_policy": entry_policy(config),
         "exit_policy": ("10% initial stop; 0.5% bot-managed GTC stop-market from 10:00 ET; "
                         "closing-minute market exit if the trail is not hit"),
         "limits": [
@@ -36,23 +43,27 @@ def run_trailing_lab(root: Path, data: Path, config: BotConfig, moment: datetime
             "recorded path ends fills once against the last observed book (with modeled slippage and fees)",
             "bar archives still support entry studies, but cannot establish the path of a 0.5% trailing stop",
             "recorded replay is long-only without historical borrow; no validation of short execution",
+            "only observed decision polls are replayed; no end-of-day winner list or inferred depth; "
+            "the best eligible affordable read is decided by the production monitor using simulated buying power",
             "missing held-price paths and positions still open at the data boundary are unresolved",
             "execution promotions separately require training, three folds, holdout, stresses and prospective shadow",
         ],
     }
     log("lab_start", f"{TRAILING_RULES}; {len(days)} recorded days; fixed policy, no peak studies")
     try:
+        if inventory["pending_compaction"]:
+            raise _BudgetExceeded("compacting recorded days")
         if days:
             base = pipeline.replay_window(days, config, starting_cash=starting_cash)
             report["baseline"] = base
-            blockers = [key for key in ("errors", "missing_signals", "trailing_quote_gaps",
-                                        "truncated_trailing_replay", "open_exposure") if base.get(key)]
+            blockers = [key for key in BLOCKERS if base.get(key)]
             report["blockers"] = blockers
             report["status"] = "incomplete_evidence" if blockers else "measured" if base["trades"] else "waiting_for_trades"
             report["stress"] = []
             for scenario in STRESS_SCENARIOS:
                 result = pipeline.replay_window(days, config, scenario, starting_cash=starting_cash)
-                report["stress"].append({"scenario": asdict(scenario), "result": result})
+                report["stress"].append({"scenario": asdict(scenario), "result": result,
+                                         "blockers": [key for key in BLOCKERS if result.get(key)]})
             log("lab_trailing", f"observed trades={base['trades']}; net_pnl={base['net_pnl']:.2f}; "
                                f"same-session exits={base['on_time_exit_rate']:.0%}; "
                                f"unresolved={','.join(blockers) or 'none'}; no parameters published")

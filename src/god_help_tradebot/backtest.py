@@ -39,7 +39,8 @@ from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Iterator
 
 from .config import BotConfig, regular_session_strategy
-from .execution_evidence import align_observations, executable, fresh, observed_borrow, observed_quote, source_time
+from .execution_evidence import (ENTRY_CHAIN_SECONDS, align_observations, entry_report_known, executable, fresh,
+                                 observed_borrow, observed_quote, source_time)
 from .monitor import LoopSummary, MonitorLoop
 from .paper import OrderSide, OrderStatus, OrderType, PaperOrder, PaperBroker, Position, Quote
 from .peak import PeakBar
@@ -76,6 +77,11 @@ class BacktestResult:
 
 def _snapshot_from(data: dict[str, Any], *, when: datetime | None = None) -> MarketSnapshot:
     from .selection_signals import validate
+    from .topmovers import LIST_LIMIT, MOVER_RANK_RULES
+    ranks_verified = data.get("mover_rank_rules") == MOVER_RANK_RULES
+    if ranks_verified and any(rank is not None and (type(rank) is not int or not 1 <= rank <= LIST_LIMIT)
+                              for rank in (data.get("gainer_rank"), data.get("loser_rank"))):
+        raise ValueError("invalid observed mover rank")
     return validate(MarketSnapshot(
         symbol=str(data["symbol"]),
         price=float(data["price"]),
@@ -95,14 +101,20 @@ def _snapshot_from(data: dict[str, Any], *, when: datetime | None = None) -> Mar
         extended_change_ratio=float(data["extended_change_ratio"]) if data.get("extended_change_ratio") is not None else None,
         extended_volume=float(data["extended_volume"]) if data.get("extended_volume") is not None else None,
         live_quote_available=data.get("live_quote_available", True) is True,
-        gainer_rank=int(data["gainer_rank"]) if data.get("gainer_rank") is not None else None,
-        loser_rank=int(data["loser_rank"]) if data.get("loser_rank") is not None else None,
+        gainer_rank=data.get("gainer_rank") if ranks_verified else None,
+        loser_rank=data.get("loser_rank") if ranks_verified else None,
         same_time_relative_volume=float(data["same_time_relative_volume"]) if data.get("same_time_relative_volume") is not None else None,
         market_relative_strength=float(data["market_relative_strength"]) if data.get("market_relative_strength") is not None else None,
         selection_history_days=int(data.get("selection_history_days", 0)),
         selection_asof=data.get("selection_asof"),
         selection_rules=data.get("selection_rules"),
+        mover_rank_rules=MOVER_RANK_RULES if ranks_verified else None,
     ), when)
+
+
+def research_strategy(config: BotConfig) -> BotConfig:
+    """Keep explicitly requested archived peak studies; always pin current regular trailing runs."""
+    return config if config.daily_peak_mode and not config.timed_trailing_mode else regular_session_strategy(config)
 
 
 def _quote_from(data: dict[str, Any]) -> Quote:
@@ -169,6 +181,8 @@ def merge_observations(steps: Iterable[dict[str, Any]], *, now: datetime | None 
             merged[name] = list(by_symbol.values())
         for symbol, reports in step.get("confirmations", {}).items():
             merged["confirmations"].setdefault(symbol, {}).update(reports)
+        if step.get("invalid_entry_snapshots"):
+            merged["invalid_entry_snapshots"] = max(merged.get("invalid_entry_snapshots", 0), step["invalid_entry_snapshots"])
         for symbol, raw in step.get("peak_inputs", {}).items():
             peak = clean_peak_input(raw, stamp.timestamp())
             if peak is None:
@@ -228,7 +242,8 @@ def run_backtest(
     and reports for confirmation checks. A caller can explicitly select a
     legacy non-peak config for the original simplified PaperBroker study.
     """
-    config = config or regular_session_strategy(BotConfig())
+    if config is None or config.timed_trailing_mode:
+        config = regular_session_strategy(config or BotConfig())
     result = BacktestResult()
     if not timeline:
         return result
@@ -250,7 +265,7 @@ def run_backtest(
                            allow_entries=True, allow_shorts=allow_shorts, performance_store=ledger if managed else None)
         for step in timeline:
             broker.now = datetime.fromisoformat(str(step["time"]))
-            snapshots = [_snapshot_from(raw) for raw in step.get("snapshots", [])]
+            snapshots = [_snapshot_from(raw, when=broker.now) for raw in step.get("snapshots", [])]
             loop.snapshot_provider = lambda: snapshots
             for raw in step.get("quotes", []):
                 fills = broker.process_quote(_quote_from(raw))
@@ -633,11 +648,11 @@ def run_research_backtest(timeline: Iterable[dict[str, Any]], config: BotConfig,
                           recorded: bool = False) -> dict[str, Any]:
     """Replay the production monitor over observed steps (a list or a lazily read chronological iterable).
 
-    `recorded` selects bot-recorder semantics: no borrow evidence exists so only longs are replayed, the latest
-    confirmation per symbol and direction stays in force until replaced, and an entry order still working when
-    the day's data ends is not exposure.
+    Bot recordings contain no historical borrow. The trailing strategy requires a report from this recorded
+    entry check; a pass from another scan is not a new confirmation. Archived peak studies retain their
+    original carry-forward semantics.
     """
-    policy = config if config.daily_peak_mode else regular_session_strategy(config)
+    policy = research_strategy(config)
     return _run_observed_replay(timeline, policy, directory, stress or ExecutionStress(),
                                 starting_cash=starting_cash, recorded=recorded)
 
@@ -765,12 +780,13 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                 "overnight_trades": 0, "overnight_gross_pnl": 0.0, "profit_reserve": 0.0,
                 "wins": 0, "exit_attempts": 0, "on_time_exits": 0, "trade_returns": [], "traded_notional": 0.0,
                 "order_attempts": 0, "max_entry_waits": 0, "max_exit_waits": 0,
-                "by_day": {}, "flat_days": [], "trailing_quote_gaps": 0, "truncated_trailing_replay": 0}
+                "by_day": {}, "flat_days": [], "entry_quote_gaps": 0, "trailing_quote_gaps": 0, "truncated_trailing_replay": 0}
     broker.now = first[0]
     current_signals: dict[str, Any] = {}
     missing = 0
     peak_input_gaps = 0
     trailing_quote_gaps = 0
+    entry_quote_gaps = 0
     flat_by_day: dict[str, bool] = {}
 
     def confirmation(symbol: str, direction: str = "bullish") -> Any:
@@ -782,8 +798,8 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                  and type(record.get("signals_present")) is int and record["signals_present"] >= 0
                  and type(record.get("score")) in (float, int) and math.isfinite(record["score"]))
         if valid:
-            stamp = source_time(record.get("asof"))
-            valid = stamp is not None and stamp <= broker.now
+            valid = entry_report_known(record, broker.now,
+                                       max_age_seconds=ENTRY_CHAIN_SECONDS if config.timed_trailing_mode else None)
         if not valid:
             missing += 1
             if loop._tape_check:
@@ -807,6 +823,8 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             errors += _settle_recorded_end(loop, broker, waits)
             flat_by_day[broker.now.date().isoformat()] = not bool(ledger.data["active"] or ledger.data["orders"])
         broker.now = when
+        if config.timed_trailing_mode and order_window_open(when):
+            missing += int(bool(step.get("invalid_entry_snapshots")))
         for symbol, raw in step.get("peak_inputs", {}).items():
             observed = clean_peak_input(raw, when.timestamp())
             if observed is None:
@@ -823,7 +841,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             broker.cash -= cost
             broker.costs += cost
             previous_day = when.date()
-        if recorded:
+        if recorded and not config.timed_trailing_mode:
             for symbol, directions in step.get("confirmations", {}).items():
                 current_signals.setdefault(symbol, {}).update(directions)
         else:
@@ -899,8 +917,14 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             volumes = {raw["symbol"]: _finite_volume(raw.get("volume")) for raw in rows}
             for symbol, quote in quote_map.items():
                 broker.observe_trade(symbol, when, float(quote.last), volumes.get(symbol))
-        snapshots = [replace(snapshot, bid=float(quote_map[snapshot.symbol].bid), ask=float(quote_map[snapshot.symbol].ask))
-                     for snapshot in map(_snapshot_from, rows) if not broker.outage]
+        snapshots = []
+        if not broker.outage:
+            for raw in step.get("snapshots", []) if config.timed_trailing_mode else rows:
+                snapshot = _snapshot_from(raw, when=when)
+                quote = quote_map.get(snapshot.symbol)
+                if quote is not None:
+                    snapshot = replace(snapshot, bid=float(quote.bid), ask=float(quote.ask))
+                snapshots.append(snapshot)
         loop.snapshot_provider = lambda: snapshots
         if not broker.outage:
             if config.daily_peak_mode and not config.timed_trailing_mode and recorded:
@@ -920,6 +944,8 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                     intent_times[event.symbol] = when.isoformat()
                 elif event.kind == "error":
                     errors += 1
+                elif config.timed_trailing_mode and event.kind == "quote_rejected" and order_window_open(when):
+                    entry_quote_gaps += 1
         for symbol, trade in ledger.data["active"].items():
             if "research_intent" not in trade:
                 trade["research_intent"] = intent_times.get(symbol)
@@ -978,6 +1004,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             trade["entry_quantity"] + trade["exit_quantity"]))
     return {"trades": len(ledger.data["trades"]), "net_pnl": float(gross - broker.costs + income), "drawdown": float(drawdown),
             "peak_input_gaps": peak_input_gaps, "truncated_peak_replay": truncated_peak_replay,
+            "entry_quote_gaps": entry_quote_gaps,
             "trailing_quote_gaps": trailing_quote_gaps,
             "truncated_trailing_replay": int(config.timed_trailing_mode and exposed),
             "by_day": by_day, "flat_days": [day for day, flat in flat_by_day.items() if flat],

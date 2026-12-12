@@ -26,7 +26,7 @@ or clear its ledger merely because the service is waiting or restarting.
 
 Discovery reads the live regular-session price, change and volume; the pre-open
 scan reads the pre-market lists. A screener estimate may nominate a candidate,
-but cannot authorize a CORE limit entry. Both tiers refresh
+but cannot authorize a CORE MARKET entry. Both tiers refresh
 the timestamped Webull book (at most 30 seconds old), require positive bid,
 ask and displayed depth on both sides, and enforce their own spread limit.
 The final sizing check uses current account buying power. A quote isn't a
@@ -35,17 +35,20 @@ promise that the full order will fill at the displayed price.
 ## Regular-session strategy: 09:00 scan, main tier, fallback tier
 
 The installed sandbox command, CLI replay and research worker use this strategy
-(ledger epoch `regular-trailing-v1`). Direct library callers can still select legacy bracket mode.
+(ledger epoch `regular-band-trailing-v2`). Direct library callers can still select legacy bracket mode.
 
-### Current exit policy: 10% stop, 0.5% trail from 10:00 ET, closing-minute market exit (`regular-trailing-v1`)
+### Current exit policy: 10% stop, 0.5% trail from 10:00 ET, closing-minute market exit
 
 This section supersedes every description below of peak exits, peak studies, the
 peak logger, the peak-mode closing-minute LIMIT exit and LIMIT exit pricing. Those sections are
 kept only as the record of the archived `regular-peak-v3` policy (still used for legacy
 replays and tests); none of it runs in the installed bot.
 
-- **Entries and exits are CORE MARKET orders.** Selection, the main/fallback tiers, the
-  spread and book checks, sizing and the entry window are unchanged; the entry itself is a
+- **Entries and exits are CORE MARKET orders.** Main and fallback require an affordable
+  $1-$20 stock, an in-band last, bid and ask, and a spread no wider than 5% of midpoint.
+  Main reviews can tighten that cap to 4%. Main momentum accepts outsized gainers only
+  with continued strength above the open and in the upper quarter of the range, subject
+  to the usual volume and confirmation checks. The entry itself is a
   market order sized with headroom for a fill above the quote. Market orders are CORE-only.
 - **10% initial stop loss, kept on both tiers.** After each fill the bot places a broker-held
   CORE/GTC STOP (stop-market) order at 90% of the average entry for a long, 110% for a short.
@@ -75,7 +78,8 @@ replays and tests); none of it runs in the installed bot.
 - **Logs.** Startup: `[regular_session_mode] ... CORE MARKET entries ... if the trail is not
   hit, a closing-minute MARKET exit (15:59 ET); no peak exit, no overnight carry ...`,
   `[fallback_policy] ... closing-minute market exit ... market_only=True ...`,
-  `[daily_reviews_ready] strategy=regular-trailing-v1` and
+  `[entry_universe] $1-$20 inclusive; base spread cap main=5% fallback=5%`,
+  `[daily_reviews_ready] strategy=regular-band-trailing-v2` and
   `[trailing_stop_ready] ten-am-trail-close-market-v2; activation=10:00 America/New_York;
   trail=0.5%`. Trading: `trailing_stop_armed`, `trailing_stop_confirmed`,
   `trailing_stop_exit`, `eod_flatten`. The three review logs are `win_rate.log`, `top_mover.log` and
@@ -192,8 +196,7 @@ archives and restarts the win-rate reviews.
   clears the base floors above, so learning cannot cost the day's trade. Each poll checks
   up to three pages of 12 live quotes so the entry comes as early as possible. A trade is
   still not guaranteed on a day with no eligible quote.
-- **No fixed price band on either tier.** Sub-dollar and above-$20 shares are eligible;
-  an older `min_symbol_price` / `max_symbol_price` setting does not restrict this strategy.
+- **Both tiers use the inclusive $1-$20 band.** Old saved configuration cannot widen it.
   Main ranks by signal quality, not price; fallback still ranks the weakest eligible
   read and trades it inverse. Unaffordable candidates are skipped for the next eligible
   pick. Buying power is fetched before discovery, selection, entry sizing and submission,
@@ -526,13 +529,16 @@ the execution replay run without it.
 
 ### Top Gainer / Top Loser reviews
 
-Two of the four loggers grade where each main pick finished among the day's
+Two of the three active review loggers grade where each main pick finished among the day's
 movers. After each market day's extended close (+5 minutes, until 03:55 the
 next trading morning), the bot captures Webull's final Top Gainer and Top Loser
 lists once (DAY_1, PRE_MARKET, AFTER_MARKET; up to 200 rows each) into
 `data/top_movers/YYYY-MM-DD.json`. A capture is refused if the lists still show
 another day's standings. Each completed **main** trade (never fallback) is then
-graded on the DAY_1 lists of the day it opened:
+graded on the DAY_1 lists of the day it opened. Ranks are calculated after filtering the
+returned rows by their final board prices ($1-$20 inclusive), not from exchange-wide
+rank or the entry price. An unverifiable board is not a miss. Both tiers' win-rate
+reviews count actual outcomes, including adverse fills outside the quoted entry band.
 
 - `top_mover.log`: did the ticker finish on its direction's list (Top Gainers
   for longs, Top Losers for shorts)?
@@ -569,9 +575,9 @@ writes `research/top-mover-study.json` (per-day cache
 `research/top-mover-study-cache.json`). It recommends a pair only after at
 least 10 archived days with picks, when the pair keeps at least 50% of
 level 0's coverage, beats its top-3 rate, and does not lower its list rate.
-The bot applies a recommendation as a persistent **floor**
-(`top_mover_research_floor` / `top3_mover_research_floor`) that only rises;
-the effective level is the higher of the floor and the review level. The
+These comparisons use the same sample to choose and score a pair. They are **advisory
+only**: they have no independent holdout and cannot set a live floor. Only actual
+graded 4/5 review batches change the effective mover levels in this policy. The
 archive fills with each nightly capture, so expect `insufficient_data` until
 it holds about 10 trading days with picks.
 
@@ -1348,7 +1354,7 @@ rotations to the release backup's `logs/` directory
 while the service is stopped; `research/worker.log` is archived too. The epoch
 comparison is read from the new release's source before the service is stopped. Use
 `TRADEBOT_ARCHIVE_LOGS=1` to force a fresh operational log set or `=0` to retain
-the current files. The `regular-trailing-v1` deploy changes the epoch, so the default
+the current files. The `regular-band-trailing-v2` deploy changes the epoch, so the default
 archives the previous epoch's logs and the new logs start clean. The bot exits any open
 position at market in the closing minute, but a position can still be open after an outage,
 so check the sandbox for positions before
@@ -1624,17 +1630,16 @@ Live order submission remains disabled.
 
 ### Preactivation review
 
-- The strategy has no fixed price interval; affordability is the only price ceiling.
-  Sub-dollar stocks can have poor liquidity and large spreads, while expensive stocks
-  can concentrate the account in very few shares. The strategy retains pre-pop
-  tie priority, momentum chase cap (+20% default), normal confirmation gates,
+- The strategy requires affordable $1-$20 entries and up to a 5% base spread.
+  Low-priced stocks can gap or have very little executable depth. The strategy retains pre-pop
+  tie priority, a momentum chase cap except for volume-backed continuation, normal confirmation gates,
   and opposite-direction weakest-score fallback when main finds nothing from the open.
   Pending second confirmations and unexamined budget-overflow candidates do
   not count as rejected signals and cannot trigger the paradox fallback.
 - The weakest screen score is a heuristic, not a calibrated probability of
   failure. Neither paradox selection nor historical winning days prove an edge.
 - The installed strategy has no take-profit. Both tiers' 10% stop is a
-  broker-held order anchored to the confirmed entry fill; a confirmed peak call and the timed
+  broker-held order anchored to the confirmed entry fill; the 10:00 trail and the timed
   closing-minute exit are the other intended ways out. The closing-minute
   flatten starts one minute before the day's close (earlier on a shortened day);
   this is a submission time, not a guarantee of liquidation before the bell. The

@@ -332,6 +332,11 @@ def run_bot(
         from .selection_signals import SELECTION_RULES
         logger.info("[selection_signal_policy] rules=%s matched-time M5 volume and SPY/QQQ-relative strength; "
                     "bounded ranking only; missing data is reported; no exit authority", SELECTION_RULES)
+        if config.timed_trailing_mode:
+            logger.info("[entry_universe] $%g-$%g inclusive; base spread cap main=%g%% fallback=%g%%; "
+                        "rank affordable picks; main favors volume-backed upside continuation",
+                        config.min_symbol_price, config.max_symbol_price, config.max_spread_percent,
+                        config.fallback_max_spread_percent)
 
     loop = MonitorLoop(
         broker,
@@ -395,27 +400,12 @@ def run_bot(
             news_status = _NewsStatusLog(
                 loop.peak_news,
                 lambda level, kind, symbol, detail: _log_review_line(logger, review_loggers, level, kind, symbol, detail))
-        logger.info("[top_mover_ready] list_level=%s/4 top3_level=%s/4 graded=%s pending=%s research_floor=%s target=4/5 (persistent)",
+        logger.info("[top_mover_ready] list_level=%s/4 top3_level=%s/4 graded=%s pending=%s research_floor=%s target=4/5 (persistent); "
+                    "ranks among returned Webull rows at final board prices $1-$20, not at entry; "
+                    "win-rate reviews count actual outcomes, including market slippage",
                     performance_store.top_mover_level("list"), performance_store.top_mover_level("top3"),
                     sum(result["status"] == "graded" for result in movers["results"].values()),
                     len(performance_store.top_mover_pending()), movers["research_floor"])
-        for trade in performance_store.data["trades"]:
-            events = []
-            if trade["trade_id"] in win_carried:
-                events.append(LoopEvent(
-                    "historical_trade_carried", trade["symbol"],
-                    f"P&L ${trade['realized_pnl_usd']} [{trade['outcome']}]; actual exit "
-                    f"{trade.get('last_exit_fill_at', trade['closed_at'])}; historical carry, not a new-policy replay"))
-            if trade["trade_id"] in mover_carried:
-                events.append(LoopEvent("top_mover_historical_carried", trade["symbol"], "historical list hit #22; actual record retained"))
-                events.append(LoopEvent("top3_mover_historical_carried", trade["symbol"], "historical Top-3 miss (#22); actual record retained"))
-            if events:
-                _log_events(logger, LoopSummary(events=events), 0, review_loggers)
-        if not (win_carried or mover_carried) and any(archive.get("daily_reviews", {}).get("strategy") == "regular-v1"
-                                                      for archive in performance_store.data["review_archives"]
-                                                      if archive.get("daily_reviews")):
-            logger.warning("[historical_carry_unavailable] no matching recorded HIHO win with verified #22 placement; "
-                           "all history archived unchanged, no result invented")
 
     stop_requested = {"flag": False}
     research_worker = None

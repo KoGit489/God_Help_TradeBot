@@ -319,7 +319,7 @@ def test_early_close_after_hours_ends_at_5pm():
     assert equity_order_session(datetime(2026, 11, 27, 17, 0, tzinfo=EASTERN)) == "CLOSED"
 
 
-def _close(ledger, number, profit, *, fallback=False, now=None, exit_at=None, short=False):
+def _close(ledger, number, profit, *, fallback=False, now=None, exit_at=None, short=False, config=None):
     now = now or _open()
     exit_at = exit_at or now
     entry = PaperOrder(number * 2, "TEST", OrderSide.SHORT if short else OrderSide.BUY, 1, OrderType.MARKET,
@@ -329,7 +329,20 @@ def _close(ledger, number, profit, *, fallback=False, now=None, exit_at=None, sh
     exit_order = PaperOrder(number * 2 + 1, "TEST", OrderSide.BUY if short else OrderSide.SELL, 1, OrderType.MARKET,
                             status=OrderStatus.FILLED, fill_price=Decimal(100 - profit if short else 100 + profit))
     ledger.record_fill(exit_order, "EXIT", exit_at)
-    return ledger.finalize({}, exit_at, BotConfig(daily_peak_mode=True), 0.5)[0][0]
+    return ledger.finalize({}, exit_at, config or BotConfig(daily_peak_mode=True), 0.5)[0][0]
+
+
+def test_band_loss_reviews_keep_main_spread_in_four_to_five_percent_range(tmp_path):
+    from god_help_tradebot.config import regular_session_strategy
+
+    config = regular_session_strategy(BotConfig())
+    store = EquityPerformanceStore(tmp_path / "ledger.json", "account")
+    store.start_daily_reviews(_open())
+    for n in range(1, 16):
+        _close(store, n, -1, config=config)
+    restored = EquityPerformanceStore(store.path, "account")
+    assert restored.effective_config(config).max_spread_percent == 4
+    assert restored.effective_config(config).fallback_max_spread_percent == 5
 
 
 def test_each_loss_tightens_and_persists_entry_gates_across_days_and_restarts(tmp_path):
@@ -363,7 +376,7 @@ def test_a_fallback_loss_never_tightens_the_main_gates(tmp_path):
     assert ledger.data["loss_adaptive"] == {} and ledger.data["loss_refinement_history"] == []
 
 
-def test_close_epoch_preserves_only_verified_hiho_in_new_batches_without_rewriting_history(tmp_path):
+def test_band_epoch_archives_even_a_verified_legacy_rank_without_rewriting_history(tmp_path):
     import json
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
     ledger.start_daily_reviews(_open())
@@ -381,13 +394,14 @@ def test_close_epoch_preserves_only_verified_hiho_in_new_batches_without_rewriti
     ledger = EquityPerformanceStore(ledger.path, "account")
     ledger.start_daily_reviews(_now() + timedelta(days=1))
     assert ledger.data["trades"] == prior
-    assert ledger.review_trades() == [hiho]
-    assert ledger.top_mover_trades() == [hiho] and not ledger.top_mover_pending()
+    assert ledger.review_trades() == []
+    ledger.ensure_top_movers(_now())
+    assert not ledger.top_mover_trades() and not ledger.top_mover_pending()
     assert not ledger.data["reviews"] and not ledger.data["loss_adaptive"]
     assert ledger.data["daily_reviews"]["peak_results"] == {}
     assert ledger.data["review_archives"][-1]["daily_reviews"]["peak_results"][hiho["trade_id"]]["win"] is False
     archived = len(ledger.data["review_archives"])
-    for number in range(3, 7):
+    for number in range(3, 8):
         trade = _close(ledger, number, 1)
         ledger.record_top_mover(trade, dict(placement, best_rank=1, top3=True), _now())
     restored = EquityPerformanceStore(ledger.path, "account")
@@ -395,10 +409,10 @@ def test_close_epoch_preserves_only_verified_hiho_in_new_batches_without_rewriti
     assert len(restored.data["review_archives"]) == archived
     assert restored.data["trades"][:2] == prior
     assert restored.data["reviews"][0]["wins"] == 5
-    assert restored.data["reviews"][0]["cumulative_pnl_usd"] == "14.00"
+    assert restored.data["reviews"][0]["cumulative_pnl_usd"] == "5.00"
     assert restored.data["top_movers"]["list"][0]["wins"] == 5
-    assert restored.data["top_movers"]["top3"][0]["wins"] == 4
-    assert restored.data["top_movers"]["results"][hiho["trade_id"]]["best_rank"] == 22
+    assert restored.data["top_movers"]["top3"][0]["wins"] == 5
+    assert restored.data["review_archives"][-1]["top_movers"]["results"][hiho["trade_id"]]["best_rank"] == 22
 
 
 def test_close_epoch_never_invents_a_hiho_rank_or_carries_other_old_trades(tmp_path):
@@ -932,11 +946,13 @@ def test_review_loggers_route_only_their_own_events():
 
 @pytest.mark.parametrize("fallback", [False, True])
 def test_one_trade_per_market_day_still_reviews_close_and_survives_restart(tmp_path, fallback):
+    from god_help_tradebot.config import STRATEGY_EPOCH
+
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
     ledger.data["active"]["DONE"] = {
         "trade_id": "t1", "symbol": "DONE", "direction": "long", "opened_at": _open().isoformat(),
         "entry_quantity": 10, "entry_notional": "100", "exit_quantity": 10, "exit_notional": "90",
-        "daily_peak": True, "fallback": fallback,
+        "daily_peak": True, "fallback": fallback, "strategy": STRATEGY_EPOCH,
     }
     clock = {"now": _open() + timedelta(minutes=5)}
     scans = []
@@ -2281,12 +2297,13 @@ def test_the_loader_refuses_a_corrupt_peak_study_and_accepts_an_intact_one(tmp_p
         EquityPerformanceStore(ledger.path, "account")
 
 
-def test_a_close_v2_ledger_keeps_its_picks_study_and_reserve_but_restarts_the_exit_reviews(tmp_path):
+@pytest.mark.parametrize("old_epoch", ["regular-close-v2", "regular-trailing-v1"])
+def test_pre_band_ledger_preserves_reserve_but_resets_selection_and_win_reviews(tmp_path, old_epoch):
     from god_help_tradebot.config import STRATEGY_EPOCH
 
     ledger = _peak_ledger(tmp_path)
     # The deployed v2 ledger has none of the peak-study keys.
-    ledger.data["daily_reviews"] = {"strategy": "regular-close-v2", "started_at": _open().isoformat(),
+    ledger.data["daily_reviews"] = {"strategy": old_epoch, "started_at": _open().isoformat(),
                                     "trade_offset": 0, "carried_trade_ids": []}
     ledger.ensure_top_movers(_open())
     placement = {"status": "graded", "best_rank": 3, "best_list": "DAY_1", "on_list": True, "top3": True}
@@ -2304,18 +2321,18 @@ def test_a_close_v2_ledger_keeps_its_picks_study_and_reserve_but_restarts_the_ex
     daily = ledger.data["daily_reviews"]
     assert daily["strategy"] == STRATEGY_EPOCH and daily["trade_offset"] == 5
     assert daily["main"] == [] and daily["fallback"] == [] and daily["peak_results"] == {}
-    assert ledger.data["top_movers"] is movers and len(movers["results"]) == 5 and movers["list"][0]["wins"] == 5
+    assert ledger.data["top_movers"] is None
     assert ledger.data["profit_reserve_usd"] == "12.50"
     assert ledger.data["reviews"] == [] and ledger.data["adaptive"] == {} and ledger.data["loss_adaptive"] == {}
     archive = ledger.data["review_archives"][-1]
-    assert archive["reviews"] == old_reviews and archive["top_movers_retained"] is True and archive["top_movers"] is None
-    assert archive["daily_reviews"]["strategy"] == "regular-close-v2"
+    assert archive["reviews"] == old_reviews and archive["top_movers_retained"] is False and archive["top_movers"] == movers
+    assert archive["daily_reviews"]["strategy"] == old_epoch
     archived = len(ledger.data["review_archives"])
     ledger.start_daily_reviews(_now() + timedelta(days=2))  # the same epoch again changes nothing
     assert len(ledger.data["review_archives"]) == archived
     reloaded = EquityPerformanceStore(ledger.path, "account")
     assert reloaded.data["daily_reviews"]["strategy"] == STRATEGY_EPOCH
-    assert reloaded.data["top_movers"]["list"] == movers["list"] and reloaded.data["profit_reserve_usd"] == "12.50"
+    assert reloaded.ensure_top_movers(_now())["list"] == [] and reloaded.data["profit_reserve_usd"] == "12.50"
     assert reloaded.peak_sensitivity("main") == 0 and reloaded.peak_sensitivity("fallback") == 0
 
 

@@ -6,7 +6,9 @@ from god_help_tradebot.config import BotConfig, regular_session_strategy
 
 def legacy_peak_config(config=None):
     """Explicitly exercise archived peak-policy behavior, not the installed trailing policy."""
-    return replace(regular_session_strategy(config or BotConfig()), timed_trailing_mode=False)
+    config = config or BotConfig()
+    return replace(regular_session_strategy(config), timed_trailing_mode=False, account_price_priority=True,
+                   max_spread_percent=config.max_spread_percent, fallback_max_spread_percent=config.fallback_max_spread_percent)
 
 ENTRY_INDEX = 20
 ENTRY_PRICE = 10.0

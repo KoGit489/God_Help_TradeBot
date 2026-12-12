@@ -12,7 +12,7 @@ import god_help_tradebot.topmovers as topmovers
 from god_help_tradebot import BotConfig, MonitorLoop
 from god_help_tradebot.autoscreen import DESCENDING, discover_market_snapshots
 from god_help_tradebot.broker import WebullSandboxBroker
-from god_help_tradebot.config import STRATEGY_EPOCH
+from god_help_tradebot.config import STRATEGY_EPOCH, regular_session_strategy
 from god_help_tradebot.monitor import LoopSummary
 from god_help_tradebot.paper import OrderSide, OrderStatus, OrderType, PaperOrder
 from god_help_tradebot.patterns import Bar, head_shoulders_score, inverse_head_shoulders_score
@@ -41,13 +41,13 @@ def _row(symbol, change, when="2026-11-30T19:59:00-05:00"):
     return {"symbol": symbol, "change_ratio": change, "price": 5.0, "last_trade_time": when}
 
 
-def _close(ledger, number, symbol, now, *, fallback=False, opened=None):
+def _close(ledger, number, symbol, now, *, fallback=False, opened=None, price="5", exit_price="6"):
     entry = PaperOrder(number * 2, symbol, OrderSide.BUY, 1, OrderType.MARKET,
-                       status=OrderStatus.FILLED, fill_price=Decimal("100"))
+                       status=OrderStatus.FILLED, fill_price=Decimal(price))
     ledger.track_order(entry, "ENTRY", fallback=fallback)
     ledger.record_fill(entry, "ENTRY", opened or now)
     exit_order = PaperOrder(number * 2 + 1, symbol, OrderSide.SELL, 1, OrderType.MARKET,
-                            status=OrderStatus.FILLED, fill_price=Decimal("101"))
+                            status=OrderStatus.FILLED, fill_price=Decimal(exit_price))
     ledger.record_fill(exit_order, "EXIT", now)
     return ledger.finalize({}, now, BotConfig(daily_peak_mode=True), 0.5)[0][0]
 
@@ -98,7 +98,7 @@ def test_trades_are_graded_on_their_direction_list_across_the_sessions_they_held
     assert applicable_lists(premarket) == ("DAY_1", "PRE_MARKET")
     assert grade_trade(premarket, lists) | {"lists": None} == {
         "status": "graded", "side": "gainers", "lists": None, "best_rank": 1, "best_list": "PRE_MARKET",
-        "on_list": True, "top3": True,
+        "on_list": True, "top3": True, "rank_rules": topmovers.MOVER_RANK_RULES,
         "leaders": [{"rank": 1, "symbol": "XXX", "change_percent": 90.0, "price": 5.0},
                     {"rank": 2, "symbol": "AAA", "change_percent": 40.0, "price": 5.0}]}  # the wrong-way STALE row is excluded
     assert applicable_lists(_trade(opened=(10, 0), closed=(11, 0))) == ("DAY_1",)
@@ -113,7 +113,7 @@ def test_trades_are_graded_on_their_direction_list_across_the_sessions_they_held
 def test_premarket_pick_keeps_its_opening_board_rank_even_if_its_exit_is_late():
     day = date(2026, 11, 27)  # 13:00 close
     trade = {**_trade(opened=(4, 0), closed=(12, 58), day=day), "strategy": "premarket-v1"}
-    lists = {"gainers:PRE_MARKET": [_row("AAA", 0.5)]}
+    lists = {"gainers:PRE_MARKET": [_row("AAA", 0.5)], "gainers:DAY_1": [_row("OTHER", 0.7)]}
     for closed in (_at(day, 12, 58), _at(day, 12, 59), _at(MONDAY, 9), _at(MONDAY, 17)):
         trade["closed_at"] = closed.isoformat()
         grade = topmovers.grade_trade(trade, lists)
@@ -173,11 +173,63 @@ def test_fetch_mover_lists_never_returns_a_partial_capture():
         fetch_mover_lists(_webull(_ListScreener(lists, status=429)))
 
 
+@pytest.mark.parametrize("side, direction, sign", [("gainers", "long", 1), ("losers", "short", -1)])
+def test_band_rows_are_ranked_before_top_three_and_leader_selection(side, direction, sign):
+    rows = [_row(symbol, (1 - i / 10) * sign) | {"price": price} for i, (symbol, price) in enumerate(
+        [("PENNY", 0.99), ("ABOVE", 20.01), ("LOW", 1), ("HIGH", "20.00"), ("THIRD", 10), ("FOURTH", 11)])]
+    lists = {f"{side}:DAY_1": rows}
+    trade = _trade("THIRD", direction)
+    result = grade_trade(trade, lists)
+    assert (result["best_rank"], result["top3"]) == (3, True)
+    assert [row["symbol"] for row in result["leaders"]] == ["LOW", "HIGH", "THIRD", "FOURTH"]
+    assert topmovers.live_ranks(lists)[side] == {"LOW": 1, "HIGH": 2, "THIRD": 3, "FOURTH": 4}
+    # The pick entered in-band but finished outside it: it isn't on this final board.
+    crossed = grade_trade({**trade, "symbol": "ABOVE", "entry_average_price": "10"}, lists)
+    assert not crossed["on_list"] and crossed["lists"]["DAY_1"]["board_price"] == 20.01
+
+
+def test_missing_board_price_is_unknown_not_a_miss_or_promoted_rank(tmp_path):
+    archive = MoverListArchive(tmp_path)
+    priced = {"gainers:DAY_1": [_row("FIRST", 0.9), _row("AAA", 0.2)], "losers:DAY_1": [_row("ZZZ", -0.5)]}
+    for bad in (None, 0, "NaN", "inf", "unknown"):
+        partial = {**priced, "gainers:DAY_1": [_row("FIRST", 0.9) | {"price": bad}, _row("AAA", 0.2)]}
+        assert grade_trade(_trade(), partial)["status"] == "unavailable"
+        assert not topmovers.live_ranks(partial)["gainers"]
+        with pytest.raises(ValueError, match="unrankable"):
+            archive.capture(None, _at(MONDAY, 21), lambda _: partial)
+    with pytest.raises(ValueError, match="unrankable"):
+        archive.save(MONDAY, partial, _at(MONDAY, 21))
+    archive.path(MONDAY).write_text(json.dumps({"day": MONDAY.isoformat(), "lists": partial}), encoding="utf-8")
+    assert archive.load(MONDAY) is None
+    assert archive.capture(None, _at(MONDAY, 21), lambda _: priced) == MONDAY
+    assert archive.load(MONDAY) == priced
+
+
 # --- Persistent review levels ---------------------------------------------------------
 
 
 def _result(on_list, top3, rank=None):
-    return {"status": "graded", "on_list": on_list, "top3": top3, "best_rank": rank}
+    return {"status": "graded", "on_list": on_list, "top3": top3, "best_rank": rank,
+            "rank_rules": topmovers.MOVER_RANK_RULES}
+
+
+def test_win_batches_include_slipped_fills_in_both_tiers_but_not_legacy_positions(tmp_path):
+    now = _at(MONDAY, 10)
+    ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
+    ledger.start_daily_reviews(now)
+    legacy = _close(ledger, 1, "LEGACY", now)
+    legacy["strategy"] = "regular-trailing-v1"  # historical position flattened after the epoch boundary
+    _close(ledger, 2, "OUT", now, price="20.01", exit_price="19")
+    _close(ledger, 3, "PENNY", now, price=".99", exit_price=".50", fallback=True)
+    assert [trade["symbol"] for trade in ledger.review_trades()] == ["OUT", "PENNY"]
+    _close(ledger, 4, "LOW", now, price="1", exit_price=".99", fallback=True)
+    _close(ledger, 5, "HIGH", now, price="20", exit_price="21")
+    _close(ledger, 6, "OK", now)
+    review, = ledger.data["reviews"]
+    assert (review["main_wins"], review["fallback_trades"], review["wins"], review["cumulative_pnl_usd"]) == (2, 2, 2, "0.49")
+    assert len(ledger.data["trades"]) == 6 and ledger.data["reviewed_count"] == 6
+    ledger.ensure_top_movers(now)
+    assert [trade["symbol"] for trade in ledger.top_mover_pending()] == ["OUT", "HIGH", "OK"]
 
 
 def test_missed_reviews_raise_persistent_levels_that_passing_reviews_never_lower(tmp_path):
@@ -199,15 +251,14 @@ def test_missed_reviews_raise_persistent_levels_that_passing_reviews_never_lower
     assert reviews[0]["ranks"] == [1, 2, 9, None, None]
 
     ledger.record_top_mover(trades[5], {"status": "unavailable", "best_rank": None}, now)
-    assert ledger.raise_top_mover_floor("list", 3, now, "test") is True
-    assert ledger.raise_top_mover_floor("list", 2, now, "test") is False
+    assert ledger.raise_top_mover_floor("list", 3, now, "in-sample companion") is False
     reviews = []
     for trade in trades[6:11]:
         reviews += ledger.record_top_mover(trade, _result(True, True, 1), now)
     assert [(review["kind"], review["wins"], review["through_trade"]) for review in reviews] == [("list", 5, 10), ("top3", 5, 10)]
 
     reloaded = EquityPerformanceStore(ledger.path, "account")
-    assert (reloaded.top_mover_level("list"), reloaded.top_mover_level("top3")) == (3, 1)
+    assert (reloaded.top_mover_level("list"), reloaded.top_mover_level("top3")) == (1, 1)
     assert reloaded.top_mover_pending() == []
     reloaded.data["top_movers"]["results"]["unknown-trade"] = _result(True, True, 1)
     reloaded.save()
@@ -244,7 +295,10 @@ def test_levels_leave_the_roster_untouched_at_zero_and_tighten_by_live_rank(tmp_
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
     loop = MonitorLoop(SimpleNamespace(), BotConfig(daily_peak_mode=True), performance_store=ledger)
     assert loop._apply_mover_levels(roster) is roster
-    ledger.raise_top_mover_floor("top3", 2, _at(MONDAY, 10), "test")
+    now = _at(MONDAY, 10)
+    ledger.ensure_top_movers(now)
+    for i in range(10):  # two actual batches missed top 3; both passed list placement
+        ledger.record_top_mover(_close(ledger, i, f"S{i}", now), _result(True, False, 7), now)
     assert [entry.profile for entry in loop._apply_mover_levels(roster)] == ["loser", "prepop"]
     loop.config = BotConfig(daily_peak_mode=False)
     assert loop._apply_mover_levels(roster) is roster
@@ -278,6 +332,15 @@ def test_discovery_attaches_the_live_session_ranks():
     assert set(ranks(None).values()) == {(None, None)}
 
 
+def test_limited_discovery_ranks_full_priced_board_before_budget_and_scan_width():
+    rows = [_row("TOO_HIGH", 0.8) | {"price": 25}, _row("ABOVE_BUDGET", 0.5) | {"price": 20}, _row("AAA", 0.2)]
+    config = regular_session_strategy(BotConfig(screener_list_limit=1))
+    broker = _webull(_ListScreener({"gainers:DAY_1": rows}))
+    pick, = discover_market_snapshots(broker, config, allow_shorts=False, now=_at(MONDAY, 10),
+                                      allow_price_fallback=True, buying_power=8).snapshots
+    assert (pick.symbol, pick.gainer_rank, pick.mover_rank_rules) == ("AAA", 2, topmovers.MOVER_RANK_RULES)
+
+
 # --- Monitor review loop ----------------------------------------------------------------
 
 
@@ -309,8 +372,8 @@ def test_monitor_archives_final_lists_then_grades_main_trades(tmp_path):
     events = _review(loop)
     assert [(event.kind, event.symbol) for event in events] == [
         ("top_mover_capture", "market"), ("top_mover_result", "AAA"), ("top3_mover_result", "AAA")]
-    assert events[1].detail == "long 2026-11-30: Top Gainer list hit (#3 on DAY_1)"
-    assert events[2].detail == "long 2026-11-30: Top Gainer top 3 hit (#3 on DAY_1)"
+    assert events[1].detail == "long 2026-11-30: $1-$20 Top Gainer list hit (#3 on DAY_1)"
+    assert events[2].detail == "long 2026-11-30: $1-$20 Top Gainer top 3 hit (#3 on DAY_1)"
     assert len(screener.calls) == 6
     result = ledger.data["top_movers"]["results"][trade["trade_id"]]
     assert (result["status"], result["best_rank"], result["top3"]) == ("graded", 3, True)
@@ -331,7 +394,7 @@ def test_a_trade_carried_past_the_close_is_graded_on_the_lists_of_the_day_it_ope
     assert (held["strategy"], topmovers.trade_day(held), applicable_lists(held)) == (STRATEGY_EPOCH, MONDAY, ("DAY_1",))
     events = _review(loop)
     assert [(event.kind, event.symbol) for event in events] == [("top_mover_result", "HELD"), ("top3_mover_result", "HELD")]
-    assert events[0].detail == "long 2026-11-30: Top Gainer list hit (#1 on DAY_1)"
+    assert events[0].detail == "long 2026-11-30: $1-$20 Top Gainer list hit (#1 on DAY_1)"
     result = ledger.data["top_movers"]["results"][held["trade_id"]]
     assert (result["status"], result["best_rank"], result["day"]) == ("graded", 1, MONDAY.isoformat())
     assert ledger.top_mover_pending() == []
@@ -353,6 +416,22 @@ def test_monitor_excludes_a_day_whose_lists_were_never_archived(tmp_path):
     assert [event.kind for event in _review(loop)] == ["top_mover_unavailable"]
     assert ledger.data["top_movers"]["results"][trade["trade_id"]]["status"] == "unavailable"
     assert ledger.top_mover_pending() == []
+
+
+def test_monitor_logs_unavailable_grade_when_board_price_is_missing(tmp_path, monkeypatch):
+    ledger, loop = _review_loop(tmp_path, _ListScreener({}), [_at(MONDAY, 21)])
+    ledger.start_daily_reviews(_at(MONDAY, 10))
+    trade = _close(ledger, 1, "AAA", _at(MONDAY, 10, 30))
+    # Exercise the grader's unavailable result, not the separate missing-archive path.
+    monkeypatch.setattr(loop.mover_archive, "load", lambda day: {
+        "gainers:DAY_1": [{"symbol": "UNKNOWN", "change_ratio": 0.9}, _row("AAA", 0.5)],
+    })
+    event, = _review(loop)
+    assert (event.kind, event.symbol) == ("top_mover_unavailable", "AAA")
+    assert "unrankable $1-$20 board" in event.detail and "excluded from the 4/5 reviews" in event.detail
+    result = ledger.data["top_movers"]["results"][trade["trade_id"]]
+    assert result["status"] == "unavailable" and "on_list" not in result
+    assert not ledger.top_mover_pending()
 
 
 def test_investigation_text_names_the_real_leaders_and_the_adjustment_in_force():
@@ -401,12 +480,12 @@ def test_a_missed_review_investigates_the_real_leaders_and_the_adjustment_persis
         "symbols=RANK1,MID1,MID2,OUT1,OUT2 ranks=[1, 5, 6, None, None]")
     assert detail[("top3_mover_review", "account")].startswith("1/5 main trades finished top 3 on their list; target 4/5;")
     assert detail[("top_mover_investigation", "OUT1")] == (
-        "long 2026-11-30: was not on the list; the list was actually led by #1 RANK1 +40.0% on 6.0x relative volume; "
-        "#2 L2 +12.0%; #3 L3 +10.0%; #4 L4 +9.0%; #5 MID1 +8.0% (RANK1: volume surge + outsized move). "
+        "long 2026-11-30: was not on the list; the list was actually led by #1 RANK1 +40.0% at $5 on 6.0x relative volume; "
+        "#2 L2 +12.0% at $5; #3 L3 +10.0% at $5; #4 L4 +9.0% at $5; #5 MID1 +8.0% at $5 (RANK1: volume surge + outsized move). "
         "Adjustment now in force (level 1/4, persistent): main candidates already on a live board now rank ahead of unlisted ones.")
     assert detail[("top3_mover_investigation", "MID1")] == (
-        "long 2026-11-30: finished #5; the list was actually led by #1 RANK1 +40.0% on 6.0x relative volume; "
-        "#2 L2 +12.0%; #3 L3 +10.0% (RANK1: volume surge + outsized move). Adjustment now in force "
+        "long 2026-11-30: finished #5; the list was actually led by #1 RANK1 +40.0% at $5 on 6.0x relative volume; "
+        "#2 L2 +12.0% at $5; #3 L3 +10.0% at $5 (RANK1: volume surge + outsized move). Adjustment now in force "
         "(level 1/4, persistent): main candidates are ordered by their live board rank.")
     reloaded = EquityPerformanceStore(ledger.path, "account")
     assert (reloaded.top_mover_level("list"), reloaded.top_mover_level("top3")) == (1, 1)
@@ -421,11 +500,11 @@ def test_review_events_reach_their_own_log_files():
                for channel in written}
     summary = LoopSummary()
     for kind in ("top_mover_capture", "top_mover_result", "top_mover_investigation", "top3_mover_result", "top3_mover_review",
-                 "top_mover_research_floor", "top3_mover_research_floor", "main_peak_result", "trade_completed"):
+                 "top_mover_study_advisory", "top3_mover_study_advisory", "main_peak_result", "trade_completed"):
         summary.events.append(LoopEvent(kind, "AAA", "detail"))
     _log_events(SimpleNamespace(info=lambda *args: None, warning=lambda *args: None), summary, 0, loggers)
-    assert written["top_mover"] == ["top_mover_capture", "top_mover_result", "top_mover_investigation", "top_mover_research_floor"]
-    assert written["top3"] == ["top3_mover_result", "top3_mover_review", "top3_mover_research_floor"]
+    assert written["top_mover"] == ["top_mover_capture", "top_mover_result", "top_mover_investigation", "top_mover_study_advisory"]
+    assert written["top3"] == ["top3_mover_result", "top3_mover_review", "top3_mover_study_advisory"]
     assert written["peak"] == ["main_peak_result"]  # the peak study owns its own grades
     assert written["win"] == ["trade_completed"]
 
@@ -435,7 +514,8 @@ def test_review_events_reach_their_own_log_files():
 
 def _snapshot(symbol, change, gainer_rank=None):
     return {"symbol": symbol, "price": 5.0, "change_percent": change, "volume": 1_000_000, "average_volume": 100_000,
-            "bid": 4.99, "ask": 5.01, "day_low": 4.0, "day_high": 5.2, "gainer_rank": gainer_rank, "loser_rank": None}
+            "bid": 4.99, "ask": 5.01, "day_low": 4.0, "day_high": 5.2, "gainer_rank": gainer_rank, "loser_rank": None,
+            "mover_rank_rules": topmovers.MOVER_RANK_RULES}
 
 
 def _record_day(data_dir, day):
@@ -482,14 +562,30 @@ def test_research_study_recommends_levels_only_with_enough_better_days(tmp_path,
     study = run_top_mover_study(tmp_path, BotConfig(), now=now, cache_path=cache)
     assert scanned == [days[-1].isoformat()]  # finished days come from the cache
     assert (study["recommended"], study["reason"]) == ({"list": 0, "top3": 1}, "improves_top3_capture")
+    assert study["advisory_only"] and study["validation"] == "in_sample_no_holdout"
     json.dumps(study, allow_nan=False)
 
 
-def test_research_floor_sync_raises_but_never_lowers_levels(tmp_path):
+def test_study_does_not_convert_legacy_global_ranks_into_band_evidence(tmp_path):
+    _record_day(tmp_path, MONDAY)
+    path = tmp_path / f"{MONDAY.isoformat()}.jsonl"
+    steps = [json.loads(line) for line in path.read_text().splitlines()]
+    for step in steps:
+        for row in step["snapshots"]:
+            del row["mover_rank_rules"]
+    path.write_text("".join(json.dumps(step) + "\n" for step in steps))
+    report = run_top_mover_study(tmp_path, BotConfig(), now=_at(MONDAY, 21))
+    assert (report["ranked_steps"], report["recommended"], report["baseline"]["picks"]) == (0, None, 0)
+
+
+def test_current_in_sample_recommendations_are_reported_but_cannot_raise_live_levels(tmp_path):
     root = tmp_path / "research"
     root.mkdir()
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "account")
-    loop = SimpleNamespace(performance_store=ledger, config=BotConfig(daily_peak_mode=True), _now=lambda: _at(MONDAY, 21))
+    ledger.start_daily_reviews(_at(MONDAY, 10))
+    ledger.ensure_top_movers(_at(MONDAY, 10))["research_floor"]["list"] = 3  # never live authority, even after restart
+    ledger.save()
+    loop = SimpleNamespace(performance_store=ledger, config=regular_session_strategy(BotConfig()))
     study = {"version": 2, "fingerprint": topmovers.study_fingerprint(loop.config),
              "generated_at": "2026-11-30T21:00:00-05:00", "recommended": {"list": 2, "top3": 1},
              "baseline": {"top3_rate": 0.1}, "combos": [{"list_level": 2, "top3_level": 1, "top3_rate": 0.4, "days_with_picks": 12}]}
@@ -502,14 +598,13 @@ def test_research_floor_sync_raises_but_never_lowers_levels(tmp_path):
     (root / "top-mover-study.json").write_text(json.dumps(study), encoding="utf-8")
     controller._mover_sync_at = None
     controller.sync_top_mover_floor(loop, summary)
-    assert [event.kind for event in summary.events] == ["top_mover_research_floor", "top3_mover_research_floor"]
-    assert (ledger.top_mover_level("list"), ledger.top_mover_level("top3")) == (2, 1)
-    study["recommended"] = {"list": 0, "top3": 0}
-    (root / "top-mover-study.json").write_text(json.dumps(study), encoding="utf-8")
+    assert [event.kind for event in summary.events] == ["top_mover_study_advisory", "top3_mover_study_advisory"]
+    assert all("no holdout or live level change" in event.detail for event in summary.events)
     controller._mover_sync_at = None
     controller.sync_top_mover_floor(loop, summary)
     assert len(summary.events) == 2
-    assert (ledger.top_mover_level("list"), ledger.top_mover_level("top3")) == (2, 1)
+    reloaded = EquityPerformanceStore(ledger.path, "account")
+    assert (reloaded.top_mover_level("list"), reloaded.top_mover_level("top3")) == (0, 0)
 
 
 # --- Inputs: patterns, news, market tape ------------------------------------------------------

@@ -27,12 +27,13 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping, Sequence
 
 from .backtest import MinuteTape, _snapshot_from
-from .execution_evidence import fresh, observed_quote, source_time
+from .config import BotConfig, regular_session_strategy
+from .execution_evidence import ENTRY_CHAIN_SECONDS, entry_book_symbols, fresh, observed_quote, source_time
 from .peakstudies import STUDY_RULES, clean_peak_input
 from .schedule import EASTERN, get_trading_session, order_window_open
+from .selection_signals import validate
 
-COMPACT_VERSION = 3
-CHAIN_SECONDS = 120.0  # one entry attempt (snapshots -> confirmations -> execution quote) is far shorter
+COMPACT_VERSION = 4
 CAPTURE_BEFORE_OPEN = timedelta(minutes=60)
 CAPTURE_AFTER_CLOSE = timedelta(minutes=5)
 MAX_LINE_BYTES = 4 * 1024 * 1024
@@ -43,7 +44,7 @@ SNAPSHOT_FIELDS = (
     "live_quote_available", "overnight_price", "overnight_change_ratio", "overnight_volume", "extended_price",
     "extended_change_ratio", "extended_volume", "open_price", "previous_close", "gainer_rank", "loser_rank",
     "same_time_relative_volume", "market_relative_strength", "selection_history_days", "selection_asof",
-    "selection_rules",
+    "selection_rules", "mover_rank_rules",
 )
 QUOTE_FIELDS = ("symbol", "bid", "ask", "last", "bid_volume", "ask_volume", "asof")
 
@@ -66,7 +67,7 @@ def _finite(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def _clean_snapshot(raw: Any) -> dict[str, Any] | None:
+def _clean_snapshot(raw: Any, observed: datetime, decision: datetime) -> dict[str, Any] | None:
     """The recorder's own snapshot fields when `_snapshot_from` accepts them and every number is finite."""
     if not isinstance(raw, dict):
         return None
@@ -76,7 +77,9 @@ def _clean_snapshot(raw: Any) -> dict[str, Any] | None:
     if not (_finite(row.get("price")) and row["price"] > 0):
         return None
     try:
-        _snapshot_from(row)
+        snapshot = _snapshot_from(row, when=observed)
+        if decision != observed:
+            validate(snapshot, decision)
     except Exception:
         return None
     return row
@@ -129,6 +132,8 @@ class _DayBuilder:
         self.high = None if session is None else session.market_close + CAPTURE_AFTER_CLOSE
         self.drops: Counter[str] = Counter()
         self.lines = self.steps = self.quotes = self.bars = self.entry_steps = self.placeholders = 0
+        self.band_entry_steps = 0
+        self.entry_config = regular_session_strategy(BotConfig())
         self.symbols: set[str] = set()
         self.first: datetime | None = None
         self.last: datetime | None = None
@@ -188,7 +193,7 @@ class _DayBuilder:
         confirmations = row.get("confirmations")
         snapshots = snapshots if isinstance(snapshots, list) else []
         quotes = [quote for quote in quotes if isinstance(quote, dict)] if isinstance(quotes, list) else []
-        if self.group is not None and (snapshots or (quotes and (when - self.group.start).total_seconds() > CHAIN_SECONDS)):
+        if self.group is not None and (snapshots or (quotes and (when - self.group.start).total_seconds() > ENTRY_CHAIN_SECONDS)):
             self._close()
         for symbol, raw in (row.get("peak_inputs") or {}).items() if isinstance(row.get("peak_inputs"), dict) else ():
             peak = clean_peak_input(raw, when.timestamp())
@@ -238,7 +243,7 @@ class _DayBuilder:
                     and fresh(source_time(raw.get("asof")), when, 30)):
                 self._tape(symbol).observe(stamp, float(last))  # hold polls carry no volume: price-only bars
         group = self.group
-        if group is not None and (when - group.start).total_seconds() <= CHAIN_SECONDS:
+        if group is not None and (when - group.start).total_seconds() <= ENTRY_CHAIN_SECONDS:
             group.quotes.extend(quotes)  # the execution quote of this entry attempt completes it
             group.time = when
             self._close()
@@ -264,7 +269,7 @@ class _DayBuilder:
         if not clean:
             return
         group = self.group
-        if group is not None and (when - group.start).total_seconds() <= CHAIN_SECONDS:
+        if group is not None and (when - group.start).total_seconds() <= ENTRY_CHAIN_SECONDS:
             _merge(group.confirmations, clean)
             group.time = when
         else:
@@ -299,12 +304,14 @@ class _DayBuilder:
             return
         symbols = {quote["symbol"] for quote in quotes}
         rows: list[dict[str, Any]] = []
+        invalid = 0
         for raw in group.snapshots:
             symbol = raw.get("symbol") if isinstance(raw, dict) else None
-            if symbol in symbols and all(row["symbol"] != symbol for row in rows):
-                row = _clean_snapshot(raw)
+            if isinstance(symbol, str) and all(row["symbol"] != symbol for row in rows):
+                row = _clean_snapshot(raw, group.start, when)
                 if row is None:
                     self.drop("bad_snapshot")
+                    invalid += 1
                 else:
                     rows.append(row)
         minute = int(when.timestamp() // 60)
@@ -319,6 +326,8 @@ class _DayBuilder:
         confirmations = {symbol: dict(directions) for symbol, directions in self.pending.items()}
         _merge(confirmations, group.confirmations)
         step: dict[str, Any] = {"time": when.isoformat(), "snapshots": rows, "quotes": quotes, "bars": bars}
+        if invalid:
+            step["invalid_entry_snapshots"] = invalid
         peak_inputs: dict[str, dict[str, Any]] = {}
         for symbol in sorted(symbols):
             item = self.peak_inputs.pop(symbol, None)
@@ -351,12 +360,14 @@ class _DayBuilder:
         self.quotes += len(quotes)
         self.bars += len(bars)
         self.symbols.update(symbols)
-        if rows and order_window_open(when):
+        if any(row["symbol"] in symbols for row in rows) and order_window_open(when):
             self.entry_steps += 1
+            self.band_entry_steps += bool(entry_book_symbols(rows, quotes, when, self.entry_config))
 
     def summary(self) -> dict[str, Any]:
         return {"day": self.day.isoformat(), "lines": self.lines, "steps": self.steps, "quotes": self.quotes,
                 "bars": self.bars, "entry_steps": self.entry_steps, "eligible": self.entry_steps > 0,
+                "band_entry_steps": self.band_entry_steps,
                 "symbols": sorted(self.symbols)[:40], "placeholders": self.placeholders,
                 "first": self.first.isoformat() if self.first else None,
                 "last": self.last.isoformat() if self.last else None, "drops": dict(self.drops),
@@ -465,7 +476,8 @@ class RecordedStore:
         completed = self.days()
         return {"raw_days": len(raws), "completed_days": len(completed), "compacted_now": compacted,
                 "pending_compaction": pending, "partial_days": sorted(partial),
-                "eligible_days": sum(bool(item["eligible"]) for item in completed)}
+                "eligible_days": sum(bool(item["eligible"]) for item in completed),
+                "band_eligible_days": sum(item["band_entry_steps"] > 0 for item in completed)}
 
     def _prune(self, today: date, protect: set[str]) -> None:
         cutoff = today - timedelta(days=KEEP_CALENDAR_DAYS)

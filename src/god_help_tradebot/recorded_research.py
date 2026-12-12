@@ -28,11 +28,12 @@ from datetime import datetime
 from typing import Any
 
 from .config import BotConfig
+from .backtest import research_strategy
 from .recorded_history import combine_days, paired_bootstrap, plan_window, window_fingerprint
 from .research import (BOUNDS, EXECUTION_RULES, POLICY, RECORDED_GATES, RECORDED_MINIMUMS, STRESS_SCENARIOS,
                        TERMINAL_STAGES, _archive_report, _candidate_version, _config_from, acceptable,
                        fixed_fingerprint, read_json, valid_parameters, write_json)
-from .research import execution_grid
+from .research import entry_policy, execution_grid
 from .schedule import EASTERN
 
 SOURCE = "bot-recorder"
@@ -145,7 +146,7 @@ def _read(path: Any, default: Any = None) -> Any:
 def _live_config(root: Any) -> BotConfig | None:
     try:
         payload = _read(root / "active-baseline.json")
-        return _config_from(payload) if isinstance(payload, dict) else None
+        return research_strategy(_config_from(payload)) if isinstance(payload, dict) else None
     except (TypeError, ValueError):
         return None
 
@@ -171,6 +172,8 @@ def failed_gate(baseline: dict[str, Any], candidate: dict[str, Any], minimum: in
             return f"the {name} replay raised errors"
         if result.get("missing_signals"):
             return f"the {name} replay had missing entry signals"
+        if result.get("entry_quote_gaps"):
+            return f"the {name} replay lacks an executable book needed to compare entry candidates"
         if result.get("open_exposure"):
             return f"the {name} replay ended with open exposure"
         if result.get("peak_input_gaps"):
@@ -266,7 +269,12 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
     state.update(tier="recorded", history_bundle=history)
     recorded = state["recorded"] = describe(store, summary, gates["min_eligible_days"])
     if config.timed_trailing_mode:
+        recorded["eligible_days"] = summary["band_eligible_days"]
+        recorded["entry_policy"] = entry_policy(config)
         recorded["notes"] = [
+            "eligible days have an in-band candidate and a same-symbol fresh in-band book inside the spread cap; "
+            "actual selection also requires affordability against simulated buying power",
+            "ranked full-market ordinals in older recordings are not band ranks; unknown ranks stay unknown",
             "continuous quote replay keeps GTC stops across polls; positions exit at the closing minute, and a "
             "market exit whose recorded path ends fills once against the last observed book",
             "missing regular-hours price paths, unresolved exits and overnight carries veto promotion",
@@ -278,19 +286,19 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
     changed = _stamp_day(feedback.get("at")) if isinstance(feedback, dict) else None
     if changed and changed > (state.get("last_change_day") or ""):
         state["last_change_day"] = changed
-    if in_flight:
-        return advance(pipeline, state, config, now, recorded)
-    if selected and state.get("stage") == "promoted":
-        stopped = _after_promotion(pipeline, state, now, today, feedback)
-        if stopped is not None:
-            return stopped
     pending = summary["pending_compaction"]
     if pending:
         done = summary["compacted_now"]
         return _finish(pipeline, state, "blocked_data",
                        f"compacting recorded days: {done} done this run, {len(pending)} still waiting; continues on the next hourly run",
                        _progress("compacting", done, done + len(pending), "days", 1.0, "continues automatically"))
-    eligible, required = summary["eligible_days"], gates["min_eligible_days"]
+    if in_flight:
+        return advance(pipeline, state, config, now, recorded)
+    if selected and state.get("stage") == "promoted":
+        stopped = _after_promotion(pipeline, state, now, today, feedback)
+        if stopped is not None:
+            return stopped
+    eligible, required = recorded["eligible_days"], gates["min_eligible_days"]
     if eligible < required:
         completed = recorded["completed_days"]
         rate = _rate(eligible, completed, 1.0) if completed else 1.0
@@ -352,7 +360,7 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
     if config.timed_trailing_mode:
         members = [item["day"] for item in days][-180:]
         base = evaluate(pipeline, members, config)
-        problems = [key for key in ("errors", "missing_signals", "open_exposure", "trailing_quote_gaps",
+        problems = [key for key in ("errors", "missing_signals", "open_exposure", "entry_quote_gaps", "trailing_quote_gaps",
                                     "truncated_trailing_replay") if base.get(key)]
         if problems:
             recorded.update(baseline_trades=base["trades"], unverifiable_window=problems)
@@ -456,14 +464,19 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
     return advance(pipeline, state, config, now, recorded)
 
 
-def _frozen_problem(store: Any, window: dict[str, Any]) -> str | None:
+def _frozen_problem(store: Any, window: dict[str, Any], *, continuous: bool) -> str | None:
     known = {item["day"]: item["fingerprint"] for item in store.days()}
+    if continuous:
+        inserted = next((day for day in known if window["first_day"] <= day <= window["last_day"]
+                         and day not in window["days"]), None)
+        if inserted is not None:
+            return inserted
     return next((day for day, fingerprint in window["days"].items() if known.get(day) != fingerprint), None)
 
 
 def advance(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime, recorded: dict[str, Any]) -> dict[str, Any]:
     selected, window = state["candidate"], state["window"]
-    problem = _frozen_problem(pipeline.store, window)
+    problem = _frozen_problem(pipeline.store, window, continuous=config.timed_trailing_mode)
     if problem:
         _archive_report(pipeline.root, f"{selected['version']}-dataset-changed", state)
         state = _begin(state, config)
@@ -547,6 +560,13 @@ def _stress(pipeline: Any, state: dict[str, Any], config: BotConfig, candidate: 
     return True
 
 
+def _shadow_cutoff(last_day: str, selected_at: str) -> str:
+    selected = datetime.fromisoformat(selected_at)
+    if selected.tzinfo is None:
+        raise ValueError("shadow cutoff requires an aware selection timestamp")
+    return max(last_day, selected.astimezone(EASTERN).date().isoformat())
+
+
 def _shadow(pipeline: Any, state: dict[str, Any], config: BotConfig, candidate: BotConfig) -> dict[str, Any]:
     """Replay days after the frozen window in order, stopping at the first prefix with enough paired trades."""
     window, need = state["window"], RECORDED_MINIMUMS["shadow"]
@@ -556,12 +576,13 @@ def _shadow(pipeline: Any, state: dict[str, Any], config: BotConfig, candidate: 
     base_keys: set[str] = set()
     cand_keys: set[str] = set()
     pipeline.activity = "replaying the forward shadow"
+    # A late upload can be new to the store without being prospective. Use whole sessions after the freeze.
+    cutoff = _shadow_cutoff(window["last_day"], state["candidate"]["selected_at"])
+    forward = [item for item in pipeline.store.days() if item["day"] > cutoff][:RECORDED_GATES["max_shadow_days"]]
     if config.timed_trailing_mode:
         days: list[str] = []
         base_all = cand_all = combine_days([])
-        for item in pipeline.store.days():
-            if item["day"] <= window["last_day"]:
-                continue
+        for item in forward:
             days.append(item["day"])
             base_all = evaluate(pipeline, days, config)
             cand_all = evaluate(pipeline, days, candidate)
@@ -571,9 +592,9 @@ def _shadow(pipeline: Any, state: dict[str, Any], config: BotConfig, candidate: 
                 "first_day": days[0] if days else None, "last_day": days[-1] if days else None,
                 "paired_trades": len(set(base_all["trade_keys"]) & set(cand_all["trade_keys"])),
                 "required_paired_trades": need, "unverifiable_days": {}}
-    for item in pipeline.store.days():
+    for item in forward:
         day = item["day"]
-        if not item["eligible"] or day <= window["last_day"]:
+        if not item["eligible"]:
             continue
         base = pipeline.replay_day(day, config)
         problems = [key for key in ("errors", "missing_signals", "open_exposure") if base.get(key)]
@@ -599,7 +620,8 @@ def _shadow_stage(pipeline: Any, state: dict[str, Any], config: BotConfig, candi
     window, selected, gates, need = state["window"], state["candidate"], RECORDED_GATES, RECORDED_MINIMUMS["shadow"]
     shadow = state["shadow"] = _shadow(pipeline, state, config, candidate)
     paired = shadow["paired_trades"]
-    after = _since(pipeline.store, window["last_day"])
+    cutoff = _shadow_cutoff(window["last_day"], selected["selected_at"])
+    after = _since(pipeline.store, cutoff)
     if paired < need:
         if after >= gates["max_shadow_days"]:
             _reject(pipeline, state, "rejected_shadow",
@@ -610,7 +632,7 @@ def _shadow_stage(pipeline: Any, state: dict[str, Any], config: BotConfig, candi
                                                          len(window["days"])))
         return _finish(pipeline, state, "awaiting_forward_shadow",
                        f"candidate passed walk-forward, holdout, significance and stress; the forward shadow (days after "
-                       f"{window['last_day']}) has {paired} of {need} paired trades; about "
+                       f"{cutoff}) has {paired} of {need} paired trades; about "
                        f"{_days_text(max(1, math.ceil((need - paired) / rate)))}",
                        _progress("forward_shadow", paired, need, "paired trades", rate, "promotes automatically if the shadow passes"))
     if not acceptable(shadow["baseline"], shadow["candidate"], need) or not math.isfinite(float(shadow["baseline"]["closed_drawdown"])):
@@ -625,7 +647,7 @@ def _shadow_stage(pipeline: Any, state: dict[str, Any], config: BotConfig, candi
                        f"passed since the last execution change ({last_change}); it promotes afterwards",
                        _progress("interval", waited, gates["min_interval_days"], "days", 1.0, "promotes automatically"))
     live = _live_config(pipeline.root)
-    if live is not None and _knobs(live) != _knobs(config):
+    if live is not None and (fixed_fingerprint(live) != fixed_fingerprint(config) or _knobs(live) != _knobs(config)):
         _archive_report(pipeline.root, f"{selected['version']}-baseline-changed", state)
         fresh = _begin(state, config)
         fresh["recorded"] = recorded
@@ -641,12 +663,14 @@ def _promote(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datet
     held = {"baseline": state["holdout"]["baseline"], "candidate": state["holdout"]["candidate"]}
     baselines = [state["baseline_training"], *(fold["baseline"] for fold in walk), held["baseline"], shadow["baseline"]]
     audit = {"tier": "recorded", "coverage_mode": COVERAGE, "source": SOURCE, "ready": True, "dataset_id": window["dataset_id"],
+             **({"entry_policy": entry_policy(config)} if config.timed_trailing_mode else {}),
              "fingerprint": window["fingerprint"], "first_day": window["first_day"], "last_day": window["last_day"],
              "trading_days": len(window["days"]), "day_hashes": window["days"], "directions": "long_only",
              "provenance_scope": "Recorded by the bot's own recorder and fingerprinted by file hash; no vendor provenance, "
                                  "delisted universe or borrow history exists."}
     promotion = {"version": selected["version"], "parameters": selected["parameters"], "previous": _knobs(config),
-                 "promoted_at": now.isoformat(), "policy": POLICY, "fixed_fingerprint": fixed_fingerprint(config),
+                 "selected_at": selected["selected_at"], "promoted_at": now.isoformat(),
+                 "policy": POLICY, "fixed_fingerprint": fixed_fingerprint(config),
                  "tier": "recorded", "rollback_trades": RECORDED_MINIMUMS["shadow"],
                  "rollback_drawdown": max(float(result["closed_drawdown"]) for result in baselines),
                  "training": {"baseline": state["baseline_training"], "candidate": selected["training"]},
@@ -690,6 +714,13 @@ def valid_recorded_promotion(promotion: Any) -> bool:
             return False
         if not acceptable(held["baseline"], held["candidate"], quotas["holdout"], improvement=False):
             return False
+        previous = ""
+        for part in (training, *folds, held):
+            days = sorted(part["baseline"]["by_day"])
+            if (not days or set(days) != set(part["candidate"]["by_day"]) or not set(days) <= hashes.keys()
+                    or days[0] <= previous):
+                return False
+            previous = days[-1]
         if not significance(promotion["version"], [*folds, held])["passed"]:
             return False
         stress = evidence["stress"]
@@ -701,7 +732,9 @@ def valid_recorded_promotion(promotion: Any) -> bool:
         shadow = evidence["shadow"]
         base, cand, days = shadow["baseline"], shadow["candidate"], shadow["days"]
         paired = len(set(base.get("trade_keys", [])) & set(cand.get("trade_keys", [])))
-        if (not days or days != sorted(set(days)) or days[0] <= audit["last_day"] or set(base["by_day"]) != set(days)
+        cutoff = _shadow_cutoff(audit["last_day"], promotion["selected_at"])
+        if (not days or len(days) > gates["max_shadow_days"] or days != sorted(set(days))
+                or days[0] <= cutoff or set(base["by_day"]) != set(days)
                 or set(cand["by_day"]) != set(days) or shadow["paired_trades"] != paired or paired < quotas["shadow"]
                 or not acceptable(base, cand, quotas["shadow"]) or not math.isfinite(float(base["closed_drawdown"]))):
             return False

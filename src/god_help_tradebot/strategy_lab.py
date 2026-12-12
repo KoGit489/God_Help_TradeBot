@@ -40,6 +40,7 @@ from typing import Any, Callable, Iterable, NamedTuple
 
 from . import peak
 from . import state as bot_state
+from .backtest import research_strategy
 from .config import LAB_BOUNDS, LAB_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .monitor import FALLBACK_MIN_VOLUME
 from .orderflow import market_time
@@ -2241,7 +2242,7 @@ def run_strategy_lab(root: str | Path, config: BotConfig, *, now: datetime | Non
     `config` must be the configured baseline, not the settings the lab itself published. Work is resumable: a run
     that hits its budget keeps its progress in `lab-cache/`; thin data produces a waiting report."""
     root = Path(root)
-    config = config if config.daily_peak_mode else regular_session_strategy(config)
+    config = research_strategy(config)
     moment = (now or datetime.now(timezone.utc)).astimezone(EASTERN)
     log = LabLog(Path(log_dir) if log_dir is not None else root)
     try:

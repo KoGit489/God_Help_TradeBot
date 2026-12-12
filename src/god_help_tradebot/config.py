@@ -5,11 +5,12 @@ from .peak import THRESHOLD_BOUNDS
 
 # Ledger epoch for the regular-session main + fallback strategy. A ledger carrying any other
 # label is archived and its win-rate reviews restarted once, so those loggers start from a clean slate.
-# Top Mover history carries over: it grades the picks, which the exit policy does not change.
-STRATEGY_EPOCH = "regular-trailing-v1"
+STRATEGY_EPOCH = "regular-band-trailing-v2"
 # Labels still found on recorded trades; Top Mover grading treats them like the current epoch.
-EARLIER_EPOCHS = ("regular-v1", "regular-close-v2", "regular-peak-v3")
+EARLIER_EPOCHS = ("regular-v1", "regular-close-v2", "regular-peak-v3", "regular-trailing-v1")
 REGULAR_SCAN_LEAD_MINUTES = 30
+BAND_MIN_PRICE = 1.0
+BAND_MAX_PRICE = 20.0
 
 # Exit settings the strategy lab may publish; a value is applied only inside these bounds
 # (see research.lab_parameters). Everything else about the peak exit is fixed or per-tier adaptive.
@@ -187,7 +188,7 @@ class BotConfig:
 def regular_session_strategy(config: BotConfig) -> BotConfig:
     """Pin the regular-session contract, even when upgrading an older VPS configuration.
 
-    Main and inverse fallback retain their entry selection and schedule. Entries
+    Main and inverse fallback require affordable $1-$20 entries. Entries
     are CORE market orders. The initial 10% broker stop becomes a fixed 0.5%
     trailing stop at 10:00 Eastern (immediately for later entries). The bot
     tightens a GTC stop-market order. A position the trail has not closed is
@@ -195,7 +196,9 @@ def regular_session_strategy(config: BotConfig) -> BotConfig:
     minute before an early close); there is no peak exit and no overnight carry.
     """
     return replace(config, daily_peak_mode=True, timed_trailing_mode=True,
-                   scan_lead_minutes=REGULAR_SCAN_LEAD_MINUTES, fallback_after_minutes=0, account_price_priority=True,
+                   scan_lead_minutes=REGULAR_SCAN_LEAD_MINUTES, fallback_after_minutes=0, account_price_priority=False,
+                   min_symbol_price=BAND_MIN_PRICE, max_symbol_price=BAND_MAX_PRICE,
+                   max_spread_percent=5.0, fallback_max_spread_percent=5.0,
                    highest_score_priority=True, full_account_allocation=True,
                    allow_shorts=True, allow_fallback=True, paradox_fallback=True, stop_pct=0.10, native_stop_orders=True,
                    trade_review_enabled=True, research_enabled=True, max_trades_per_day=1)

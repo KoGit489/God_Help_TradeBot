@@ -4,9 +4,12 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from .config import BotConfig
 from .paper import Quote
+from .schedule import EASTERN, get_trading_session
 
 Row = dict[str, Any]
+ENTRY_CHAIN_SECONDS = 120  # snapshots, confirmation and the execution quote for one entry check
 
 
 def source_time(value: Any) -> datetime | None:
@@ -37,6 +40,12 @@ def _known(row: Row, when: datetime) -> bool:
     return asof is not None and available is not None and asof <= available <= when
 
 
+def entry_report_known(row: Row, when: datetime, *, max_age_seconds: int | None = None) -> bool:
+    stamp = source_time(row.get("asof"))
+    return (stamp is not None and stamp <= when and _known(row, when)
+            and (max_age_seconds is None or fresh(stamp, when, max_age_seconds)))
+
+
 def observed_quote(row: Row, when: datetime) -> Quote | None:
     if (row.get("reference_price_basis", "observed_trade") != "observed_trade"
             or not _known(row, when)):
@@ -50,6 +59,26 @@ def observed_quote(row: Row, when: datetime) -> Quote | None:
         return quote if executable(quote, when) else None
     except (KeyError, InvalidOperation):
         return None
+
+
+def entry_book_symbols(snapshots: list[Row], quotes: list[Row], when: datetime, config: BotConfig) -> set[str]:
+    """Coverage only, not a selection screen: observed, in-band books within the widest permitted spread."""
+    session = get_trading_session(when.astimezone(EASTERN).date())
+    if session is None or not session.market_open <= when < session.exit_time:
+        return set()
+    candidates = {row["symbol"] for row in snapshots if type(row.get("price")) in (int, float)
+                  and config.accepts_price(row["price"])}
+    cap = Decimal(str(max(config.max_spread_percent, config.fallback_max_spread_percent)))
+    result = set()
+    for row in quotes:
+        if row.get("symbol") not in candidates:
+            continue
+        quote = observed_quote(row, when)
+        if (quote is not None and quote.asof is not None and quote.asof >= session.market_open
+                and all(config.accepts_price(float(value)) for value in (quote.bid, quote.ask, quote.last))
+                and (quote.ask - quote.bid) * 200 <= cap * (quote.bid + quote.ask)):
+            result.add(quote.symbol)
+    return result
 
 
 def observed_borrow(row: Any, when: datetime) -> bool | None:

@@ -12,9 +12,9 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .backtest import ExecutionStress, _snapshot_from, load_timeline, merge_observations, run_research_backtest
+from .backtest import ExecutionStress, _snapshot_from, load_timeline, merge_observations, research_strategy, run_research_backtest
 from .config import LAB_BOUNDS, LAB_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
-from .execution_evidence import observed_borrow, observed_quote, source_time
+from .execution_evidence import ENTRY_CHAIN_SECONDS, entry_book_symbols, entry_report_known, observed_borrow, observed_quote
 from .schedule import EASTERN, order_window_open
 
 
@@ -27,7 +27,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "regular-trailing-v1-market-close-exit-v18"
+EXECUTION_RULES = "regular-band-trailing-gainer-execution-v19"
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
                    "rejected_stress", "rejected_shadow", "promotion_unapplied")
 # Every promotion must survive each scenario, including thin books while entries are open.
@@ -102,14 +102,24 @@ def compatible_parameters(config: BotConfig, parameters: Any) -> bool:
         parameters[key] == getattr(config, key) for key in BOUNDS if key != "exit_chase_polls"))
 
 
+def entry_policy(config: BotConfig) -> dict[str, Any]:
+    from .topmovers import MOVER_RANK_RULES
+    return {"strategy_epoch": STRATEGY_EPOCH, "min_price": config.min_symbol_price, "max_price": config.max_symbol_price,
+            "max_spread_percent": config.max_spread_percent, "fallback_max_spread_percent": config.fallback_max_spread_percent,
+            "mover_rank_rules": MOVER_RANK_RULES, "affordability": "simulated buying power including market-order headroom"}
+
+
 def fixed_fingerprint(config: BotConfig) -> str:
     from .selection_signals import SELECTION_RULES
     fixed = {key: value for key, value in asdict(config).items() if key not in BOUNDS and key not in LAB_PARAMETERS}
     fixed["execution_rules"] = EXECUTION_RULES
     fixed["selection_rules"] = SELECTION_RULES
     if config.timed_trailing_mode:
+        from .topmovers import MOVER_RANK_RULES
         from .trailing import TRAILING_RULES
         fixed["trailing_rules"] = TRAILING_RULES
+        fixed["strategy_epoch"] = STRATEGY_EPOCH
+        fixed["mover_rank_rules"] = MOVER_RANK_RULES
     return hashlib.sha256(json.dumps(fixed, sort_keys=True).encode()).hexdigest()
 
 
@@ -118,9 +128,14 @@ def _candidate_version(parameters: dict[str, Any], dataset: str, fixed: str) -> 
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
 
 
-def _entry_days(steps: list[dict[str, Any]]) -> list[date]:
-    stamps = (datetime.fromisoformat(step["time"]).astimezone(EASTERN) for step in steps if step.get("snapshots"))
-    return sorted({stamp.date() for stamp in stamps if order_window_open(stamp)})
+def _entry_days(steps: list[dict[str, Any]], config: BotConfig) -> list[date]:
+    days = set()
+    for step in steps:
+        when = datetime.fromisoformat(step["time"]).astimezone(EASTERN)
+        if step.get("snapshots") and when.date() not in days and order_window_open(when):
+            if not config.timed_trailing_mode or entry_book_symbols(step["snapshots"], step["quotes"], when, config):
+                days.add(when.date())
+    return sorted(days)
 
 
 def _day(step: dict[str, Any]) -> str:
@@ -194,7 +209,7 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
     augmented += selection_archive.overlay(steps)
     if not steps:
         reasons.append("no historical timeline")
-    days = _entry_days(steps)
+    days = _entry_days(steps, config)
     if not days:
         reasons.append("no regular-session entry observations")
     maximum_available = manifest.get("coverage_mode") == "maximum_available"
@@ -223,18 +238,21 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
     for step in steps:
         when = datetime.fromisoformat(step["time"]).astimezone(EASTERN)
         entry_window = order_window_open(when)
-        candidates = {s["symbol"] for s in step["snapshots"]}
+        roster = {s["symbol"] for s in step["snapshots"]}
+        candidates = (entry_book_symbols(step["snapshots"], step["quotes"], when, config)
+                      if config.timed_trailing_mode else roster)
         for row in step["snapshots"]:
             try:
                 snapshot = _snapshot_from(row, when=when)
                 for field in selection_counts:
-                    selection_counts[field] += int(entry_window and getattr(snapshot, field) is not None)
+                    selection_counts[field] += int(entry_window and snapshot.symbol in candidates
+                                                   and getattr(snapshot, field) is not None)
                 if not all(math.isfinite(v) for v in (snapshot.price, snapshot.change_percent, snapshot.day_high,
                                                        snapshot.day_low, snapshot.bid, snapshot.ask)) or snapshot.price <= 0:
                     raise ValueError("invalid candidate price")
             except (KeyError, ValueError, TypeError, OverflowError):
                 reasons.append("invalid point-in-time candidate snapshot")
-        for symbol in candidates | {q["symbol"] for q in step["quotes"]} | set(step["confirmations"]) | set(step["borrow"]):
+        for symbol in roster | {q["symbol"] for q in step["quotes"]} | set(step["confirmations"]) | set(step["borrow"]):
             if symbol not in by_symbol:
                 reasons.append("historical candidate absent from point-in-time universe")
             else:
@@ -250,20 +268,21 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
             if len(values) != 3 or not all(math.isfinite(value) and value > 0 for value in values) or values[0] > values[1]:
                 reasons.append("invalid quote prices")
             if observed_quote(quote, when) is not None:
-                executable_quotes += int(entry_window)
+                executable_quotes += int(entry_window and (not config.timed_trailing_mode or quote["symbol"] in candidates))
                 books.add(quote["symbol"])
         if entry_window:
             known_borrow = {symbol for symbol, row in step["borrow"].items() if observed_borrow(row, when) is not None}
             borrow_observed += len(candidates & known_borrow)
             missing_borrow += len(candidates - known_borrow)
-            unmatched_quotes += len(candidates - books)
+            requiring_depth = ({row["symbol"] for row in step["snapshots"] if type(row.get("price")) in (int, float)
+                                and config.accepts_price(row["price"])} if config.timed_trailing_mode else roster)
+            unmatched_quotes += len(requiring_depth - books)
         for symbol, reports in step["confirmations"].items():
             for direction, report in reports.items():
                 if not report.get("asof"):
                     reasons.append("historical signal timestamp unavailable")
                     continue
-                asof = source_time(report.get("asof"))
-                if asof is None or asof > when:
+                if not entry_report_known(report, when, max_age_seconds=ENTRY_CHAIN_SECONDS if config.timed_trailing_mode else None):
                     reasons.append("future or unverified signal timestamp")
                 if (direction not in ("bullish", "bearish") or type(report.get("signals_present")) is not int
                         or report["signals_present"] < 0 or not isinstance(report.get("passed"), bool)
@@ -292,6 +311,7 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
             "last_day": str(days[-1]) if days else None, "trading_days": len(days), "symbols": len(by_symbol),
             "signal_observations": signal_counts, "executable_quotes": executable_quotes,
             "selection_signal_observations": selection_counts,
+            **({"entry_policy": entry_policy(config)} if config.timed_trailing_mode else {}),
             "entry_candidates_without_depth": unmatched_quotes, "borrow_observations": borrow_observed,
             "entry_candidates_without_borrow": missing_borrow, "verified_file_hashes": hashes if hashes == manifest.get("sha256") else {},
             "provenance_scope": "Local hashes and dated source references checked; vendor authenticity and completeness require operator verification.",
@@ -304,7 +324,7 @@ def acceptable(baseline: dict[str, Any], candidate: dict[str, Any], minimum: int
     keys = ("net_pnl", "drawdown", "loss_severity", "on_time_exit_rate", "win_rate")
     if any(not isinstance(result, dict) or any(not math.isfinite(float(result.get(key, float("nan")))) for key in keys)
            or result.get("errors") or result.get("missing_signals") or result.get("open_exposure")
-           or result.get("peak_input_gaps") or result.get("truncated_peak_replay")
+           or result.get("entry_quote_gaps") or result.get("peak_input_gaps") or result.get("truncated_peak_replay")
            or result.get("trailing_quote_gaps") or result.get("truncated_trailing_replay")
            or result.get("trades", 0) < minimum for result in (baseline, candidate)):
         return False
@@ -374,7 +394,7 @@ class ResearchPipeline:
 
     def initialize(self, config: BotConfig) -> None:
         self._migrate_policy()
-        config = config if config.daily_peak_mode else regular_session_strategy(config)
+        config = research_strategy(config)
         try:
             previous = read_json(self.root / "baseline.json")
         except ValueError:
@@ -523,7 +543,7 @@ class ResearchPipeline:
 
     def _run(self, now: datetime) -> dict[str, Any]:
         config = _config_from(read_json(self.root / "baseline.json"))
-        config = config if config.daily_peak_mode else regular_session_strategy(config)
+        config = research_strategy(config)
         state = read_json(self.root / "state.json")
         if not isinstance(state, dict):
             state = {"version": 1, "experiments": []}
@@ -592,7 +612,7 @@ class ResearchPipeline:
                 return self.save(state, "blocked_dataset_changed", reason="freeze dataset through holdout/shadow validation; new experiments need new holdout data")
             write_json(self.root / "reports" / f"{selected['version']}.json", state)
             previous_holdout = state["tested_through"]
-            config = _config_from(read_json(self.root / "active-baseline.json"), config)
+            config = research_strategy(_config_from(read_json(self.root / "active-baseline.json"), config))
             write_json(self.root / "baseline.json", asdict(config))
             state = {"version": 1, "experiments": state["experiments"], "audit": audit, "prior_holdout_end": previous_holdout,
                      "execution_rules": EXECUTION_RULES, "fixed_fingerprint": fixed_fingerprint(config), "tier": "history",
@@ -609,7 +629,7 @@ class ResearchPipeline:
                 self.work["reuse"] = "unchanged_training_no_match"
                 return self.save(state, "no_supported_refinement")
             state.pop("training_no_match_key", None)
-            days = _entry_days(steps)
+            days = _entry_days(steps, config)
             holdout_day = days[int(len(days) * 0.8)]
             if state.get("prior_holdout_end"):
                 fresh = [day for day in days if day.isoformat() > state["prior_holdout_end"]]
@@ -617,7 +637,7 @@ class ResearchPipeline:
                     return self.save(state, "blocked_new_holdout")
                 holdout_day = fresh[0]
             development = [step for step in steps if _day(step) < holdout_day.isoformat()]
-            development_days = _entry_days(development)
+            development_days = _entry_days(development, config)
             if len(development_days) < 2:
                 return self.save(state, "blocked_data", reason="insufficient regular-session development dates")
             validation_start = development_days[int(len(development_days) * 0.6)]
@@ -703,7 +723,7 @@ class ResearchPipeline:
         selected = state["candidate"]
         candidate_config = replace(config, **selected["parameters"])
         validation_steps = [step for step in steps if selected["validation_start"] <= _day(step) < selected["holdout_start"]]
-        validation_days = _entry_days(validation_steps)
+        validation_days = _entry_days(validation_steps, config)
         state.setdefault("walk_forward", [])
         for index in range(len(state["walk_forward"]), 3):
             start = validation_days[index * len(validation_days) // 3].isoformat()
@@ -848,6 +868,7 @@ class ExecutionController:
     def __init__(self, root: Path) -> None:
         self.root = root
         self._mover_sync_at: float | None = None
+        self._mover_report_at: str | None = None
         self._lab_sync_at: float | None = None
         self._lab_report_at: str | None = None
         # The configured value of every setting the lab has changed, so a withdrawn publication restores it.
@@ -911,7 +932,7 @@ class ExecutionController:
             summary.events.extend(events)
 
     def sync_top_mover_floor(self, loop: Any, summary: Any) -> None:
-        """Raise (never lower) the persistent top-mover floors the research study recommends."""
+        """Report in-sample board-level suggestions without applying them to live selection."""
         import time
 
         from .monitor import LoopEvent
@@ -921,14 +942,13 @@ class ExecutionController:
         if self._mover_sync_at is not None and clock - self._mover_sync_at < 600:
             return
         self._mover_sync_at = clock
-        ledger = loop.performance_store
-        if ledger is None or not loop.config.daily_peak_mode:
+        if loop.performance_store is None or not loop.config.daily_peak_mode:
             return
         study = read_json(self.root / "top-mover-study.json")
         config = getattr(loop, "_base_config", loop.config)
         recommended = (study.get("recommended") if isinstance(study, dict) and study.get("version") == STUDY_VERSION
                        and study.get("fingerprint") == study_fingerprint(config) else None)
-        if not isinstance(recommended, dict):
+        if not isinstance(recommended, dict) or not study.get("generated_at") or study["generated_at"] == self._mover_report_at:
             return
         best = next((item for item in study.get("combos", []) if isinstance(item, dict)
                      and item.get("list_level") == recommended.get("list") and item.get("top3_level") == recommended.get("top3")), {})
@@ -936,14 +956,13 @@ class ExecutionController:
             level = recommended.get(kind)
             if type(level) is not int or not 0 <= level <= 4:
                 continue
-            before = ledger.top_mover_level(kind)
-            if ledger.raise_top_mover_floor(kind, level, loop._now(), f"research top-mover study {study.get('generated_at')}"):
-                summary.events.append(LoopEvent(
-                    "top_mover_research_floor" if kind == "list" else "top3_mover_research_floor", "account",
-                    f"backtest raised the persistent {kind} floor to {level}/4 (effective level {before}->{ledger.top_mover_level(kind)}); "
-                    f"backtest top3_rate={best.get('top3_rate')} vs level-0 {(study.get('baseline') or {}).get('top3_rate')} "
-                    f"over {best.get('days_with_picks')} days",
-                ))
+            summary.events.append(LoopEvent(
+                "top_mover_study_advisory" if kind == "list" else "top3_mover_study_advisory", "account",
+                f"in-sample {kind} suggestion {level}/4; no holdout or live level change; "
+                f"top3_rate={best.get('top3_rate')} vs level-0 {(study.get('baseline') or {}).get('top3_rate')} "
+                f"over {best.get('days_with_picks')} days",
+            ))
+        self._mover_report_at = study["generated_at"]
 
     def restore(self, loop: Any) -> None:
         self._restore_refinements(loop)
@@ -1019,7 +1038,9 @@ class ExecutionController:
             return
         if (read_json(self.root / "policy.json") != POLICY or not valid_promotion(promotion)
                 or not compatible_parameters(loop._base_config, promotion.get("parameters"))
-                or promotion.get("fixed_fingerprint") != fixed_fingerprint(loop._base_config)):
+                or promotion.get("fixed_fingerprint") != fixed_fingerprint(loop._base_config)
+                or loop._base_config.timed_trailing_mode and
+                promotion["evidence"]["audit"].get("entry_policy") != entry_policy(loop._base_config)):
             summary.events.append(LoopEvent("research_promotion_blocked", "account", "approved execution bounds or validation evidence failed"))
             return
         if any(position.quantity for position in loop.broker.get_positions().values()):
@@ -1028,7 +1049,7 @@ class ExecutionController:
             loop.broker.assert_no_remote_open_orders()
         previous = {key: getattr(loop._base_config, key) for key in BOUNDS}
         recorded = promotion.get("tier") == "recorded"
-        if recorded and promotion.get("previous") != previous:
+        if promotion.get("previous") != previous:
             return  # judged against settings that are no longer the live ones
         refinements["active"] = {"version": promotion["version"], "parameters": promotion["parameters"], "previous": previous,
                                   "fixed_fingerprint": promotion["fixed_fingerprint"],

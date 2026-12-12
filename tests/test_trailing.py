@@ -332,7 +332,7 @@ def recorded_trail(directory, day, *, end=None):
 def test_real_recording_replays_market_trail_and_lab_stresses_without_peak_data(tmp_path):
     import json
     from datetime import date
-    from god_help_tradebot.research import ResearchPipeline, STRESS_SCENARIOS, read_json
+    from god_help_tradebot.research import ResearchPipeline, STRESS_SCENARIOS, read_json, write_json
     from god_help_tradebot.strategy_lab import run_strategy_lab
 
     day = date(2026, 12, 9)
@@ -349,7 +349,13 @@ def test_real_recording_replays_market_trail_and_lab_stresses_without_peak_data(
     assert result["by_day"][day.isoformat()]["trades"] == 1
     assert result["entry_limits"]["main"]["fully_filled"] >= 1
     assert "peak_inputs" not in (data / f"{day.isoformat()}.jsonl").read_text()
-    report = run_strategy_lab(root, config, data_dir=data, now=datetime(2026, 12, 10, 8, tzinfo=EASTERN))
+    stale = {"strategy_epoch": "regular-trailing-v1", "rules": "ten-am-trail-close-market-v2", "status": "measured"}
+    write_json(root / "strategy-lab.json", stale)
+    report = run_strategy_lab(root, replace(config, account_price_priority=True, max_spread_percent=1),
+                              data_dir=data, now=datetime(2026, 12, 10, 8, tzinfo=EASTERN))
+    assert read_json(root / "reports" / "strategy-lab-before-trailing.json") == stale
+    assert (report["entry_policy"]["min_price"], report["entry_policy"]["max_price"],
+            report["entry_policy"]["max_spread_percent"]) == (1, 20, 5)
     assert report["status"] == "measured" and len(report["stress"]) == len(STRESS_SCENARIOS)
     assert report["published"] == {} and read_json(root / "lab-findings.json")["parameters"] == {}
     assert report["work"] == {"replays": 1 + len(STRESS_SCENARIOS), "cache_hits": 0, "skipped": 0}

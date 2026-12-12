@@ -117,13 +117,14 @@ for attempt in {1..30}; do
   systemctl is-active --quiet tradebot
   [[ $(systemctl show tradebot --no-pager -p InvocationID --value) == "$invocation" ]]
   logs=$(journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation" |
-    sed -nE '/\[(account_ready|account_buying_power|regular_session_mode|fallback_policy|daily_reviews_ready|trailing_stop_ready|trade_review_ready|selection_signal_policy)\]/p')
+    sed -nE '/\[(account_ready|account_buying_power|regular_session_mode|fallback_policy|daily_reviews_ready|trailing_stop_ready|trade_review_ready|selection_signal_policy|entry_universe)\]/p')
   if [[ $logs == *"[account_ready]"* && $logs == *"[fallback_policy] enabled=True inverse=True starts=0m"* &&
         $logs == *"scan_until=eligible_pick_or_cutoff; market_only=True; pages_per_poll=3; stop_chunks=distinct"* &&
         $logs == *"scan starts 30 minutes before the open; CORE MARKET entries"* &&
         $logs == *"BOTH tiers have a 10% initial stop, then a 0.5% bot-managed GTC stop-market trail from 10:00 ET"* &&
         $logs == *"if the trail is not hit, a closing-minute MARKET exit (15:59 ET); no peak exit, no overnight carry"* &&
-        $logs == *"[daily_reviews_ready] strategy=regular-trailing-v1"* && $logs == *"paused=False"* &&
+        $logs == *"[daily_reviews_ready] strategy=regular-band-trailing-v2"* && $logs == *"paused=False"* &&
+        $logs == *'[entry_universe] $1-$20 inclusive; base spread cap main=5% fallback=5%'* &&
         $logs == *"[trailing_stop_ready] ten-am-trail-close-market-v2; activation=10:00 America/New_York; trail=0.5%"* &&
         $logs == *"[selection_signal_policy] rules=matched-m5-volume-market-strength-v1"* ]] &&
       grep -Eq 'startup buying power \$[0-9,.]*[1-9][0-9,.]* ' <<<"$logs"; then

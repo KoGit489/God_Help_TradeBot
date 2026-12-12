@@ -3,8 +3,10 @@
 After each trading day's extended close, Webull's gainers/losers lists keep that
 day's final standings until 04:00 on the next trading day. The bot archives them
 once per day (data/top_movers/YYYY-MM-DD.json) and grades every main-strategy
-trade against them: did the ticker finish on its direction's list (gainers for
-longs, losers for shorts), and did it finish in the top 3 of that list?
+trade against them: did the ticker finish among its direction's $1–$20 rows
+(gainers for longs, losers for shorts), and in the top 3 of those rows?
+The benchmark uses the price on the final Webull board, not the bot's fill, the
+prior close or a later quote. Webull returns a bounded board, not every US stock.
 
 Two review loggers grade every five graded main trades with a 4/5 target. Each
 missed review raises a persistent level (0-4) that only ever tightens how the
@@ -16,13 +18,14 @@ the unchanged strategy. Fallback selection is never affected.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-from .config import EARLIER_EPOCHS, PEAK_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
+from .config import BAND_MAX_PRICE, BAND_MIN_PRICE, EARLIER_EPOCHS, PEAK_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .schedule import (
     EASTERN, equity_order_session, extended_close, get_trading_session, last_trading_minute,
     scan_window_open, trading_period_day, trading_period_start,
@@ -33,6 +36,7 @@ LIST_TYPES = ("DAY_1", "PRE_MARKET", "AFTER_MARKET")
 OPENING_DAY_STRATEGIES = ("premarket-v1", *EARLIER_EPOCHS, STRATEGY_EPOCH)
 SIDES = {"gainers": "DESC", "losers": "ASC"}
 LIST_LIMIT = 200
+MOVER_RANK_RULES = "webull-board-price-1-20-v1"
 TOP_RANK = 3
 # Final-list leaders kept with every graded trade, so a missed review can say who actually led and why.
 LEADER_COUNT = 5
@@ -92,21 +96,57 @@ def session_rank_lists(now: datetime) -> tuple[str, ...]:
     return ()
 
 
-def _side_matches(side: str, change: Any) -> bool:
+def _number(raw: Any) -> float | None:
+    if isinstance(raw, bool):
+        return None
     try:
-        value = float(change)
-    except (TypeError, ValueError):
-        return False
-    return value > 0 if side == "gainers" else value < 0
+        value = float(raw)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def board_price(row: dict[str, Any]) -> float | None:
+    """Price on this provider board at capture, never a later quote or the bot's fill."""
+    return _number(row.get("price") if row.get("price") is not None else row.get("close"))
+
+
+def _band_board(rows: Sequence[dict[str, Any]] | None, side: str) -> list[dict[str, Any]] | None:
+    """Rankable subset of the returned Webull board (not an exchange-wide price-filtered feed).
+
+    None means a missing board or a row whose eligibility/placement cannot be established.
+    An empty list means no returned row qualified. Preserve the provider's move ordering.
+    """
+    if rows is None:
+        return None
+    eligible: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        change = _number(row.get("change_ratio"))
+        if change is None:
+            return None
+        if (side == "gainers" and change <= 0) or (side == "losers" and change >= 0):
+            continue
+        price = board_price(row)
+        if price is None or price <= 0:
+            return None
+        if BAND_MIN_PRICE <= price <= BAND_MAX_PRICE:
+            symbol = str(row.get("symbol") or "").strip().upper()
+            if not symbol:
+                return None
+            if symbol not in seen:
+                eligible.append(row)
+                seen.add(symbol)
+    return eligible[:LIST_LIMIT]
 
 
 def list_rank(rows: Sequence[dict[str, Any]] | None, symbol: str, side: str) -> tuple[int | None, float | None]:
-    """1-based position of `symbol` on a list, if it is listed with a move in the list's direction."""
+    """1-based position among direction-matching $1–$20 rows on this provider board."""
     symbol = symbol.upper()
-    for index, row in enumerate(rows or ()):
-        if str(row.get("symbol") or "").upper() == symbol:
-            if not _side_matches(side, row.get("change_ratio")):
-                return None, None
+    for index, row in enumerate(_band_board(rows, side) or ()):
+        if str(row["symbol"]).strip().upper() == symbol:
             return index + 1, round(float(row["change_ratio"]) * 100, 4)
     return None, None
 
@@ -118,12 +158,14 @@ def live_ranks(lists: dict[str, list[dict[str, Any]]]) -> dict[str, dict[str, in
         side = key.split(":", 1)[0]
         if side not in ranks:
             continue
-        for index, row in enumerate(rows[:LIST_LIMIT]):
-            symbol = str(row.get("symbol") or "").strip().upper()
-            if symbol and _side_matches(side, row.get("change_ratio")):
-                current = ranks[side].get(symbol)
-                if current is None or index + 1 < current:
-                    ranks[side][symbol] = index + 1
+        board = _band_board(rows, side)
+        if board is None:
+            # A row of unknown price could displace every later rank. Do not certify this poll.
+            return {"gainers": {}, "losers": {}}
+        for index, row in enumerate(board, 1):
+            symbol = str(row["symbol"]).strip().upper()
+            if index < ranks[side].get(symbol, LIST_LIMIT + 1):
+                ranks[side][symbol] = index
     return ranks
 
 
@@ -160,14 +202,13 @@ def applicable_lists(trade: dict[str, Any]) -> tuple[str, ...]:
 
 def list_leaders(rows: Sequence[dict[str, Any]] | None, side: str, count: int = LEADER_COUNT) -> list[dict[str, Any]]:
     """The tickers that ACTUALLY held the top spots of a final list, with the numbers behind their moves."""
-    leaders = []
-    for index, row in enumerate(list(rows or ())[:count]):
+    leaders: list[dict[str, Any]] = []
+    for index, row in enumerate((_band_board(rows, side) or [])[:count]):
         symbol = str(row.get("symbol") or "").strip().upper()
-        if not symbol or not _side_matches(side, row.get("change_ratio")):
-            continue
         item: dict[str, Any] = {"rank": index + 1, "symbol": symbol,
-                                "change_percent": round(float(row["change_ratio"]) * 100, 2)}
-        for name, field in (("price", "price"), ("volume", "volume"), ("relative_volume", "relative_volume_10d")):
+                                "change_percent": round(float(row["change_ratio"]) * 100, 2),
+                                "price": board_price(row)}
+        for name, field in (("volume", "volume"), ("relative_volume", "relative_volume_10d")):
             try:
                 value = float(row[field])
             except (KeyError, TypeError, ValueError):
@@ -198,6 +239,7 @@ def investigation_text(line: dict[str, Any], review: dict[str, Any]) -> str:
     if leaders:
         led = "the list was actually led by " + "; ".join(
             f"#{item['rank']} {item['symbol']} {item['change_percent']:+.1f}%"
+            + (f" at ${item['price']:g}" if item.get("price") is not None else "")
             + (f" on {item['relative_volume']:.1f}x relative volume" if "relative_volume" in item else "")
             for item in leaders
         )
@@ -221,20 +263,31 @@ def _leader_reason(item: dict[str, Any]) -> str:
 
 
 def grade_trade(trade: dict[str, Any], lists: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """Grade the entry-day pick against available band-priced final standings, not the exit fill."""
     side = "losers" if trade["direction"] == "short" else "gainers"
-    placements = {}
+    placements: dict[str, dict[str, Any]] = {}
     for name in applicable_lists(trade):
-        rank, change = list_rank(lists.get(f"{side}:{name}"), trade["symbol"], side)
-        placements[name] = {"rank": rank, "change_percent": change}
+        rows = lists.get(f"{side}:{name}")
+        if (name == "DAY_1" and not rows) or _band_board(rows, side) is None:
+            return {"status": "unavailable", "reason": f"missing or unrankable $1-$20 board: {side}:{name}",
+                    "best_rank": None, "side": side, "rank_rules": MOVER_RANK_RULES}
+        rank, change = list_rank(rows, trade["symbol"], side)
+        reported_price = next((board_price(row) for row in rows or ()
+                               if str(row.get("symbol") or "").strip().upper() == trade["symbol"].upper()), None)
+        placements[name] = {"rank": rank, "change_percent": change, "board_price": reported_price}
     ranked = [(item["rank"], name) for name, item in placements.items() if item["rank"] is not None]
     best_rank, best_list = min(ranked) if ranked else (None, None)
     return {"status": "graded", "side": side, "lists": placements, "best_rank": best_rank, "best_list": best_list,
+            "rank_rules": MOVER_RANK_RULES,
             "on_list": best_rank is not None, "top3": best_rank is not None and best_rank <= TOP_RANK,
             "leaders": list_leaders(lists.get(f"{side}:DAY_1"), side)}
 
 
 def _trim(row: dict[str, Any]) -> dict[str, Any]:
-    return {field: row.get(field) for field in _ROW_FIELDS if row.get(field) is not None}
+    trimmed = {field: row.get(field) for field in _ROW_FIELDS if row.get(field) is not None}
+    if "price" not in trimmed and row.get("close") is not None:
+        trimmed["price"] = row["close"]
+    return trimmed
 
 
 def _dominant_trade_day(rows: Iterable[dict[str, Any]]) -> date | None:
@@ -267,8 +320,9 @@ def fetch_mover_lists(broker: Any, list_types: Sequence[str] = LIST_TYPES,
             rows = payload.get("data") if isinstance(payload, dict) else payload
             if not isinstance(rows, list):
                 raise ValueError(f"top mover list {side}:{list_type} has no rows")
-            lists[f"{side}:{list_type}"] = [_trim(row) for row in rows[:LIST_LIMIT]
-                                             if isinstance(row, dict) and row.get("symbol")]
+            if _band_board(rows, side) is None:
+                raise ValueError(f"unrankable {side}:{list_type} board: missing price or ranking data")
+            lists[f"{side}:{list_type}"] = [_trim(row) for row in rows]
     return lists
 
 
@@ -290,13 +344,19 @@ class MoverListArchive:
         except (OSError, ValueError):
             return None
         lists = payload.get("lists") if isinstance(payload, dict) else None
-        if payload.get("day") != day.isoformat() or not isinstance(lists, dict) or not lists or any(
+        if not isinstance(payload, dict) or payload.get("day") != day.isoformat() or not isinstance(lists, dict) or any(
             not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows) for rows in lists.values()
         ):
+            return None
+        if any(not lists.get(f"{side}:DAY_1") or _band_board(lists[f"{side}:DAY_1"], side) is None for side in SIDES):
             return None
         return lists
 
     def save(self, day: date, lists: dict[str, list[dict[str, Any]]], captured_at: datetime) -> None:
+        if not lists.get("gainers:DAY_1") or not lists.get("losers:DAY_1"):
+            raise ValueError("final DAY_1 gainers/losers lists are empty")
+        if any(_band_board(rows, key.split(":", 1)[0]) is None for key, rows in lists.items()):
+            raise ValueError("unrankable final board: missing price or ranking data")
         self.root.mkdir(parents=True, exist_ok=True)
         payload = {"day": day.isoformat(), "captured_at": captured_at.isoformat(),
                    "source": "webull_screener_change_ratio", "limit": LIST_LIMIT, "lists": lists}
@@ -308,7 +368,7 @@ class MoverListArchive:
                 fetch: Callable[[Any], dict[str, list[dict[str, Any]]]] = fetch_mover_lists) -> date | None:
         """Archive the capturable day's lists once; returns the day archived, else None."""
         day = capturable_day(now)
-        if day is None or self.path(day).exists():
+        if day is None or self.load(day) is not None:
             return None
         lists = fetch(broker)
         if not lists.get("gainers:DAY_1") or not lists.get("losers:DAY_1"):
@@ -349,7 +409,7 @@ def apply_mover_levels(items: list[Any], rank_of: Callable[[Any], int | None],
 
 # --- Research backtest: which persistent levels best capture final top-3 movers ---
 
-STUDY_VERSION = 4
+STUDY_VERSION = 6
 STUDY_MIN_DAYS = 10
 STUDY_MIN_COVERAGE = 0.5
 STUDY_MAX_DAYS = 60
@@ -366,8 +426,6 @@ def _study_roster(snapshots: list[Any], config: Any, shorts: bool) -> list[Any]:
         ProfiledCandidate, screen_candidates, screen_fade_candidates, screen_loser_candidates, screen_prepop_candidates,
     )
 
-    snapshots = [snapshot for snapshot in snapshots if snapshot.live_quote_available
-                 and all(config.accepts_price(price) for price in (snapshot.price, snapshot.bid, snapshot.ask))]
     combined = [ProfiledCandidate(candidate, "momentum") for candidate in screen_candidates(snapshots, config)]
     combined += [ProfiledCandidate(candidate, "prepop") for candidate in screen_prepop_candidates(snapshots, config)]
     if shorts:
@@ -411,8 +469,15 @@ def _study_day(path: Path, day: date, lists: dict[str, list[dict[str, Any]]], co
                     or (last is not None and when - last < sample)):
                 continue
             try:
-                snapshots = [_snapshot_from(item, when=when) for item in json.loads(line).get("snapshots") or ()]
-            except (KeyError, TypeError, ValueError):
+                rows = json.loads(line).get("snapshots") or []
+                # The recorder keeps only a rotated subset of candidates. A historical global rank
+                # cannot be reconstructed by renumbering that subset, even if its own rows have prices.
+                if not rows or any(row.get("mover_rank_rules") != MOVER_RANK_RULES for row in rows):
+                    continue
+                snapshots = [_snapshot_from(item, when=when) for item in rows]
+                snapshots = [item for item in snapshots
+                             if all(config.accepts_price(price) for price in (item.price, item.bid, item.ask))]
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
                 continue
             if not any(snapshot.gainer_rank is not None or snapshot.loser_rank is not None for snapshot in snapshots):
                 continue
@@ -450,6 +515,7 @@ def study_fingerprint(config: BotConfig, sample: timedelta = STUDY_SAMPLE) -> st
     fields = {key: value for key, value in dataclasses.asdict(regular_session_strategy(config)).items()
               if key not in PEAK_PARAMETERS}
     payload = {"config": fields, "strategy_epoch": STRATEGY_EPOCH, "selection_rules": SELECTION_RULES, "study": STUDY_VERSION,
+               "rank_rules": MOVER_RANK_RULES,
                "sample": sample.total_seconds(), "limit": LIST_LIMIT}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
@@ -466,6 +532,7 @@ def run_top_mover_study(data_dir: str | Path, config: BotConfig, *, now: datetim
     lists. Finished days are cached, so each is scanned once. A pair is
     recommended only with >= 10 days of picks, >= 50% of level 0/0's coverage,
     a strictly better top-3 rate, and no worse list rate than level 0/0.
+    The same days select and score the pair: this is advisory, never live-policy evidence.
     """
     data_dir = Path(data_dir)
     config = regular_session_strategy(config)
@@ -535,6 +602,8 @@ def run_top_mover_study(data_dir: str | Path, config: BotConfig, *, now: datetim
         else:
             reason = "no_combination_beats_level_0"
     return {"version": STUDY_VERSION, "fingerprint": fingerprint, "generated_at": now.isoformat(),
+            "rank_rules": MOVER_RANK_RULES, "grade_basis": "returned DAY_1 rows at final board price",
+            "advisory_only": True, "validation": "in_sample_no_holdout",
             "archived_days_examined": len(results),
             "days_with_ranked_steps": len(ranked), "ranked_steps": sum(result["steps"] for result in ranked),
             "sample_minutes": int(sample.total_seconds() // 60), "baseline": baseline, "combos": combos,
@@ -546,7 +615,7 @@ def run_top_mover_study(data_dir: str | Path, config: BotConfig, *, now: datetim
 
 
 __all__ = [
-    "KINDS", "LIST_TYPES", "MAX_LEVEL", "MoverListArchive", "TOP_RANK", "adjustment_text", "applicable_lists",
+    "KINDS", "LIST_TYPES", "MAX_LEVEL", "MOVER_RANK_RULES", "MoverListArchive", "TOP_RANK", "adjustment_text", "applicable_lists",
     "apply_mover_levels", "capturable_day", "capture_closed", "capture_window", "fetch_mover_lists",
     "grade_trade", "investigation_text", "list_leaders", "list_rank", "live_ranks", "next_trading_day",
     "rank_cutoff", "review_level", "run_top_mover_study", "session_rank_lists", "study_fingerprint", "trade_day",

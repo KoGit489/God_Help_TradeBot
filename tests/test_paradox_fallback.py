@@ -84,8 +84,7 @@ def test_price_priority_selects_highest_affordable_qualified_stock(monkeypatch):
 
 @pytest.mark.parametrize("fallback", [False, True])
 @pytest.mark.parametrize("bearish", [False, True])
-@pytest.mark.parametrize("price", [0.50, 300.0])
-def test_regular_tiers_choose_by_read_then_affordability_and_refresh_balance(tmp_path, monkeypatch, fallback, bearish, price):
+def test_regular_tiers_choose_by_read_then_affordability_and_refresh_balance(tmp_path, monkeypatch, fallback, bearish):
     from dataclasses import replace
     from god_help_tradebot.config import regular_session_strategy
     from god_help_tradebot.monitor import LoopSummary
@@ -97,11 +96,14 @@ def test_regular_tiers_choose_by_read_then_affordability_and_refresh_balance(tmp
     loop = MonitorLoop(broker, config, now_provider=_open_now,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "test"))
     monkeypatch.setattr(loop, "_passes_confirmation", lambda *args, **kwargs: True)
+    price = 6
     snapshots = []
     for symbol, scale, volume in (("BEST", 2, 0.5 if fallback else 8),
                                   ("NEXT", 1, 0.75 if fallback else 5),
                                   ("CHEAPER", 0.25, 1 if fallback else 3),
-                                  ("PRICIER", 2.5, 1.25 if fallback else 2.5)):
+                                  ("PRICIER", 2.5, 1.25 if fallback else 2.5),
+                                  ("PENNY", 0.1, 0.1 if fallback else 15),
+                                  ("EXPENSIVE", 4, 0.1 if fallback else 15)):
         value = price * scale
         change = (1 if fallback else 6) * (-1 if bearish else 1)
         read = _snapshot(symbol, value, change, volume, value if bearish else value * 0.94,
@@ -109,7 +111,7 @@ def test_regular_tiers_choose_by_read_then_affordability_and_refresh_balance(tmp
         snapshots.append(replace(read, bid=value, ask=value))
         broker.last_quotes[symbol] = Quote(symbol, Decimal(str(value)), Decimal(str(value)), Decimal(str(value)))
 
-    for power, expected in ((price * 3, "BEST"), (price * 1.5, "NEXT"), (price * 0.6, "CHEAPER")):
+    for power, expected in ((1000, "BEST"), (price * 1.5, "NEXT"), (price * 0.6, "CHEAPER")):
         broker.cash = Decimal(str(power))
         selected, is_fallback = loop._select_candidate(snapshots, LoopSummary())
         assert (selected.candidate.snapshot.symbol, is_fallback) == (expected, fallback)
@@ -129,17 +131,17 @@ def test_regular_tiers_skip_a_pick_whose_live_quote_became_unaffordable(tmp_path
     from god_help_tradebot.monitor import LoopSummary
     from god_help_tradebot.state import EquityPerformanceStore
 
-    broker = PaperBroker(100)
+    broker = PaperBroker(10)
     broker.get_buying_power = lambda: broker.cash
     loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_open_now,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "test"))
     monkeypatch.setattr(loop, "_passes_confirmation", lambda *args, **kwargs: True)
     snapshots = [
-        replace(_snapshot("BEST", 90, 6, 0.5 if fallback else 8, 84, 90), bid=90, ask=90),
-        replace(_snapshot("NEXT", 80, 6, 1 if fallback else 4, 75, 80), bid=80, ask=80),
+        replace(_snapshot("BEST", 9, 6, 0.5 if fallback else 8, 8.4, 9), bid=9, ask=9),
+        replace(_snapshot("NEXT", 8, 6, 1 if fallback else 4, 7.5, 8), bid=8, ask=8),
     ]
-    broker.last_quotes["BEST"] = Quote("BEST", Decimal("101"), Decimal("101"), Decimal("101"))
-    broker.last_quotes["NEXT"] = Quote("NEXT", Decimal("80"), Decimal("80"), Decimal("80"))
+    broker.last_quotes["BEST"] = Quote("BEST", Decimal("10.1"), Decimal("10.1"), Decimal("10.1"))
+    broker.last_quotes["NEXT"] = Quote("NEXT", Decimal("8"), Decimal("8"), Decimal("8"))
     chosen, is_fallback = loop._select_candidate(snapshots, LoopSummary())
     assert (chosen.candidate.snapshot.symbol, is_fallback) == ("NEXT", fallback)
 
@@ -153,16 +155,16 @@ def test_regular_entry_refreshes_funds_again_at_submission(tmp_path, monkeypatch
     from god_help_tradebot.state import EquityPerformanceStore
 
     broker = PaperBroker(1000)
-    funds = iter([Decimal("1000"), Decimal("600"), Decimal("310")])
+    funds = iter([Decimal("100"), Decimal("60"), Decimal("10.30")])
     broker.get_buying_power = lambda: next(funds)
-    quote = Quote("PICK", Decimal("300"), Decimal("300"), Decimal("300"))
+    quote = Quote("PICK", Decimal("10"), Decimal("10"), Decimal("10"))
     broker.last_quotes["PICK"] = quote
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "test")
     loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_open_now,
                        performance_store=ledger)
     monkeypatch.setattr(loop, "_passes_confirmation", lambda *args, **kwargs: True)
-    snapshot = replace(_snapshot("PICK", 300, -6 if bearish else 6, 1 if fallback else 5,
-                                 300 if bearish else 280, 320 if bearish else 300), bid=300, ask=300)
+    snapshot = replace(_snapshot("PICK", 10, -6 if bearish else 6, 1 if fallback else 5,
+                                 10 if bearish else 9, 11 if bearish else 10), bid=10, ask=10)
     summary = LoopSummary()
     chosen = loop._select_candidate([snapshot], summary)
     assert chosen is not None

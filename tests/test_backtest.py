@@ -326,14 +326,14 @@ def test_a_rejected_closing_exit_is_settled_instead_of_left_as_open_exposure(tmp
 
 
 def test_compact_day_rebuilds_each_entry_attempt_as_one_executable_step(tmp_path):
-    from god_help_tradebot.recorded_history import read_compact
+    from god_help_tradebot.recorded_history import COMPACT_VERSION, read_compact
 
     day, raw, meta, path = _compacted(tmp_path)
     steps = list(read_compact(path))
     assert (meta["lines"], meta["steps"], meta["entry_steps"], meta["eligible"], meta["drops"], meta["placeholders"]) == (
         19, 13, 1, True, {}, 3)
     assert meta["hash"] == hashlib.sha256(raw.read_bytes()).hexdigest()
-    assert meta["compact"] == f"{day.isoformat()}-{meta['hash'][:12]}-c3.jsonl"
+    assert meta["compact"] == f"{day.isoformat()}-{meta['hash'][:12]}-c{COMPACT_VERSION}.jsonl"
     entry = steps[2]  # the 09:30 attempt: snapshots, confirmations and the executable quote are one step
     assert entry["time"] == rd.at(day, "09:30:02").isoformat() and [row["symbol"] for row in entry["snapshots"]] == ["TEST"]
     assert entry["quotes"][0]["asof"] == entry["time"] and entry["confirmations"]["TEST"]["bullish"]["passed"] is True
@@ -405,6 +405,8 @@ def test_compact_day_accepts_a_session_written_by_the_real_monitor_and_recorder(
     from god_help_tradebot.recorder import SessionRecorder
     from god_help_tradebot.screen import MarketSnapshot
     from god_help_tradebot.selection_signals import SELECTION_RULES, window
+    from god_help_tradebot.topmovers import MOVER_RANK_RULES
+    from god_help_tradebot.backtest import _snapshot_from
 
     day = rd.trading_days(1)[0]
     clock = [rd.at(day, "09:00:00")]
@@ -414,7 +416,8 @@ def test_compact_day_accepts_a_session_written_by_the_real_monitor_and_recorder(
         values = dict(selection_history_days=4, selection_asof=window(clock[0])[1].isoformat(),
                       same_time_relative_volume=3.1, market_relative_strength=1.2) if signals else {}
         return MarketSnapshot("TEST", 10.0, 3.0, 300_000, 100_000, 9.99, 10.01, 9.0, 11.0, open_price=9.8,
-                              previous_close=9.7, gainer_rank=2, selection_rules=SELECTION_RULES, **values)
+                              previous_close=9.7, gainer_rank=2, mover_rank_rules=MOVER_RANK_RULES,
+                              selection_rules=SELECTION_RULES, **values)
 
     def book(price):
         return Quote("TEST", Decimal(str(price - 0.01)), Decimal(str(price + 0.01)), Decimal(str(price)),
@@ -438,6 +441,11 @@ def test_compact_day_accepts_a_session_written_by_the_real_monitor_and_recorder(
     steps = list(read_compact(tmp_path / "compact" / meta["compact"]))
     entry = steps[0]
     assert [row["symbol"] for row in entry["snapshots"]] == ["TEST"]
+    row, = entry["snapshots"]
+    assert _snapshot_from(row, when=datetime.fromisoformat(entry["time"])).gainer_rank == 2
+    assert _snapshot_from({**row, "mover_rank_rules": None}).gainer_rank is None
+    with pytest.raises(ValueError, match="invalid observed mover rank"):
+        _snapshot_from({**row, "gainer_rank": True})
     assert entry["confirmations"]["TEST"]["bullish"]["passed"] is True and entry["quotes"][0]["asof"] == entry["time"]
     assert [bool(step["snapshots"]) for step in steps] == [True, False, False, False]
 

@@ -4,7 +4,7 @@ Private workspace for a Webull trading bot; test and validate before live tradin
 
 ## Current status
 
-The installed sandbox strategy (`regular-trailing-v1`) trades one ticker per day in the
+The sandbox strategy (`regular-band-trailing-v2`) trades at most one ticker per day in the
 **regular session** (holidays and early closes come from the exchange calendar).
 
 - **09:00 ET pre-open scan, main tier.** The strongest confirmed read (news, patterns,
@@ -51,10 +51,20 @@ The installed sandbox strategy (`regular-trailing-v1`) trades one ticker per day
   minute. If the bot was down through the close, the position is exited at market at the
   next open (`reason=missed_prior_close`); the GTC stop protects it meanwhile, but an
   overnight gap can fill far beyond it. No new entry is made after the closing minute starts.
-- **No fixed share-price band on either tier.** The bot skips unaffordable picks for
-  the next eligible candidate, refreshing buying power before scans, selection and
-  submission. A screener price can nominate a candidate but cannot price an order.
-  Once invested, it waits rather than switching tickers.
+- **$1-$20 entry band, inclusive, on both tiers.** At submission the bid, ask and last
+  must still be in band. Buying power is refreshed before scanning, selection and submission:
+  with $12 available, for example, the ask must be at most $11.76 for one whole share
+  after 2% market-order headroom. It tries the best eligible affordable pick rather than
+  the cheapest ticker; it never dips below $1 to force a trade. A market fill can slip
+  outside the quoted band. Neither this rule nor the spread cap blocks protective exits.
+- **Main targets continuing gainers, not just large overnight gaps.** Unusual volume,
+  position in the day's range and existing confirmation still matter. A momentum long
+  above the usual gain ceiling (default +20%) can qualify if it is above its observed
+  open and in the upper quarter of its range. This continuation gets a bounded +0.05
+  ranking preference. Pre-pop, fade, bearish momentum and inverse fallback remain.
+  Both tiers start with a 5% bid-ask spread ceiling (percent of midpoint); main loss
+  reviews can tighten it to 4%, and tighter books still score better. Crossing a 5%
+  spread can cost more than the entire 0.5% trail distance.
 - **Two additional selection inputs.** Completed five-minute bars provide
   same-time-of-day relative volume and price strength relative to the mean SPY/QQQ
   return over the same window. Each contributes at most +/-0.05 to ranking. Missing,
@@ -69,9 +79,16 @@ The installed sandbox strategy (`regular-trailing-v1`) trades one ticker per day
   archived by the deploy script, not deleted. Startup logs `[trailing_stop_ready]`, and every
   trail step is logged as `trailing_stop_armed` / `trailing_stop_confirmed` (or
   `trailing_stop_exit` when the bot exits itself).
-- **Review epoch (`regular-trailing-v1`).** The exit policy changed, so win-rate grades and
-  the execution refinement measured under the peak exit are archived, not deleted, and
-  restart. The Top Gainer/Loser and Top-3 histories and the profit reserve carry over.
+- **Review epoch (`regular-band-trailing-v2`).** Actual fills and previous reviews are
+  retained, but win-rate, mover-list and Top-3 batches, adaptive levels and execution
+  refinements restart: unfiltered ranks are not evidence about the new universe.
+  Both tiers' actual wins and losses count even if the market fill slipped outside
+  the entry band. The two mover reviews grade main trades against Webull's returned
+  gainer/loser rows, filtered by each row's **final board price** before ranking.
+  These aren't exchange-wide ranks. A stock bought at $19 that closes at $25 can
+  be a win without being on that final in-band leaderboard.
+  The separate mover study compares 25 combinations of rank restrictions; it reports
+  recommendations but cannot change a live setting on that in-sample evidence.
 - **Strategy Lab (fixed-policy audit).** The research worker replays the bot's own recorded
   quotes through the real order logic for the fixed 10:00 / 0.5% policy with the
   closing-minute market exit, continuously across days, and reports trades, P&L, drawdown,
@@ -83,10 +100,12 @@ The installed sandbox strategy (`regular-trailing-v1`) trades one ticker per day
   closes, a replayed market exit whose recorded path ends there fills once against the last
   observed book (with the modeled slippage and fees) instead of drifting into a later session.
 - **Execution backtester.** A separate, credential-free worker can tune only
-  `exit_chase_polls` (1, 2 or 4) for the market exits. It replays recorded completed days
-  continuously, needs 10 eligible days and a 58-trade baseline window (20 training, three
+  `exit_chase_polls` (1, 2 or 4) for the market exits. It replays completed recorded days
+  using simulated buying power and observed quotes. The recorded tier validates long
+  execution only because it lacks point-in-time short borrow. It needs 10 eligible days
+  and a 58-trade baseline window (20 training, three
   folds of 10, 8 holdout), and promotes a setting only if it fills at least as many trades as
-  the baseline and beats it on training, every fold, the holdout and every stress scenario,
+  the baseline, beats it on training and is no worse on each validation fold, holdout and stress scenario,
   with a 5 bps effect and a positive day-clustered bootstrap bound, and then wins 8 more
   paired trades on later days. Any replay where the trail could not be followed (a quote gap
   while armed, or a position still open when the data ends) vetoes promotion, and a candidate
@@ -94,7 +113,14 @@ The installed sandbox strategy (`regular-trailing-v1`) trades one ticker per day
   a promotion only while flat and rolls it back if its first 8 live trades lose money. At one
   trade a day a first promotion is months away, and most runs will honestly report no change.
   The hourly `[execution_research]` log reports the tier, days, trades, replay and cache counts
-  and the blocker.
+  and the blocker. An old global mover rank is not substituted for an in-band rank,
+  and backfilling an old recording is not prospective shadow evidence.
+- **Rationale, not proof of an edge.** [SoundHound after Nvidia's stake disclosure](https://finance.yahoo.com/news/nvidias-investment-soundhound-sends-shares-225213724.html)
+  traded at $3.42 (+55%) after the open, below its premarket surge;
+  [Summit after trial results](https://www.yahoo.com/news/summit-shares-surge-cancer-drug-113132518.html)
+  closed at $19.14. Both illustrate why timestamped news and observed follow-through are
+  more useful to test than simply buying yesterday's winner. Neither example was used
+  as training data or as evidence that the new entry rule is profitable.
 - **Logs and history are retained.** When the epoch changes, the deploy script moves the
   previous logs into the release backup folder and the new epoch starts fresh ones.
 
