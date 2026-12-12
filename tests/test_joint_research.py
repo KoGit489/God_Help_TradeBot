@@ -21,9 +21,9 @@ from god_help_tradebot.state import EquityPerformanceStore
 from god_help_tradebot.topmovers import MoverListArchive
 
 
-def board(data, day, symbol="TEST"):
+def board(data, day, symbol="TEST", price=12, change=0.2):
     archive = MoverListArchive(data / "top_movers")
-    lists = {"gainers:DAY_1": [{"symbol": symbol, "price": 12, "change_ratio": 0.2}],
+    lists = {"gainers:DAY_1": [{"symbol": symbol, "price": price, "change_ratio": change}],
              "losers:DAY_1": [{"symbol": "DOWN", "price": 5, "change_ratio": -0.2}]}
     archive.save(day, lists, rd.at(day, "21:00:00"))
     return archive
@@ -87,6 +87,11 @@ def test_joint_replay_uses_real_logger_grading_seed_and_board_cache_invalidation
     assert pipeline.store.days()[0]["fingerprint"] != fingerprint
     assert revised["logger_evidence"]["rows"][0]["top3"] is False
     assert pipeline.work["replays"] == 2
+    # The replayed pick was entered in the band, so finishing at $38 (from a $19 start) is still a hit on both.
+    board(data, day, "TEST", price=38, change=1.0)
+    runner = pipeline.replay_window([day.isoformat()], config)
+    assert {key: runner["logger_evidence"]["rows"][0][key] for key in ("on_list", "top3")} == {"on_list": True, "top3": True}
+    assert pipeline.work["replays"] == 3
     reweighted = pipeline.replay_window([day.isoformat()], replace(config, confirmation_profile=1))
     assert reweighted["missing_signals"] > 0  # old fixture has no component/threshold observations
 

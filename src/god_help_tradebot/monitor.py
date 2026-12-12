@@ -1723,7 +1723,9 @@ class MonitorLoop:
         if self._mover_review_at is not None and clock - self._mover_review_at < 300:
             return
         self._mover_review_at = clock
-        from .topmovers import TOP_RANK, capturable_day, capture_closed, grade_trade, investigation_text, trade_day
+        from .topmovers import (
+            TOP_RANK, capturable_day, capture_closed, grade_trade, investigation_text, placement_text, trade_day,
+        )
 
         now = self._now()
         store = self.performance_store
@@ -1758,11 +1760,11 @@ class MonitorLoop:
                                                 f"{day.isoformat()} {result['reason']}; excluded from the 4/5 reviews"))
             else:
                 side = "Top Gainer" if result["side"] == "gainers" else "Top Loser"
-                where = f"#{result['best_rank']} on {result['best_list']}" if result["on_list"] else "not listed"
+                where = placement_text(result)
                 summary.events.append(LoopEvent("top_mover_result", trade["symbol"],
-                                                f"{trade['direction']} {day.isoformat()}: $1-$20 {side} list {'hit' if result['on_list'] else 'miss'} ({where})"))
+                                                f"{trade['direction']} {day.isoformat()}: $1-$20-start {side} list {'hit' if result['on_list'] else 'miss'} ({where})"))
                 summary.events.append(LoopEvent("top3_mover_result", trade["symbol"],
-                                                f"{trade['direction']} {day.isoformat()}: $1-$20 {side} top {TOP_RANK} {'hit' if result['top3'] else 'miss'} ({where})"))
+                                                f"{trade['direction']} {day.isoformat()}: $1-$20-start {side} top {TOP_RANK} {'hit' if result['top3'] else 'miss'} ({where})"))
             for review in reviews:
                 kind = "top_mover" if review["kind"] == "list" else "top3_mover"
                 listed = "finished on their Top Gainer/Loser list" if review["kind"] == "list" else f"finished top {TOP_RANK} on their list"

@@ -1,4 +1,4 @@
-"""Use the live logger's cohorts and final-board grader, never final ranks as entry features."""
+"""Use the live logger's cohorts and start-price grader, never final ranks as entry features."""
 
 import hashlib
 import json
@@ -9,7 +9,7 @@ from typing import Any, TypeGuard
 from .schedule import EASTERN
 from .topmovers import MoverListArchive, grade_trade, trade_day
 
-LOGGER_RULES = "three-loggers-four-of-five-v1"
+LOGGER_RULES = "three-loggers-four-of-five-v2"
 
 
 def board_fingerprint(data: Path, day: str) -> str:

@@ -86,9 +86,11 @@ The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per 
   refinements restart: capped-policy results are not evidence for the uncapped policy.
   Both tiers' actual wins and losses count even if the market fill slipped outside
   the entry band. The two mover reviews grade main trades against Webull's returned
-  gainer/loser rows, filtered by each row's **final board price** before ranking.
-  These aren't exchange-wide ranks. A stock bought at $19 that closes at $25 can
-  be a win without being on that final in-band leaderboard.
+  gainer/loser rows, keeping the rows whose move **started** at $1-$20 (board price /
+  (1 + change), i.e. the previous close) before ranking. The pick itself always counts
+  when the bot entered it at $1-$20, wherever it finished: a stock bought at $19 that
+  runs to $38 is a hit if it ranks on that list or in its top 3. These aren't
+  exchange-wide ranks.
   The separate mover study compares 25 combinations of rank restrictions; it reports
   recommendations but cannot change a live setting on that in-sample evidence.
 - **Strategy Lab (joint selection/execution evidence).** The research worker replays the bot's own recorded
@@ -120,7 +122,7 @@ The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per 
   market day, not by identical symbol. **Each stage must also meet all three logger targets**:
   at least five observations per logger, at least 80% hits overall and 4/5 in every complete
   five-trade batch, with no loss of main-trade coverage or logger hit rates against baseline.
-  Win-rate includes both tiers; mover and Top-3 grade main only, using the live in-band grader.
+  Win-rate includes both tiers; mover and Top-3 grade main only, using the live start-price grader.
   Missing final boards, starting review state, confirmation inputs or historical short-borrow
   decisions veto promotion; unknown borrow is not treated as a rejection that authorizes a different pick.
   Any replay where the trail could not be followed (a quote gap
@@ -131,8 +133,8 @@ The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per 
   without usable logger evidence it rolls back rather than declaring success. At one
   trade a day a first promotion is months away, and most runs will honestly report no change.
   The hourly `[execution_research]` log reports the tier, days, trades, replay and cache counts
-  and the blocker. An old global mover rank is not substituted for an in-band rank,
-  and backfilling an old recording is not prospective shadow evidence.
+  and the blocker. A global mover rank, or one measured on final board prices, is not substituted
+  for a start-price rank, and backfilling an old recording is not prospective shadow evidence.
 - **Collection and retained history.** The recorder stores confirmation components and their
   observed thresholds for a bounded three-read main cohort before selection (the live check
   reuses those same-poll reports), plus a daily isolated review-state seed. After position management,

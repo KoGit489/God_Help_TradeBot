@@ -98,9 +98,9 @@ def test_trades_are_graded_on_their_direction_list_across_the_sessions_they_held
     assert applicable_lists(premarket) == ("DAY_1", "PRE_MARKET")
     assert grade_trade(premarket, lists) | {"lists": None} == {
         "status": "graded", "side": "gainers", "lists": None, "best_rank": 1, "best_list": "PRE_MARKET",
-        "on_list": True, "top3": True, "rank_rules": topmovers.MOVER_RANK_RULES,
-        "leaders": [{"rank": 1, "symbol": "XXX", "change_percent": 90.0, "price": 5.0},
-                    {"rank": 2, "symbol": "AAA", "change_percent": 40.0, "price": 5.0}]}  # the wrong-way STALE row is excluded
+        "on_list": True, "top3": True, "rank_rules": topmovers.MOVER_RANK_RULES, "entered_in_band": False,
+        "leaders": [{"rank": 1, "symbol": "XXX", "change_percent": 90.0, "start_price": 2.63, "price": 5.0},
+                    {"rank": 2, "symbol": "AAA", "change_percent": 40.0, "start_price": 3.57, "price": 5.0}]}  # the wrong-way STALE row is excluded
     assert applicable_lists(_trade(opened=(10, 0), closed=(11, 0))) == ("DAY_1",)
     late = _trade("LATE", opened=(15, 30), closed=(19, 0))
     assert applicable_lists(late) == ("DAY_1", "AFTER_MARKET")
@@ -173,19 +173,72 @@ def test_fetch_mover_lists_never_returns_a_partial_capture():
         fetch_mover_lists(_webull(_ListScreener(lists, status=429)))
 
 
+def _moved(symbol, start, change, when="2026-11-30T19:59:00-05:00"):
+    """A board row whose listed move started at `start`: board price = start * (1 + change)."""
+    return {"symbol": symbol, "change_ratio": change, "price": round(start * (1 + change), 4), "last_trade_time": when}
+
+
 @pytest.mark.parametrize("side, direction, sign", [("gainers", "long", 1), ("losers", "short", -1)])
-def test_band_rows_are_ranked_before_top_three_and_leader_selection(side, direction, sign):
-    rows = [_row(symbol, (1 - i / 10) * sign) | {"price": price} for i, (symbol, price) in enumerate(
-        [("PENNY", 0.99), ("ABOVE", 20.01), ("LOW", 1), ("HIGH", "20.00"), ("THIRD", 10), ("FOURTH", 11)])]
+def test_rows_are_ranked_by_where_their_move_started_before_top_three_and_leader_selection(side, direction, sign):
+    rows = [_moved(symbol, start, (0.9 - i / 10) * sign) for i, (symbol, start) in enumerate(
+        [("PENNY", 0.99), ("ABOVE", 20.01), ("LOW", 1), ("HIGH", 20), ("THIRD", 10), ("FOURTH", 11)])]
     lists = {f"{side}:DAY_1": rows}
     trade = _trade("THIRD", direction)
     result = grade_trade(trade, lists)
     assert (result["best_rank"], result["top3"]) == (3, True)
-    assert [row["symbol"] for row in result["leaders"]] == ["LOW", "HIGH", "THIRD", "FOURTH"]
-    assert topmovers.live_ranks(lists)[side] == {"LOW": 1, "HIGH": 2, "THIRD": 3, "FOURTH": 4}
-    # The pick entered in-band but finished outside it: it isn't on this final board.
-    crossed = grade_trade({**trade, "symbol": "ABOVE", "entry_average_price": "10"}, lists)
-    assert not crossed["on_list"] and crossed["lists"]["DAY_1"]["board_price"] == 20.01
+    assert [(row["symbol"], row["start_price"]) for row in result["leaders"]] == [
+        ("LOW", 1.0), ("HIGH", 20.0), ("THIRD", 10.0), ("FOURTH", 11.0)]
+    # A live rank is the place a candidate would be graded at if the bot entered it in the band now.
+    assert topmovers.live_ranks(lists)[side] == {"PENNY": 1, "ABOVE": 1, "LOW": 1, "HIGH": 2, "THIRD": 3, "FOURTH": 4}
+    # The bot entered ABOVE in the band, so it counts wherever its listed move started or finished.
+    entered = grade_trade({**trade, "symbol": "ABOVE", "entry_average_price": "19.50"}, lists)
+    assert (entered["best_rank"], entered["top3"], entered["entered_in_band"]) == (1, True, True)
+    assert [row["symbol"] for row in entered["leaders"]][:2] == ["ABOVE", "LOW"]
+    assert topmovers.placement_text(entered).endswith("; started $20.01, board $%.2f; entered at $1-$20"
+                                                      % rows[1]["price"])
+    # Entered above $20 and started above $20: not a $1-$20 mover.
+    outside = grade_trade({**trade, "symbol": "ABOVE", "entry_average_price": "20.02"}, lists)
+    assert not outside["on_list"] and outside["lists"]["DAY_1"]["start_price"] == 20.01
+    assert topmovers.placement_text(outside) == "not listed"
+
+
+def test_a_pick_locked_in_at_19_that_runs_to_38_is_a_hit_on_both_mover_loggers():
+    board = [{"symbol": "GAPPER", "change_ratio": 2.0, "price": 66},     # started at $22: not a $1-$20 mover
+             {"symbol": "RUNNER", "change_ratio": 1.0, "price": 38},     # started at $19
+             {"symbol": "CROSSED", "change_ratio": 0.6, "price": 24},    # started at $15
+             {"symbol": "PENNY", "change_ratio": 0.5, "price": 1.5},     # started at $1.00
+             {"symbol": "SUB", "change_ratio": 0.25, "price": 1.2},      # started at $0.96
+             {"symbol": "MID", "change_ratio": 0.2, "price": 6}]         # started at $5
+    lists = {"gainers:DAY_1": board}
+    result = grade_trade({**_trade("RUNNER"), "strategy": STRATEGY_EPOCH, "entry_average_price": "19.00"}, lists)
+    assert (result["on_list"], result["top3"], result["best_rank"]) == (True, True, 1)
+    assert result["lists"]["DAY_1"] == {"rank": 1, "change_percent": 100.0, "board_price": 38.0, "start_price": 19.0}
+    assert topmovers.placement_text(result) == "#1 on DAY_1; started $19.00, board $38.00"
+    assert [(row["symbol"], row["start_price"], row["price"]) for row in result["leaders"]] == [
+        ("RUNNER", 19.0, 38.0), ("CROSSED", 15.0, 24.0), ("PENNY", 1.0, 1.5), ("MID", 5.0, 6.0)]
+    assert grade_trade(_trade("CROSSED"), lists)["best_rank"] == 2
+    assert grade_trade(_trade("GAPPER"), lists)["on_list"] is False
+    assert topmovers.live_ranks(lists)["gainers"] == {"GAPPER": 1, "RUNNER": 1, "CROSSED": 2, "PENNY": 3, "SUB": 4, "MID": 4}
+
+
+def test_a_short_entered_at_19_that_falls_below_5_is_a_hit_and_entries_outside_the_band_are_not():
+    board = [{"symbol": "CRASH", "change_ratio": -0.8, "price": 5},      # started at $25
+             {"symbol": "FADER", "change_ratio": -0.75, "price": 4.75},  # started at $19
+             {"symbol": "DIP", "change_ratio": -0.5, "price": 0.6},      # started at $1.20, finished below $1
+             {"symbol": "SLIDE", "change_ratio": -0.1, "price": 9}]      # started at $10
+    lists = {"losers:DAY_1": board}
+    fader = grade_trade({**_trade("FADER", "short"), "strategy": STRATEGY_EPOCH}, lists)
+    assert (fader["side"], fader["best_rank"], fader["top3"], fader["entered_in_band"]) == ("losers", 1, True, True)
+    assert [row["symbol"] for row in fader["leaders"]] == ["FADER", "DIP", "SLIDE"]
+    assert grade_trade(_trade("SLIDE", "short"), lists)["best_rank"] == 3
+    # The installed strategy enters only on an in-band bid, ask and last, so its pick counts after a $25 start.
+    assert grade_trade({**_trade("CRASH", "short"), "strategy": STRATEGY_EPOCH}, lists)["best_rank"] == 1
+    # Any other trade is judged by its actual average entry.
+    assert grade_trade({**_trade("CRASH", "short"), "entry_average_price": "25"}, lists)["on_list"] is False
+    filled = {**_trade("CRASH", "short"), "entry_notional": "1500", "entry_quantity": 100}
+    assert (topmovers.entered_in_band(filled), grade_trade(filled, lists)["best_rank"]) == (True, 1)
+    for bad in ({"entry_notional": "1500", "entry_quantity": 0}, {"entry_average_price": "NaN"}, {}):
+        assert topmovers.entered_in_band({**_trade("CRASH", "short"), **bad}) is False
 
 
 def test_missing_board_price_is_unknown_not_a_miss_or_promoted_rank(tmp_path):
@@ -333,7 +386,7 @@ def test_discovery_attaches_the_live_session_ranks():
 
 
 def test_limited_discovery_ranks_full_priced_board_before_budget_and_scan_width():
-    rows = [_row("TOO_HIGH", 0.8) | {"price": 25}, _row("ABOVE_BUDGET", 0.5) | {"price": 20}, _row("AAA", 0.2)]
+    rows = [_row("TOO_HIGH", 0.8) | {"price": 40}, _row("ABOVE_BUDGET", 0.5) | {"price": 20}, _row("AAA", 0.2)]
     config = regular_session_strategy(BotConfig(screener_list_limit=1))
     broker = _webull(_ListScreener({"gainers:DAY_1": rows}))
     pick, = discover_market_snapshots(broker, config, allow_shorts=False, now=_at(MONDAY, 10),
@@ -372,8 +425,8 @@ def test_monitor_archives_final_lists_then_grades_main_trades(tmp_path):
     events = _review(loop)
     assert [(event.kind, event.symbol) for event in events] == [
         ("top_mover_capture", "market"), ("top_mover_result", "AAA"), ("top3_mover_result", "AAA")]
-    assert events[1].detail == "long 2026-11-30: $1-$20 Top Gainer list hit (#3 on DAY_1)"
-    assert events[2].detail == "long 2026-11-30: $1-$20 Top Gainer top 3 hit (#3 on DAY_1)"
+    assert events[1].detail == "long 2026-11-30: $1-$20-start Top Gainer list hit (#3 on DAY_1; started $3.57, board $5.00)"
+    assert events[2].detail == "long 2026-11-30: $1-$20-start Top Gainer top 3 hit (#3 on DAY_1; started $3.57, board $5.00)"
     assert len(screener.calls) == 6
     result = ledger.data["top_movers"]["results"][trade["trade_id"]]
     assert (result["status"], result["best_rank"], result["top3"]) == ("graded", 3, True)
@@ -394,7 +447,7 @@ def test_a_trade_carried_past_the_close_is_graded_on_the_lists_of_the_day_it_ope
     assert (held["strategy"], topmovers.trade_day(held), applicable_lists(held)) == (STRATEGY_EPOCH, MONDAY, ("DAY_1",))
     events = _review(loop)
     assert [(event.kind, event.symbol) for event in events] == [("top_mover_result", "HELD"), ("top3_mover_result", "HELD")]
-    assert events[0].detail == "long 2026-11-30: $1-$20 Top Gainer list hit (#1 on DAY_1)"
+    assert events[0].detail == "long 2026-11-30: $1-$20-start Top Gainer list hit (#1 on DAY_1; started $2.63, board $5.00)"
     result = ledger.data["top_movers"]["results"][held["trade_id"]]
     assert (result["status"], result["best_rank"], result["day"]) == ("graded", 1, MONDAY.isoformat())
     assert ledger.top_mover_pending() == []
@@ -428,7 +481,7 @@ def test_monitor_logs_unavailable_grade_when_board_price_is_missing(tmp_path, mo
     })
     event, = _review(loop)
     assert (event.kind, event.symbol) == ("top_mover_unavailable", "AAA")
-    assert "unrankable $1-$20 board" in event.detail and "excluded from the 4/5 reviews" in event.detail
+    assert "unrankable $1-$20 start board" in event.detail and "excluded from the 4/5 reviews" in event.detail
     result = ledger.data["top_movers"]["results"][trade["trade_id"]]
     assert result["status"] == "unavailable" and "on_list" not in result
     assert not ledger.top_mover_pending()
@@ -480,12 +533,13 @@ def test_a_missed_review_investigates_the_real_leaders_and_the_adjustment_persis
         "symbols=RANK1,MID1,MID2,OUT1,OUT2 ranks=[1, 5, 6, None, None]")
     assert detail[("top3_mover_review", "account")].startswith("1/5 main trades finished top 3 on their list; target 4/5;")
     assert detail[("top_mover_investigation", "OUT1")] == (
-        "long 2026-11-30: was not on the list; the list was actually led by #1 RANK1 +40.0% at $5 on 6.0x relative volume; "
-        "#2 L2 +12.0% at $5; #3 L3 +10.0% at $5; #4 L4 +9.0% at $5; #5 MID1 +8.0% at $5 (RANK1: volume surge + outsized move). "
+        "long 2026-11-30: was not on the list; the list was actually led by #1 RANK1 +40.0% from $3.57 to $5 on 6.0x relative volume; "
+        "#2 L2 +12.0% from $4.46 to $5; #3 L3 +10.0% from $4.55 to $5; #4 L4 +9.0% from $4.59 to $5; "
+        "#5 MID1 +8.0% from $4.63 to $5 (RANK1: volume surge + outsized move). "
         "Adjustment now in force (level 1/4, persistent): main candidates already on a live board now rank ahead of unlisted ones.")
     assert detail[("top3_mover_investigation", "MID1")] == (
-        "long 2026-11-30: finished #5; the list was actually led by #1 RANK1 +40.0% at $5 on 6.0x relative volume; "
-        "#2 L2 +12.0% at $5; #3 L3 +10.0% at $5 (RANK1: volume surge + outsized move). Adjustment now in force "
+        "long 2026-11-30: finished #5; the list was actually led by #1 RANK1 +40.0% from $3.57 to $5 on 6.0x relative volume; "
+        "#2 L2 +12.0% from $4.46 to $5; #3 L3 +10.0% from $4.55 to $5 (RANK1: volume surge + outsized move). Adjustment now in force "
         "(level 1/4, persistent): main candidates are ordered by their live board rank.")
     reloaded = EquityPerformanceStore(ledger.path, "account")
     assert (reloaded.top_mover_level("list"), reloaded.top_mover_level("top3")) == (1, 1)

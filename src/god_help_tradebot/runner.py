@@ -409,7 +409,8 @@ def run_bot(
                 loop.peak_news,
                 lambda level, kind, symbol, detail: _log_review_line(logger, review_loggers, level, kind, symbol, detail))
         logger.info("[top_mover_ready] list_level=%s/4 top3_level=%s/4 graded=%s pending=%s research_floor=%s target=4/5 (persistent); "
-                    "ranks among returned Webull rows at final board prices $1-$20, not at entry; "
+                    "ranks among returned Webull rows whose move started at $1-$20 (board price / (1 + change)); "
+                    "the pick also counts when entered at $1-$20, wherever it finished; "
                     "win-rate reviews count actual outcomes, including market slippage",
                     performance_store.top_mover_level("list"), performance_store.top_mover_level("top3"),
                     sum(result["status"] == "graded" for result in movers["results"].values()),

@@ -121,7 +121,8 @@ Each stage additionally requires all three actual logger definitions to pass:
 at least five samples each, >=80% hits overall and >=4 wins in every complete
 five-trade batch. Main coverage and logger rates cannot regress. A profitable
 fallback-only replay cannot satisfy the two main-only mover targets. Final
-Webull boards are filtered by final $1-$20 prices with the live grader; they
+Webull boards are graded with the live start-price grader (rows whose move
+started at $1-$20, plus a pick entered in that band); they
 are outcome labels, never future information given to an earlier entry.
 Replayed mover tightening occurs only after the archived board's capture time.
 
@@ -144,8 +145,10 @@ including sessions with data gaps, stays in the window rather than being cherry-
 
 Startup must include `[joint_research_ready] rules=joint-signal-blends-v1`.
 `research/report.json` explains the current blocker; `strategy-lab.json` includes
-logger metrics and joint-search progress. Research rules/cache version v21 and
-compaction version 6 invalidate old experiment results. **Do not clear logs or
+logger metrics and joint-search progress. Research rules/cache version v22 (mover
+rank rules `webull-start-price-1-20-v2`, logger rules v2) and compaction version 6
+invalidate old experiment results. Live ranks recorded under the earlier final-price
+rule are kept but treated as unranked by replay and the mover study. **Do not clear logs or
 the account ledger:** the default trading blends and strategy epoch are unchanged.
 Old realized outcomes and logger tightening remain. Accepted promotions apply
 only while flat, survive restart, and roll back on live P&L/drawdown or logger
@@ -591,9 +594,17 @@ next trading morning), the bot captures Webull's final Top Gainer and Top Loser
 lists once (DAY_1, PRE_MARKET, AFTER_MARKET; up to 200 rows each) into
 `data/top_movers/YYYY-MM-DD.json`. A capture is refused if the lists still show
 another day's standings. Each completed **main** trade (never fallback) is then
-graded on the DAY_1 lists of the day it opened. Ranks are calculated after filtering the
-returned rows by their final board prices ($1-$20 inclusive), not from exchange-wide
-rank or the entry price. An unverifiable board is not a miss. Both tiers' win-rate
+graded on the DAY_1 lists of the day it opened. The $1-$20 band applies to where a
+listed move **started**, not where it finished: a returned row's start is its board
+price / (1 + its change), i.e. the previous close behind a DAY_1 move, in whole
+cents ($1.00-$20.00 inclusive). Ranks count the rows whose move started in the
+band, plus the pick itself whenever the bot entered it in the band, so a $19 entry
+that runs to $38 is a hit if it holds a place on the list (or in its top 3). A
+competitor that started at $15 and ran to $25 counts; one that started at $22 and
+fell to $18 does not. These are ranks within Webull's returned board, not
+exchange-wide ranks. An unverifiable board (a row without a usable price or change)
+is not a miss. Result lines show both prices, e.g. `long 2026-12-14: $1-$20-start
+Top Gainer list hit (#1 on DAY_1; started $19.00, board $38.00)`. Both tiers' win-rate
 reviews count actual outcomes, including adverse fills outside the quoted entry band.
 
 - `top_mover.log`: did the ticker finish on its direction's list (Top Gainers
@@ -635,13 +646,17 @@ These comparisons use the same sample to choose and score a pair. They are **adv
 only**: they have no independent holdout and cannot set a live floor. Only actual
 graded 4/5 review batches change the effective mover levels in this policy. The
 archive fills with each nightly capture, so expect `insufficient_data` until
-it holds about 10 trading days with picks.
+it holds about 10 trading days with picks. Days recorded before the start-price
+rule carry final-price live ranks, which the study skips, so it counts only days
+recorded since.
 
 Live inputs:
 - **Discovery:** before 09:30, Webull's DAY_1 lists still show the previous
   day's standings, so the pre-open scan ranks live on the PRE_MARKET Top Gainers
   and Losers lists and switches to DAY_1 from the open. Final grading always
-  uses DAY_1.
+  uses DAY_1. A live rank uses the same start-price rule: a candidate's place
+  among rows whose move started at $1-$20, counting itself, because the bot would
+  enter it in the band.
 - **Order flow** now accepts Webull's roughly 15-minute-delayed tick window.
 - **News and market news** fall back to Yahoo Finance RSS headlines when Alpha
   Vantage's `NEWS_SENTIMENT` is unavailable. That endpoint is premium-only on
