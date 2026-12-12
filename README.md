@@ -136,7 +136,7 @@ The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per 
 - **Collection and retained history.** The recorder stores confirmation components and their
   observed thresholds for a bounded three-read main cohort before selection (the live check
   reuses those same-poll reports), plus a daily isolated review-state seed. After position management,
-  a bounded watch follows up to three observed main contenders with timestamped execution
+  a bounded watch follows up to three observed regular-session main contenders with timestamped execution
   books every ten seconds through the close, even after the live trade ends. Missing or
   stale books are reported as `research_capture_gap`. This is a sampled universe, not
   every listed stock; it does not manufacture historical depth, news, short availability

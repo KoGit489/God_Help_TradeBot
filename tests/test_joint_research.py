@@ -191,6 +191,16 @@ def test_collector_retains_alternative_paths_after_entry_and_rejects_undated_boo
     assert _poll_interval(loop, regular_session_strategy(BotConfig()), 30) == 10
 
 
+def test_candidate_watch_is_not_consumed_by_the_premarket_cohort(tmp_path):
+    day = date(2026, 12, 9)
+    recorder = SessionRecorder(tmp_path)
+    early = [MarketSnapshot(**rd.snapshot_row(symbol, 10, 300000)) for symbol in ("OLD1", "OLD2", "OLD3")]
+    opening = [MarketSnapshot(**rd.snapshot_row(symbol, 10, 300000)) for symbol in ("NEW1", "NEW2", "NEW3")]
+    recorder.record_step(rd.at(day, "09:00:00"), early, [])
+    recorder.record_step(rd.at(day, "09:30:00"), opening, [])
+    assert list(recorder.watched) == ["NEW1", "NEW2", "NEW3"]
+
+
 def test_joint_short_replay_needs_observed_borrow_and_compactor_keeps_it(tmp_path):
     from god_help_tradebot.backtest import run_research_backtest
     from god_help_tradebot.recorded_history import RecordedStore

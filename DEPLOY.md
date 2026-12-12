@@ -130,7 +130,7 @@ three-read main cohort before selection (reused by the same live poll), and a da
 isolated logger/adaptive-state seed. Replayed confirmations use their own evolving
 logger threshold, preserving the observed macro/tape adjustment rather than
 reusing the live run's adaptive threshold. A bounded three-candidate watch uses actual
-timestamped depth reads after position management, every ten seconds through
+timestamped depth reads for regular-session contenders after position management, every ten seconds through
 the close. `research_capture_gap` / `recording_gap` identify unusable observations.
 Missing original review state, confirmations, borrow decisions, executable
 books, price paths or final boards block promotion rather than being invented.

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .paper import Quote
+from .schedule import get_trading_session
 from .screen import MarketSnapshot
 
 DEFAULT_DATA_DIR = Path("data")
@@ -48,9 +49,11 @@ class SessionRecorder:
         if self._watch_day != when.date():
             self.watched.clear()
             self._watch_day = when.date()
-        for snapshot in snapshots:
-            if len(self.watched) < 3:
-                self.watched.setdefault(snapshot.symbol, None)
+        session = get_trading_session(when.date())
+        if session is not None and session.market_open <= when < session.market_close:
+            for snapshot in snapshots:
+                if len(self.watched) < 3:
+                    self.watched.setdefault(snapshot.symbol, None)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         step: dict[str, Any] = {
             "time": when.isoformat(),
@@ -88,7 +91,6 @@ class SessionRecorder:
 
     def follow_candidates(self, broker: Any, when: datetime, now_provider: Any = None) -> None:
         """Follow three observed alternatives after protection; use the real timestamped book endpoint."""
-        from .schedule import get_trading_session
         from .execution_evidence import executable
 
         session = get_trading_session(when.date())
