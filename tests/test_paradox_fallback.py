@@ -17,6 +17,10 @@ def _open_now() -> datetime:
     return datetime(2026, 10, 7, 11, 0, tzinfo=EASTERN)
 
 
+def _opening_minute() -> datetime:
+    return datetime(2026, 10, 7, 9, 30, tzinfo=EASTERN)
+
+
 def _snapshot(
     symbol: str,
     price: float,
@@ -93,7 +97,7 @@ def test_regular_tiers_choose_by_read_then_affordability_and_refresh_balance(tmp
     config = regular_session_strategy(BotConfig(min_symbol_price=2, max_symbol_price=5))
     broker = PaperBroker(1000)
     broker.get_buying_power = lambda: broker.cash
-    loop = MonitorLoop(broker, config, now_provider=_open_now,
+    loop = MonitorLoop(broker, config, now_provider=_opening_minute,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "test"))
     monkeypatch.setattr(loop, "_passes_confirmation", lambda *args, **kwargs: True)
     price = 6
@@ -133,7 +137,7 @@ def test_regular_tiers_skip_a_pick_whose_live_quote_became_unaffordable(tmp_path
 
     broker = PaperBroker(10)
     broker.get_buying_power = lambda: broker.cash
-    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_open_now,
+    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_opening_minute,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "test"))
     monkeypatch.setattr(loop, "_passes_confirmation", lambda *args, **kwargs: True)
     snapshots = [
@@ -160,7 +164,7 @@ def test_regular_entry_refreshes_funds_again_at_submission(tmp_path, monkeypatch
     quote = Quote("PICK", Decimal("10"), Decimal("10"), Decimal("10"))
     broker.last_quotes["PICK"] = quote
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "test")
-    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_open_now,
+    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_opening_minute,
                        performance_store=ledger)
     monkeypatch.setattr(loop, "_passes_confirmation", lambda *args, **kwargs: True)
     snapshot = replace(_snapshot("PICK", 10, -6 if bearish else 6, 1 if fallback else 5,
@@ -461,7 +465,7 @@ def test_full_allocation_tries_next_eligible_fallback_or_stands_down(tmp_path, p
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "sandbox")
     loop = MonitorLoop(
         broker, regular_session_strategy(BotConfig()), performance_store=ledger,
-        snapshot_provider=_two_bullish_survivors, now_provider=_open_now, allow_entries=True,
+        snapshot_provider=_two_bullish_survivors, now_provider=_opening_minute, allow_entries=True,
     )
     summary = loop.run_once()
     if permitted is None:
@@ -486,7 +490,7 @@ def test_live_and_lab_fallback_allow_wide_spread_without_a_hidden_cap(tmp_path):
     broker.last_quotes[wide.symbol] = Quote(wide.symbol, Decimal("1"), Decimal("19"), Decimal(str(wide.price)))
     loop = MonitorLoop(broker, config,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "test"),
-                       now_provider=_open_now)
+                       now_provider=_opening_minute)
     chosen = loop._loose_fallback([wide], LoopSummary())
     assert chosen is not None and chosen[0].candidate.snapshot.symbol == wide.symbol
     assert rank_fallback([wide], config)[0][1].symbol == wide.symbol
@@ -510,7 +514,7 @@ def test_loose_fallback_uses_the_tape_only_as_a_tiebreak(tmp_path, monkeypatch, 
     broker._orders = {}
     broker.get_positions = lambda: {}
     broker.get_execution_quote = lambda symbol: Quote(symbol, *map(Decimal, ("3.99", "4.01", "4", "100", "50")))
-    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_open_now,
+    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_opening_minute,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"))
 
     chosen, is_fallback = loop._loose_fallback(_two_bullish_survivors(), LoopSummary())
@@ -529,7 +533,7 @@ def test_fallback_keeps_searching_after_a_page_of_missing_quotes(tmp_path):
     broker = PaperBroker(10_000)
     last = rows[-1].symbol
     broker.last_quotes[last] = Quote(last, *map(Decimal, ("4", "4", "4")))
-    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_open_now,
+    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_opening_minute,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"))
     assert loop._loose_fallback(rows, LoopSummary()) is None
     chosen, _ = loop._loose_fallback(rows, LoopSummary())
@@ -545,7 +549,7 @@ def _tightened_fallback_loop(tmp_path, monkeypatch, level, quotes):
     broker.get_buying_power = lambda: broker.cash
     for symbol, (bid, ask) in quotes.items():
         broker.last_quotes[symbol] = Quote(symbol, Decimal(bid), Decimal(ask), Decimal("4"))
-    return MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_open_now, allow_entries=True,
+    return MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_opening_minute, allow_entries=True,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"),
                        snapshot_provider=_two_bullish_survivors)
 
@@ -580,7 +584,7 @@ def test_fallback_examines_several_pages_in_one_poll_for_an_early_entry(tmp_path
     broker.get_buying_power = lambda: broker.cash
     last = rows[-1].symbol
     broker.last_quotes[last] = Quote(last, *map(Decimal, ("3.99", "4.01", "4")))
-    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_open_now, allow_entries=True,
+    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_opening_minute, allow_entries=True,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"),
                        snapshot_provider=lambda: rows)
     order, = loop.run_once().entries

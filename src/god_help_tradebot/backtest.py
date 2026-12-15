@@ -46,7 +46,8 @@ from .paper import OrderSide, OrderStatus, OrderType, PaperOrder, PaperBroker, P
 from .peak import PeakBar
 from .peakstudies import STUDY_RULES, clean_peak_input, valid_bar
 from .screen import MarketSnapshot, ProfiledCandidate
-from .schedule import EASTERN, equity_order_session, extended_close, get_trading_session, order_window_open, trading_period_day
+from .schedule import (EASTERN, equity_order_session, extended_close, get_trading_session, opening_minute,
+                       opening_scan, order_window_open, trading_period_day)
 from .state import EquityPerformanceStore
 
 
@@ -126,6 +127,7 @@ def _quote_from(data: dict[str, Any]) -> Quote:
         Decimal(str(data["bid_volume"])) if data.get("bid_volume") is not None else None,
         Decimal(str(data["ask_volume"])) if data.get("ask_volume") is not None else None,
         asof=source_time(data.get("asof")),
+        reference_price_basis=data.get("reference_price_basis", "observed_trade"),
     )
     if not all(value.is_finite() and value > 0 for value in (quote.bid, quote.ask, quote.last)) or quote.ask < quote.bid:
         raise ValueError(f"invalid observed quote for {quote.symbol}")
@@ -495,6 +497,8 @@ class _ReplayBroker(PaperBroker):
 
 
 class ResearchBroker(_ReplayBroker):
+    opening_only = False
+
     def __init__(self, starting_cash: float, stress: ExecutionStress) -> None:
         super().__init__(starting_cash)
         self.stress = stress
@@ -547,7 +551,8 @@ class ResearchBroker(_ReplayBroker):
             # A sparse tape must not fill a resting entry with a post-window quote.
             session = get_trading_session(self.now.date())
             assert session is not None
-            self._entry_cutoffs[order.order_id] = session.exit_time
+            self._entry_cutoffs[order.order_id] = (session.market_open + timedelta(minutes=1)
+                                                   if self.opening_only else session.exit_time)
         order.client_order_id = kwargs.get("client_order_id") or f"simulation-{order.order_id}"
         return order
 
@@ -572,7 +577,8 @@ class ResearchBroker(_ReplayBroker):
         if session == "NIGHT" and quote.symbol not in self.overnight_symbols:
             return []
         partial = self.stress.partial_fraction * (self.stress.night_partial_fraction if session == "NIGHT" else 1.0)
-        if order_window_open(self.now):
+        entry_window = opening_minute(self.now) if self.opening_only else order_window_open(self.now)
+        if entry_window:
             partial *= self.stress.entry_partial_fraction
         filled = []
         assert quote.ask_volume is not None and quote.bid_volume is not None
@@ -778,6 +784,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     if ledger.data["trades"] or ledger.data["active"] or ledger.data["orders"] or ledger.data["fallback_scan_day"]:
         raise ValueError("research replay requires a fresh isolated directory")
     broker = ResearchBroker(starting_cash, stress)
+    broker.opening_only = config.timed_trailing_mode
     entry_limits = {tier: {"submitted": 0, "any_fill": 0, "fully_filled": 0} for tier in ("main", "fallback")}
     limit_tiers: dict[int, str] = {}
     if recorded and allow_shorts is None and logger_data is None:
@@ -866,7 +873,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         if archive is not None:
             from .logger_evidence import review_closed_days
             review_closed_days(ledger, archive, when)
-        if config.timed_trailing_mode and order_window_open(when):
+        if config.timed_trailing_mode and opening_scan(when, config.scan_lead_minutes):
             missing += int(bool(step.get("invalid_entry_snapshots")))
         for symbol, raw in step.get("peak_inputs", {}).items():
             observed = clean_peak_input(raw, when.timestamp())
@@ -938,7 +945,8 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         night = equity_order_session(when) == "NIGHT"
         spread_multiplier = Decimal(str(stress.spread_multiplier)) * (
             Decimal(str(stress.night_spread_multiplier)) if night else Decimal("1"))
-        if order_window_open(when):
+        entry_window = opening_minute(when) if config.timed_trailing_mode else order_window_open(when)
+        if entry_window:
             spread_multiplier *= Decimal(str(stress.entry_spread_multiplier))
         for raw in step.get("quotes", []):
             quote = observed_quote(raw, when)
@@ -961,7 +969,8 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         else:
             volumes = {raw["symbol"]: _finite_volume(raw.get("volume")) for raw in rows}
             for symbol, quote in quote_map.items():
-                broker.observe_trade(symbol, when, float(quote.last), volumes.get(symbol))
+                if quote.reference_price_basis == "observed_trade":
+                    broker.observe_trade(symbol, when, float(quote.last), volumes.get(symbol))
         snapshots = []
         if not broker.outage:
             for raw in step.get("snapshots", []) if config.timed_trailing_mode else rows:
@@ -989,7 +998,8 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                     intent_times[event.symbol] = when.isoformat()
                 elif event.kind == "error":
                     errors += 1
-                elif config.timed_trailing_mode and event.kind == "quote_rejected" and order_window_open(when):
+                elif (config.timed_trailing_mode and event.kind == "quote_rejected"
+                      and opening_scan(when, config.scan_lead_minutes)):
                     entry_quote_gaps += 1
         for symbol, trade in ledger.data["active"].items():
             if "research_intent" not in trade:

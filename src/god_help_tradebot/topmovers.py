@@ -34,7 +34,7 @@ from typing import Any, Callable, Iterable, Sequence
 from .config import BAND_MAX_PRICE, BAND_MIN_PRICE, EARLIER_EPOCHS, PEAK_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .schedule import (
     EASTERN, equity_order_session, extended_close, get_trading_session, last_trading_minute,
-    scan_window_open, trading_period_day, trading_period_start,
+    opening_scan, trading_period_day, trading_period_start,
 )
 
 LIST_TYPES = ("DAY_1", "PRE_MARKET", "AFTER_MARKET")
@@ -507,7 +507,7 @@ def apply_mover_levels(items: list[Any], rank_of: Callable[[Any], int | None],
 
 # --- Research backtest: which persistent levels best capture final top-3 movers ---
 
-STUDY_VERSION = 7
+STUDY_VERSION = 8
 STUDY_MIN_DAYS = 10
 STUDY_MIN_COVERAGE = 0.5
 STUDY_MAX_DAYS = 60
@@ -551,6 +551,9 @@ def _study_day(path: Path, day: date, lists: dict[str, list[dict[str, Any]]], co
     buckets = {side: {label: [0, 0] for *_, label in _RANK_BUCKETS} | {"unranked": [0, 0]} for side in SIDES}
     last: datetime | None = None
     steps = 0
+    session = get_trading_session(day)
+    if session is None:
+        raise ValueError("mover study requires a trading session")
     with path.open(encoding="utf-8") as handle:
         for line in handle:
             match = _STEP_TIME.match(line)
@@ -563,8 +566,8 @@ def _study_day(path: Path, day: date, lists: dict[str, list[dict[str, Any]]], co
                 when = stamp.astimezone(EASTERN)
             except ValueError:
                 continue
-            if (when > now or when.date() != day or not scan_window_open(when, lead)
-                    or (last is not None and when - last < sample)):
+            if (when > now or when.date() != day or not opening_scan(when, lead)
+                    or (last is not None and when - last < sample and not (last < session.market_open <= when))):
                 continue
             try:
                 rows = json.loads(line).get("snapshots") or []
@@ -623,7 +626,7 @@ def run_top_mover_study(data_dir: str | Path, config: BotConfig, *, now: datetim
     """Replay recorded main rosters against archived final lists for all 25 level combinations.
 
     Credential-free and streaming (one JSONL line at a time, sampled every 5
-    minutes, from the pre-open scan to the closing-minute exit,
+    minutes, from the pre-open scan through the opening minute,
     graded against DAY_1). This measures roster ordering, not executable
     trades or confirmed peaks. The head under each
     (list, top3) level pair is graded against that day's final Top Gainer/Loser

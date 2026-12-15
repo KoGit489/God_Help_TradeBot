@@ -11,17 +11,24 @@ The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per 
   analytics, order flow and more) is bought if bullish and shorted if bearish, using
   the account's available buying power in whole shares (never a ticker it cannot
   afford), with headroom for a market fill above the quote. No order is sent premarket.
-  From the 09:30 open entries are **CORE MARKET orders**, still gated by a current
-  valid two-sided book, with **no hard spread cap**. Positions above 199,999 shares are entered
+  At **09:30 ET** the bot rechecks its recent confirmed pick against fresh CORE depth,
+  tape and buying power without waiting for another full scan. Entries are **CORE MARKET
+  orders only from 09:30:00 to before 09:31:00 ET**, including follow-up chunks. The bot
+  checks for fills every 2.5 seconds or sooner on an order event, and requires reconciled
+  fills and broker stop coverage before adding shares. At cutoff it requests cancellation
+  of outstanding entries and manages any fills. Missing the window means skipping the trade
+  or retaining a partial allocation, never chasing at 09:40. Neither the exact submission
+  second nor the fill time, price or full investment is guaranteed.
+  Positions above 199,999 shares are entered
   and protected in several chunks, each with a distinct share count, because Webull rejects
   a second working order with identical details.
-- **Fallback tier.** At the open the bot refreshes discovery instead of recycling the
-  premarket list. Once the opening main review finishes without a pick, fallback keeps
+- **Fallback tier.** If necessary, the bot can rescore a recent premarket roster once
+  before refreshing discovery. Once the opening main review finishes without a pick, fallback keeps
   scanning until an eligible candidate appears or entries close. This handoff survives
   a same-day restart; main gets first look again next trading day. Fallback takes
   the weakest eligible read on its current scan and trades it the other way
   (weak bullish: short; weak bearish: buy), checking up to three pages of 12 live quotes
-  per poll. Learned tightening only ranks fallback picks; it never vetoes a pick that
+  per poll, subject to the execution depth budget. Learned tightening only ranks fallback picks; it never vetoes a pick that
   clears the base floors. Fallback maximizes the chance of a daily trade but cannot
   guarantee one: on a day with no affordable, liquid, two-sided quote it stands down.
 - **10% initial stop loss (both tiers, kept).** After each fill the bot places a
@@ -29,12 +36,14 @@ The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per 
   long, 110% for a short). It stays in place until 10:00 ET and remains the floor afterwards:
   the trail can only tighten it, never loosen it. A duplicate rejection is retried with a
   new share count (up to three times) before any emergency exit.
-- **0.5% trailing stop from 10:00 ET (both tiers).** At 10:00 ET (immediately for a later
-  entry) the bot arms a 0.5% trail
-  from the current price: a long's stop is the highest price since activation x 0.995
-  (rounded up to the tick), a short's the lowest x 1.005 (rounded down). The bot tightens
-  the **same** broker-held GTC stop in place (Webull amend), so there is never a second stop
-  or a bare position. A quote older than 30 seconds, or dated in the future, never arms or
+  For a long these protective SELL STOPs can appear before 10:00. They are not immediate
+  market sells, but a stop hit or failed protection can still cause an early exit.
+- **1% trailing stop from 10:00 ET (both tiers).** The first valid quote timestamped at
+  or after 10:00 arms the trail. Without a trade print, the bot follows the bid for longs
+  and ask for shorts. A long's stop is the highest price since activation x 0.99
+  (rounded up to the tick), a short's the lowest x 1.01 (rounded down). The bot tightens
+  each existing broker-held GTC stop in place (Webull amend).
+  A quote older than 30 seconds, or dated in the future, never arms or
   moves the trail. If the broker refuses or does not confirm an amend, the last confirmed
   stop stays working, the bot retries the same target after 30 seconds and, if price crosses
   the trail meanwhile, exits at market itself. Webull's native trailing order is DAY-only,
@@ -50,7 +59,7 @@ The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per 
   MARKET, logged as `eod_flatten ... reason=closing_minute`. The trail is not moved in that
   minute. If the bot was down through the close, the position is exited at market at the
   next open (`reason=missed_prior_close`); the GTC stop protects it meanwhile, but an
-  overnight gap can fill far beyond it. No new entry is made after the closing minute starts.
+  overnight gap can fill far beyond it.
 - **$1-$20 entry band, inclusive, on both tiers.** At submission the bid, ask and last
   must still be in band. Buying power is refreshed before scanning, selection and submission:
   with $12 available, for example, the ask must be at most $11.76 for one whole share
@@ -65,7 +74,7 @@ The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per 
   **Both tiers have no hard bid-ask spread ceiling.** Reviews cannot restore one.
   The spread component still rewards tighter books but saturates at 5% of midpoint;
   it does not distinguish all wider books or guarantee cheap execution. Inverse fallback
-  deliberately chooses weak reads. A wide spread can cost more than the entire 0.5%
+  deliberately chooses weak reads. A wide spread can cost more than the entire 1%
   trail distance or trigger a stop immediately; MARKET orders and stops can slip further.
 - **Two additional selection inputs.** Completed five-minute bars provide
   same-time-of-day relative volume and price strength relative to the mean SPY/QQQ
@@ -91,15 +100,16 @@ The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per 
   when the bot entered it at $1-$20, wherever it finished: a stock bought at $19 that
   runs to $38 is a hit if it ranks on that list or in its top 3. These aren't
   exchange-wide ranks.
-  The separate mover study compares 25 combinations of rank restrictions; it reports
+  The separate mover study compares 25 combinations of rank restrictions on pre-open
+  and opening-minute rosters, not later picks; it reports
   recommendations but cannot change a live setting on that in-sample evidence.
 - **Strategy Lab (joint selection/execution evidence).** The research worker replays the bot's own recorded
-  quotes through the real order logic for the fixed 10:00 / 0.5% policy with the
+  quotes through the real order logic for opening-minute entries and the fixed 10:00 / 1% policy with the
   closing-minute market exit, continuously across days, and reports trades, P&L, drawdown,
   the same-session exit rate and the five
   execution stress scenarios (wider spreads, slippage, partial fills, rejected orders and
   refused stop amends) in `strategy_lab.log`. It never publishes parameters: the 10% stop,
-  the 0.5% trail, the 10:00 activation and the closing-minute exit are fixed. Results are
+  the 1% trail, the 10:00 activation and the closing-minute exit are fixed. Results are
   cached and re-used. It includes all three logger scores and the joint experiment's status,
   training search, significance and shadow progress. A replayed market exit whose recorded path ends fills once against the last
   observed book (with the modeled slippage and fees) instead of drifting into a later session.
@@ -111,8 +121,9 @@ The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per 
   monitor, not an end-of-day winner picker. Completed historical observations seed the
   actual starting logger/adaptive state. Final lists grade outcomes, and influence later
   reviews only after their recorded capture time, never the earlier selection.
-  It needs 10 eligible days
-  (including valid wide books, without inventing missing depth), models fills on the
+  It needs 10 eligible days with an opening-minute candidate and a matching fresh,
+  in-band CORE book. New timestamped two-sided Webull depth with whole-share sizes
+  is usable without a trade print; an unverified midpoint is not. Replay models fills on the
   appropriate bid/ask side plus slippage and fees, and preserves those costs under stress.
   It requires a 58-trade baseline window (20 training, three
   folds of 10, 8 holdout), and promotes a setting only if it fills at least as many trades as
@@ -145,7 +156,7 @@ The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per 
   or paths for unseen candidates. Older bar-only archives cannot validate this strategy's
   sub-minute execution and cannot bypass the joint recorded-data gates. No historical
   borrow feed is supplied automatically. Incomplete old sessions remain diagnostics.
-  This research upgrade preserves the v3 logger history and live defaults; only incompatible
+  This research upgrade preserves the v3 logger history; only incompatible
   research experiments/caches reset. Logs and realized trades are not cleared.
 - **Rationale, not proof of an edge.** [SoundHound after Nvidia's stake disclosure](https://finance.yahoo.com/news/nvidias-investment-soundhound-sends-shares-225213724.html)
   traded at $3.42 (+55%) after the open, below its premarket surge;

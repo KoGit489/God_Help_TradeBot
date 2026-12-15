@@ -5,8 +5,8 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from .config import BotConfig
-from .paper import Quote
-from .schedule import EASTERN, get_trading_session
+from .paper import WEBULL_DEPTH_BASIS, Quote
+from .schedule import EASTERN, get_trading_session, opening_minute
 
 Row = dict[str, Any]
 ENTRY_CHAIN_SECONDS = 120  # snapshots, confirmation and the execution quote for one entry check
@@ -25,7 +25,8 @@ def fresh(stamp: datetime | None, when: datetime, seconds: int) -> bool:
 
 
 def executable(quote: Quote, when: datetime) -> bool:
-    return (quote.reference_price_basis == "observed_trade" and fresh(source_time(quote.asof), when, 30)
+    return (quote.reference_price_basis in ("observed_trade", WEBULL_DEPTH_BASIS)
+            and fresh(source_time(quote.asof), when, 30)
             and all(v.is_finite() and v > 0 for v in (quote.last, quote.bid, quote.ask))
             and quote.bid <= quote.ask
             and all(v is not None and v.is_finite() and v >= 1 for v in (quote.bid_volume, quote.ask_volume)))
@@ -47,15 +48,17 @@ def entry_report_known(row: Row, when: datetime, *, max_age_seconds: int | None 
 
 
 def observed_quote(row: Row, when: datetime) -> Quote | None:
-    if (row.get("reference_price_basis", "observed_trade") != "observed_trade"
-            or not _known(row, when)):
+    basis = row.get("reference_price_basis", "observed_trade")
+    if not _known(row, when):
         return None
     try:
         symbol = row["symbol"]
         if not isinstance(symbol, str) or not symbol.strip():
             return None
         values = [Decimal(str(row.get(key))) for key in ("bid", "ask", "last", "bid_volume", "ask_volume")]
-        quote = Quote(symbol, *values, asof=source_time(row.get("asof")))
+        quote = Quote(symbol, *values, asof=source_time(row.get("asof")), reference_price_basis=basis)
+        if basis == WEBULL_DEPTH_BASIS and quote.last != (quote.bid + quote.ask) / 2:
+            return None
         return quote if executable(quote, when) else None
     except (KeyError, InvalidOperation):
         return None
@@ -65,6 +68,8 @@ def entry_book_symbols(snapshots: list[Row], quotes: list[Row], when: datetime, 
     """Coverage only: observed, in-band books satisfying the current spread policy."""
     session = get_trading_session(when.astimezone(EASTERN).date())
     if session is None or not session.market_open <= when < session.exit_time:
+        return set()
+    if config.timed_trailing_mode and not opening_minute(when):
         return set()
     candidates = {row["symbol"] for row in snapshots if type(row.get("price")) in (int, float)
                   and config.accepts_price(row["price"])}

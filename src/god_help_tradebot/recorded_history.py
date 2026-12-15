@@ -29,11 +29,12 @@ from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping, Sequenc
 from .backtest import MinuteTape, _snapshot_from
 from .config import BotConfig, regular_session_strategy
 from .execution_evidence import ENTRY_CHAIN_SECONDS, entry_book_symbols, fresh, observed_quote, source_time
+from .paper import WEBULL_DEPTH_BASIS
 from .peakstudies import STUDY_RULES, clean_peak_input
 from .schedule import EASTERN, get_trading_session, order_window_open
 from .selection_signals import validate
 
-COMPACT_VERSION = 6
+COMPACT_VERSION = 7
 CAPTURE_BEFORE_OPEN = timedelta(minutes=60)
 CAPTURE_AFTER_CLOSE = timedelta(minutes=5)
 MAX_LINE_BYTES = 4 * 1024 * 1024
@@ -46,7 +47,7 @@ SNAPSHOT_FIELDS = (
     "same_time_relative_volume", "market_relative_strength", "selection_history_days", "selection_asof",
     "selection_rules", "mover_rank_rules",
 )
-QUOTE_FIELDS = ("symbol", "bid", "ask", "last", "bid_volume", "ask_volume", "asof")
+QUOTE_FIELDS = ("symbol", "bid", "ask", "last", "bid_volume", "ask_volume", "asof", "reference_price_basis")
 
 
 def _write_json(path: Path, payload: Any) -> None:
@@ -87,7 +88,7 @@ def _clean_snapshot(raw: Any, observed: datetime, decision: datetime) -> dict[st
 
 def _quote_problem(raw: Mapping[str, Any], when: datetime) -> str:
     """Why a recorded quote row is not an executable book (for the day's drop counters)."""
-    if raw.get("reference_price_basis", "observed_trade") != "observed_trade":
+    if raw.get("reference_price_basis", "observed_trade") not in ("observed_trade", WEBULL_DEPTH_BASIS):
         return "non_trade_basis"
     stamp = source_time(raw.get("asof"))
     if stamp is None:
@@ -255,10 +256,11 @@ class _DayBuilder:
                     and fresh(source_time(raw.get("asof")), when, 30)):
                 self._tape(symbol).observe(stamp, float(last))  # hold polls carry no volume: price-only bars
         group = self.group
-        if group is not None and (when - group.start).total_seconds() <= ENTRY_CHAIN_SECONDS:
-            group.quotes.extend(quotes)  # the execution quote of this entry attempt completes it
+        if group is not None and not group.quotes and (when - group.start).total_seconds() <= ENTRY_CHAIN_SECONDS:
+            # A live price check can precede its confirmation. Keep the pair together
+            # until the next book or roster, using the later observation as decision time.
+            group.quotes.extend(quotes)
             group.time = when
-            self._close()
         else:
             self._close()
             self.group = _Group(when, [], quotes)
@@ -300,11 +302,12 @@ class _DayBuilder:
         if quote is None:
             self.drop(_quote_problem(raw, when))
             return None
-        values = tuple(str(raw.get(name)) for name in ("bid", "ask", "last", "bid_volume", "ask_volume"))
+        values = tuple(str(raw.get(name)) for name in ("bid", "ask", "last", "bid_volume", "ask_volume")) + (
+            quote.reference_price_basis,)
         if self.books.setdefault((quote.symbol, str(raw.get("asof"))), values) != values:
             self.drop("conflicting_quote")
             return None
-        return {name: raw.get(name) for name in QUOTE_FIELDS}
+        return {name: raw[name] for name in QUOTE_FIELDS if name in raw}
 
     def _emit(self, group: _Group) -> None:
         when = group.time

@@ -82,7 +82,7 @@ def test_input_archive_cannot_restamp_or_launder_imported_depth(tmp_path):
 def package(directory):
     from god_help_tradebot.selection_signals import SELECTION_RULES
     # Entirely offline contract fixture; not market evidence.
-    now = datetime(2026, 12, 3, 12, tzinfo=EASTERN)
+    now = datetime(2026, 12, 3, 9, 30, tzinfo=EASTERN)
     days = [now - timedelta(days=n) for n in reversed(range(165)) if order_window_open(now - timedelta(days=n))][-90:]
     tape = []
     for when in days:

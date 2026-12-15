@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import logging
 import os
 import uuid
+from collections import deque
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
@@ -9,7 +11,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Any, Mapping, Protocol, runtime_checkable
 
-from .paper import OrderSide, OrderStatus, OrderType, PaperOrder, Position, Quote
+from .paper import WEBULL_DEPTH_BASIS, OrderSide, OrderStatus, OrderType, PaperOrder, Position, Quote
 
 
 @dataclass(frozen=True)
@@ -188,6 +190,8 @@ class WebullSandboxBroker:
         self.sandbox_mode = resolved_config.sandbox_mode
         self.live_mode = resolved_config.live_mode
         self._quote_cache: dict[str, Quote] = {}
+        self.opening_strategy = False
+        self.reset_depth_budget()
         self._invalid_quote_symbols: set[str] = set()
         self._resolved_account_id: str | None = None
         self._last_order_history_lookup_at = 0.0
@@ -598,7 +602,31 @@ class WebullSandboxBroker:
 
     def get_execution_quote(self, symbol: str) -> Quote | None:
         """Request the timestamped book; never substitute a cached snapshot or screener estimate."""
-        return self._get_session_quote(symbol.upper())
+        try:
+            return self._get_session_quote(symbol.upper())
+        except Exception as error:
+            if not getattr(self, "opening_strategy", False) or not is_rate_limit_error(error):
+                raise
+            self._depth_retry_at = monotonic() + 60
+            logging.getLogger("god_help_tradebot").warning(
+                "[depth_wait] depth endpoint throttled; pausing book requests for 60s, continuing order reconciliation")
+            return None
+
+    def reset_depth_budget(self) -> None:
+        self._depth_requests: deque[float] = deque()
+        self._depth_retry_at = 0.0
+        self._depth_warning_at = 0.0
+
+    def depth_available(self, reserve: int = 0) -> bool:
+        """Webull sandbox allows 30 depth requests per rolling minute across all consumers."""
+        if not getattr(self, "opening_strategy", False):
+            return True
+        if not hasattr(self, "_depth_requests"):
+            self.reset_depth_budget()
+        clock = monotonic()
+        while self._depth_requests and self._depth_requests[0] <= clock - 60:
+            self._depth_requests.popleft()
+        return clock >= self._depth_retry_at and len(self._depth_requests) < 29 - reserve
 
     def _get_session_quote(self, ticker: str) -> Quote | None:
         from datetime import datetime
@@ -609,6 +637,13 @@ class WebullSandboxBroker:
         session = equity_order_session(now)
         if self.session is None or session == "CLOSED":
             return None
+        if getattr(self, "opening_strategy", False):
+            if not self.depth_available(reserve=19 if session != "CORE" else 0):
+                if monotonic() >= self._depth_warning_at:
+                    logging.getLogger("god_help_tradebot").warning("[depth_wait] book budget exhausted; no stale substitution")
+                    self._depth_warning_at = monotonic() + 30
+                return None
+            self._depth_requests.append(monotonic())
         response = self.session.data_client.market_data.get_quotes(
             ticker, US_STOCK_CATEGORY, depth=1, overnight_required=session == "NIGHT",
         )
@@ -646,7 +681,7 @@ class WebullSandboxBroker:
         traded = last is not None and last.is_finite() and last > 0
         return Quote(ticker, bid, ask, last if traded else (bid + ask) / 2,
                      bid_volume=bid_size, ask_volume=ask_size, asof=timestamp,
-                     reference_price_basis="observed_trade" if traded else "quoted_midpoint_not_trade_price")
+                     reference_price_basis="observed_trade" if traded else WEBULL_DEPTH_BASIS)
 
     def get_latest_quotes(self, symbols: list[str]) -> dict[str, Quote]:
         """Fetch snapshots for many symbols in one batched request (max 100 per call)."""
@@ -804,11 +839,28 @@ class WebullSandboxBroker:
     def sync_orders(self) -> None:
         """Refresh orders and recover missing completed fill prices from history."""
         missing_price: list[PaperOrder] = []
+        working: dict[str, dict[str, Any]] = {}
+        if getattr(self, "opening_strategy", False) and len(self.open_orders()) > 1:
+            # One batch for working chunks. Disappearance is NOT a fill or a cancellation.
+            response = self.session.trade_client.order_v3.get_order_open(self._resolve_account_id(), page_size=100)
+            if response.status_code != 200:
+                raise RuntimeError(f"Webull open orders failed; HTTP Status: {response.status_code}")
+            records = response.json()
+            if not isinstance(records, list):
+                raise RuntimeError("Invalid open orders; reconciliation required")
+            for row in records:
+                key = row.get("client_order_id") if isinstance(row, dict) else None
+                if not isinstance(key, str) or not key or key in working:
+                    raise RuntimeError("Invalid or repeated open order ID; reconciliation required")
+                working[key] = row
         for order in list(self._orders.values()):
             if not order.client_order_id:
                 continue
             if order.status is OrderStatus.OPEN:
-                record = self.get_order_status(order.client_order_id)
+                record = working.get(order.client_order_id)
+                if not record or not record.get("status") or (
+                        order.pending_stop_price is not None and not record.get("stop_price")):
+                    record = self.get_order_status(order.client_order_id)
                 if record is not None:
                     self.apply_order_status(order, record)
             if order.status in (OrderStatus.FILLED, OrderStatus.CANCELED) and order.filled_quantity and order.fill_price is None:

@@ -15,7 +15,7 @@ from typing import Any, Callable
 from .backtest import ExecutionStress, _snapshot_from, load_timeline, merge_observations, research_strategy, run_research_backtest
 from .config import LAB_BOUNDS, LAB_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .execution_evidence import ENTRY_CHAIN_SECONDS, entry_book_symbols, entry_report_known, observed_borrow, observed_quote
-from .schedule import EASTERN, order_window_open
+from .schedule import EASTERN, opening_minute, order_window_open
 from .selection_policy import SELECTION_POLICY_RULES
 
 
@@ -29,7 +29,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "joint-selection-execution-v22"
+EXECUTION_RULES = "joint-selection-execution-v23"
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
                    "rejected_stress", "rejected_shadow", "promotion_unapplied")
 # Every promotion must survive each scenario, including thin books while entries are open.
@@ -125,6 +125,7 @@ def compatible_parameters(config: BotConfig, parameters: Any) -> bool:
 def entry_policy(config: BotConfig) -> dict[str, Any]:
     from .topmovers import MOVER_RANK_RULES
     return {"strategy_epoch": STRATEGY_EPOCH, "min_price": config.min_symbol_price, "max_price": config.max_symbol_price,
+            "entry_window": "opening minute only (09:30 ET), including chunks" if config.timed_trailing_mode else "regular",
             "spread_cap_enabled": config.spread_cap_enabled,
             "max_spread_percent": config.max_spread_percent if config.spread_cap_enabled else None,
             "fallback_max_spread_percent": config.fallback_max_spread_percent if config.spread_cap_enabled else None,
@@ -261,7 +262,7 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
     unmatched_quotes = missing_borrow = 0
     for step in steps:
         when = datetime.fromisoformat(step["time"]).astimezone(EASTERN)
-        entry_window = order_window_open(when)
+        entry_window = opening_minute(when) if config.timed_trailing_mode else order_window_open(when)
         roster = {s["symbol"] for s in step["snapshots"]}
         candidates = (entry_book_symbols(step["snapshots"], step["quotes"], when, config)
                       if config.timed_trailing_mode else roster)
@@ -938,7 +939,7 @@ class ExecutionController:
         if parameters is None:
             return
         if loop.config.timed_trailing_mode and parameters:
-            raise ValueError("the fixed 10:00 / 0.5% policy cannot accept peak-lab settings")
+            raise ValueError("the fixed 10:00 / 1% policy cannot accept peak-lab settings")
         events = []
         generated = str(findings.get("checked_at"))
         if summary is not None and generated != self._lab_report_at:

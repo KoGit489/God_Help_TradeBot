@@ -37,13 +37,14 @@ def run_trailing_lab(root: Path, data: Path, config: BotConfig, moment: datetime
         "generated_at": moment.isoformat(), "status": "waiting_for_data", "days": days,
         "inventory": inventory, "published": {}, "starting_cash": starting_cash,
         "entry_policy": entry_policy(config),
-        "exit_policy": ("10% initial stop; 0.5% bot-managed GTC stop-market from 10:00 ET; "
+        "exit_policy": ("10% initial stop; 1% bot-managed GTC stop-market from 10:00 ET; "
                         "closing-minute market exit if the trail is not hit"),
         "limits": [
             "fixed policy audit, not a search for another trail percentage, activation time or closing exit",
             "observed quotes and the production monitor; no OHLC ordering assumption; a market exit whose "
             "recorded path ends fills once against the last observed book (with modeled slippage and fees)",
-            "bar archives still support entry studies, but cannot establish the path of a 0.5% trailing stop",
+            "bar archives still support entry studies, but cannot establish the path of a 1% trailing stop",
+            "dated Webull depth without a trade uses bid for long stops and ask for short stops, never a midpoint fill",
             "shorts use observed historical borrow; missing borrow decisions block promotion",
             "only observed decision polls are replayed; no end-of-day winner list or inferred depth; "
             "the best eligible affordable read is decided by the production monitor using simulated buying power",
@@ -80,7 +81,7 @@ def run_trailing_lab(root: Path, data: Path, config: BotConfig, moment: datetime
     report["joint_research"] = {key: research[key] for key in
                                 ("status", "reason", "training_search", "progress", "significance", "shadow")
                                 if key in research}
-    summary = (f"{TRAILING_RULES}: {report['status']}; fixed 10:00 / 0.5% trail with closing-minute market exit, "
+    summary = (f"{TRAILING_RULES}: {report['status']}; fixed 10:00 / 1% trail with closing-minute market exit, "
                "no peak-settings promotion")
     write_json(root / "strategy-lab.json", report)
     write_json(root / "lab-findings.json", {

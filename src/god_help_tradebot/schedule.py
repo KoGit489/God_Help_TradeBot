@@ -81,6 +81,21 @@ def order_window_open(now: datetime) -> bool:
     return session is not None and session.market_open <= now < session.exit_time
 
 
+def opening_minute(now: datetime) -> bool:
+    """The installed strategy's entire entry window, including additional chunks."""
+    local = now.astimezone(EASTERN)
+    session = get_trading_session(local.date())
+    return session is not None and session.market_open <= local < session.market_open + timedelta(minutes=1)
+
+
+def opening_scan(now: datetime, lead_minutes: int) -> bool:
+    """The decision window includes pre-open comparisons, but not late opportunities."""
+    local = now.astimezone(EASTERN)
+    session = get_trading_session(local.date())
+    return (session is not None and session.market_open - timedelta(minutes=lead_minutes) <= local
+            < session.market_open + timedelta(minutes=1))
+
+
 def last_trading_minute(day: date) -> datetime | None:
     """Last minute of the day's extended session (19:59, or 16:59 on early-close days); the day's mover lists are final after it."""
     session = get_trading_session(day)

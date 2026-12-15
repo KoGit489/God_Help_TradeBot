@@ -30,6 +30,7 @@ class SessionRecorder:
         self.watched: dict[str, None] = {}
         self._watch_day = None
         self._watch_at: datetime | None = None
+        self._last_book: dict[str, datetime] = {}
         self._warning_at: datetime | None = None
 
     def _path_for(self, when: datetime) -> Path:
@@ -48,7 +49,11 @@ class SessionRecorder:
             return
         if self._watch_day != when.date():
             self.watched.clear()
+            self._last_book.clear()
             self._watch_day = when.date()
+        for quote in quotes:
+            if quote.asof is not None and quote.asof.tzinfo is not None:
+                self._last_book[quote.symbol] = quote.asof
         session = get_trading_session(when.date())
         if session is not None and session.market_open <= when < session.market_close:
             for snapshot in snapshots:
@@ -99,17 +104,24 @@ class SessionRecorder:
                 or self._watch_at is not None and (when - self._watch_at).total_seconds() < 10):
             return
         self._watch_at = when
-        quotes = [broker.get_execution_quote(symbol) for symbol in self.watched]
+        due = [symbol for symbol in self.watched if symbol not in self._last_book
+               or not 0 <= (when - self._last_book[symbol]).total_seconds() < 8]
+        quotes = []
+        reserve = 12 if (when - session.market_open).total_seconds() < 60 else 6
+        for symbol in due:
+            if hasattr(broker, "depth_available") and not broker.depth_available(reserve=reserve):
+                break
+            quotes.append(broker.get_execution_quote(symbol))
         observed_at = now_provider() if now_provider is not None else when
         observed = [quote for quote in quotes if quote is not None and executable(quote, observed_at)]
         self.record_step(observed_at, [], observed)
-        if (len(observed) < len(self.watched)
+        if (len(observed) < len(due)
                 and (self._warning_at is None or (when - self._warning_at).total_seconds() >= 60)):
             self._warning_at = when
             import logging
             logging.getLogger("god_help_tradebot").warning(
                 "[research_capture_gap] executable candidate paths=%s/%s; missing books cannot support promotion",
-                len(observed), len(self.watched))
+                len(observed), len(due))
 
     @staticmethod
     def _snapshot_to_dict(snapshot: MarketSnapshot) -> dict[str, Any]:

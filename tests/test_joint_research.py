@@ -96,6 +96,36 @@ def test_joint_replay_uses_real_logger_grading_seed_and_board_cache_invalidation
     assert reweighted["missing_signals"] > 0  # old fixture has no component/threshold observations
 
 
+def test_recorded_depth_replays_at_the_touch_and_late_signals_do_not_qualify(tmp_path):
+    from god_help_tradebot.paper import WEBULL_DEPTH_BASIS
+    from god_help_tradebot.execution_evidence import observed_quote
+
+    day = date(2026, 12, 9)
+    data = complete_recording(tmp_path, day)
+    rows = [json.loads(line) for line in (data / f"{day}.jsonl").read_text().splitlines()]
+    for row in rows:
+        for q in row.get("quotes", []):
+            if q["asof"]:
+                q.update(reference_price_basis=WEBULL_DEPTH_BASIS, bid=round(q["last"] - .01, 2),
+                         ask=round(q["last"] + .01, 2))
+    rd.write_lines(data, day, rows)
+    late = date(2026, 12, 10)
+    rd.write_day(data, late, chains=("09:40:00",), path=())
+    pipeline = ResearchPipeline(tmp_path / "research", data)
+    inventory = pipeline.store.refresh(date(2026, 12, 11))
+    assert inventory["band_eligible_days"] == 1
+    config = regular_session_strategy(BotConfig())
+    q = next(pipeline.store.steps(day.isoformat()))["quotes"][0]
+    assert q["reference_price_basis"] == WEBULL_DEPTH_BASIS
+    when = datetime.fromisoformat(q["asof"])
+    assert observed_quote({**q, "last": 2}, when) is None
+    assert observed_quote({**q, "ask_volume": None}, when) is None
+    result = pipeline.replay_window([day.isoformat()], config)
+    assert result["trades"] == 1 and not result["trailing_quote_gaps"] and not result["errors"]
+    assert result["logger_evidence"]["rows"][0]["top3"]
+    assert pipeline.replay_window([late.isoformat()], config)["order_attempts"] == 0
+
+
 def test_replay_uses_its_own_adaptive_threshold_with_the_observed_market_adjustment():
     report = dict(score=0.75, passed=False, signal_profile=0, threshold=0.85, base_threshold=0.8)
     softer = replay_confirmation(report, "bullish", 0, min_score=0.6)
@@ -211,12 +241,12 @@ def test_joint_short_replay_needs_observed_borrow_and_compactor_keeps_it(tmp_pat
     from god_help_tradebot.recorded_history import RecordedStore
 
     day = date(2026, 12, 9)
-    stamp = rd.at(day, "09:59:30")
+    stamp = rd.at(day, "09:30:00")
     snapshot = {**rd.snapshot_row("DOWN", 10, 300000), "change_percent": -5,
                 "day_low": 9, "day_high": 12}
     lines = []
     for i in range(11):
-        when = stamp + timedelta(seconds=5 * i)
+        when = (stamp if i < 6 else rd.at(day, "09:59:30")) + timedelta(seconds=5 * i)
         price = 10 if i < 6 else 9 if i < 8 else 9.1
         lines.append({"time": when.isoformat(), "snapshots": [snapshot] if i < 4 else [],
                       "quotes": [rd.quote_row("DOWN", price, when)],

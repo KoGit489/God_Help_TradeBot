@@ -583,6 +583,58 @@ def test_webull_sync_orders_marks_filled_and_cancelled() -> None:
     assert adapter.open_orders() == [still_open]
 
 
+def test_chunk_sync_batches_working_orders_but_reconciles_disappearing_ids():
+    adapter = WebullSandboxBroker(session=_sdk_session(accounts=[{"account_id": "cfg-1"}]))
+    adapter.opening_strategy = True
+    api = adapter.session.trade_client.order_v3
+    active, gone = [adapter.submit_order("TEST", OrderSide.SELL, n, OrderType.STOP, stop_price=8)
+                    for n in (23, 31)]
+    api.get_order_open = lambda *a, **kw: _FakeResponse([{"client_order_id": active.client_order_id, "status": "SUBMITTED"}])
+    details = []
+    def detail(account, key):
+        details.append(key)
+        return _FakeResponse({"orders": [{"client_order_id": key, "status": "FILLED", "filled_price": "7.98"}]})
+    api.get_order_detail = detail
+    adapter.sync_orders()
+    assert details == [gone.client_order_id]
+    assert gone.filled_quantity == 31 and gone.fill_price == Decimal("7.98")
+    assert active.broker_status == "SUBMITTED" and active.status is OrderStatus.OPEN
+
+
+def test_depth_budget_reserves_opening_requests_and_isolates_throttling(monkeypatch):
+    from datetime import datetime, timezone
+    from god_help_tradebot import broker, schedule
+    from god_help_tradebot.paper import WEBULL_DEPTH_BASIS
+    clock = [1000.]
+    monkeypatch.setattr(broker, "monotonic", lambda: clock[0])
+    phase = ["ALL"]
+    monkeypatch.setattr(schedule, "equity_order_session", lambda now: phase[0])
+    adapter = WebullSandboxBroker(session=_sdk_session())
+    adapter.opening_strategy = True
+    calls = []
+    def depth(symbol, *args, **kwargs):
+        calls.append(symbol)
+        return _FakeResponse({"symbol": symbol, "quote_time": datetime.now(timezone.utc).isoformat(),
+                              "bids": [{"price": "2.60", "size": "8"}], "asks": [{"price": "2.65", "size": "5"}]})
+    api = adapter.session.data_client.market_data
+    api.get_quotes = depth
+    for _ in range(20):
+        adapter.get_execution_quote("PRE")
+    assert len(calls) == 10
+    phase[0] = "CORE"
+    assert adapter.get_execution_quote("TEST").reference_price_basis == WEBULL_DEPTH_BASIS
+    for _ in range(30):
+        adapter.get_execution_quote("TEST")
+    assert len(calls) == 29
+    clock[0] += 61
+    api.get_quotes = lambda *a, **kw: _FakeResponse({}, 429)
+    assert adapter.get_execution_quote("TEST") is None
+    api.get_quotes = depth
+    assert adapter.get_execution_quote("TEST") is None
+    clock[0] += 61
+    assert adapter.get_execution_quote("TEST").bid == Decimal("2.60")
+
+
 def test_order_detail_uses_matching_id_and_rejects_contradictory_fill():
     adapter = WebullSandboxBroker(session=_sdk_session(accounts=[{"account_id": "cfg-1"}]))
     records = [

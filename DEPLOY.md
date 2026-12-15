@@ -37,13 +37,21 @@ promise that the full order will fill at the displayed price.
 The installed sandbox command, CLI replay and research worker use this strategy
 (ledger epoch `regular-band-trailing-v3`). Direct library callers can still select legacy bracket mode.
 
-### Current exit policy: 10% stop, 0.5% trail from 10:00 ET, closing-minute market exit
+### Current exit policy: 10% stop, 1% trail from 10:00 ET, closing-minute market exit
 
 This section supersedes every description below of peak exits, peak studies, the
 peak logger, the peak-mode closing-minute LIMIT exit and LIMIT exit pricing. Those sections are
 kept only as the record of the archived `regular-peak-v3` policy (still used for legacy
 replays and tests); none of it runs in the installed bot.
 
+- **Opening minute only.** Scan from 09:00 ET. A confirmed main pick no older than
+  60 seconds gets a fresh execution check at 09:30 before another full scan.
+  Submit the first and subsequent chunks only during `[09:30:00, 09:31:00)` ET.
+  Poll at most 2.5 seconds apart between opening cycles (API work adds latency).
+  Wait for priced fills, matching positions and broker coverage before increasing exposure.
+  At cutoff cancel outstanding entries, reconcile racing fills and retain protection;
+  no late retry. A skipped trade or partial deployment is possible.
+  Research launches and historical collection defer from 09:29 through the opening minute.
 - **Entries and exits are CORE MARKET orders.** Main and fallback require an affordable
   $1-$20 stock and a valid in-band last, bid and ask. **Neither tier has a hard spread cap**,
   including the final fresh quote check before submission. Reviews cannot restore a cap.
@@ -56,14 +64,16 @@ replays and tests); none of it runs in the installed bot.
   market order sized with headroom for a fill above the quote. Market orders are CORE-only.
 - **10% initial stop loss, kept on both tiers.** After each fill the bot places a broker-held
   CORE/GTC STOP (stop-market) order at 90% of the average entry for a long, 110% for a short.
-  It is the only protection until 10:00 ET and remains the floor afterwards.
-- **0.5% trail from 10:00 ET.** At 10:00 ET (immediately for a later entry) the bot arms a trail from the current price, using only quotes
-  at most 30 seconds old. Long stop = highest price since activation x 0.995, rounded up to
-  the tick; short stop = lowest x 1.005, rounded down. The new stop is
+  A protective SELL STOP for each long chunk is expected before 10:00. A stop hit
+  or failed protection can still cause an emergency exit.
+- **1% trail from 10:00 ET.** Use the first valid quote dated at or after 10:00,
+  at most 30 seconds old. Use the trade price when available, otherwise the long bid
+  or short ask. Long stop = highest price since activation x 0.99, rounded up to
+  the tick; short stop = lowest x 1.01, rounded down. The new stop is
   `max(previous, new)` for a long (`min` for a short), so it never loosens, and a trail that
   would sit beyond the 10% stop leaves the 10% stop in place. The bot amends the existing GTC
-  stop in place (Webull replace with `client_order_id` and `stop_price`); there is never a
-  second stop. Webull's native `TRAILING_STOP_LOSS` is DAY-only and cannot hold overnight,
+  stops in place (Webull replace with `client_order_id` and `stop_price`).
+  Webull's native `TRAILING_STOP_LOSS` is DAY-only and cannot hold overnight,
   so the bot manages the trail.
 - **Amend safety.** An amend is persisted as `pending_stop_price` before it is sent. A
   definite rejection keeps the last confirmed stop. An unconfirmed amend is retried to the
@@ -84,8 +94,8 @@ replays and tests); none of it runs in the installed bot.
   `[fallback_policy] ... closing-minute market exit ... market_only=True ...`,
   `[entry_universe] $1-$20 inclusive; spread cap=disabled (both tiers)`,
   `[daily_reviews_ready] strategy=regular-band-trailing-v3` and
-  `[trailing_stop_ready] ten-am-trail-close-market-v2; activation=10:00 America/New_York;
-  trail=0.5%`. Trading: `trailing_stop_armed`, `trailing_stop_confirmed`,
+  `[trailing_stop_ready] open-minute-ten-am-one-percent-v3; activation=10:00 America/New_York;
+  trail=1%`. Trading: `opening_pick`, `trailing_stop_armed`, `trailing_stop_confirmed`,
   `trailing_stop_exit`, `eod_flatten`. The three review logs are `win_rate.log`, `top_mover.log` and
   `top3_mover.log`; `peak_study.log` is no longer written.
 - **Research.** The execution backtester replays recorded days continuously through the real
@@ -102,8 +112,8 @@ replays and tests); none of it runs in the installed bot.
   fill on the appropriate bid/ask side with modeled slippage and fees, including under
   the wider-spread stress scenarios. Missing depth is never fabricated. Reports expose
   `spread_cap_enabled=false` and null effective numeric caps, not a misleading 5% limit.
-  The new epoch and execution fingerprint invalidate capped-policy caches, pending
-  promotions and review batches while retaining raw recordings and actual trade history.
+  Eligibility requires a matching fresh in-band opening-minute book. The mover study
+  (version 8) samples pre-open rosters and the opening decision only.
   Promotion still requires the existing training, fold, holdout, stress and prospective
   shadow gates; removing a cap is not evidence that the policy is profitable.
 
@@ -145,8 +155,8 @@ including sessions with data gaps, stays in the window rather than being cherry-
 
 Startup must include `[joint_research_ready] rules=joint-signal-blends-v1`.
 `research/report.json` explains the current blocker; `strategy-lab.json` includes
-logger metrics and joint-search progress. Research rules/cache version v22 (mover
-rank rules `webull-start-price-1-20-v2`, logger rules v2) and compaction version 6
+logger metrics and joint-search progress. Research rules/cache version v23 (mover
+rank rules `webull-start-price-1-20-v2`, logger rules v2) and compaction version 7
 invalidate old experiment results. Live ranks recorded under the earlier final-price
 rule are kept but treated as unranked by replay and the mover study. **Do not clear logs or
 the account ledger:** the default trading blends and strategy epoch are unchanged.
@@ -216,7 +226,7 @@ archives and restarts the win-rate reviews.
 
 ### Trading rules (selection and entry window current; exit text archived)
 
-> **Archived `regular-peak-v3` description.** The installed bot follows "Current exit policy" above: 10% initial stop, 0.5% trail from 10:00 ET, MARKET orders, no peak exit, and a contingency closing-minute MARKET exit if the trail is not hit. Text below about peak exits, LIMIT exits or the closing-minute LIMIT exit applies only to legacy replays.
+> **Archived `regular-peak-v3` description.** See "Current exit policy" above for installed entry and exit rules. The timings and LIMIT orders below apply only to legacy replays.
 
 - **The trading window is read from the exchange calendar every day.** The scan
   starts 30 minutes before that day's open (09:00 ET normally), orders are permitted
@@ -471,7 +481,7 @@ archives and restarts the win-rate reviews.
 
 ### Review loggers (4 of 5, persistent adjustments; three active, peak logger archived)
 
-> **Archived `regular-peak-v3` description.** The installed bot follows "Current exit policy" above: 10% initial stop, 0.5% trail from 10:00 ET, MARKET orders, no peak exit, and a contingency closing-minute MARKET exit if the trail is not hit. Text below about peak exits, LIMIT exits or the closing-minute LIMIT exit applies only to legacy replays.
+> **Archived `regular-peak-v3` description.** See "Current exit policy" above for installed entry and exit rules. The timings and LIMIT orders below apply only to legacy replays.
 
 On the first `regular-peak-v3` startup, the old win-rate reviews, loss-based gates,
 adaptive tightening, take-profit sessions and the superseded execution refinement are
@@ -524,7 +534,7 @@ logged separately; a 4/5 win rate can still lose money.
 
 ### Peak logger (`peak_study.log`) and the exit sensitivity (archived)
 
-> **Archived `regular-peak-v3` description.** The installed bot follows "Current exit policy" above: 10% initial stop, 0.5% trail from 10:00 ET, MARKET orders, no peak exit, and a contingency closing-minute MARKET exit if the trail is not hit. Text below about peak exits, LIMIT exits or the closing-minute LIMIT exit applies only to legacy replays.
+> **Archived `regular-peak-v3` description.** See "Current exit policy" above for installed entry and exit rules. The timings and LIMIT orders below apply only to legacy replays.
 
 After each session closes, the bot grades every completed daily trade, main and fallback,
 against the best price reached after its entry. It reads the trade's one-minute bars from
@@ -559,7 +569,7 @@ batches below 4/5 are expected until the sensitivity and the lab's evidence sett
 
 ### Peak news (archived)
 
-> **Archived `regular-peak-v3` description.** The installed bot follows "Current exit policy" above: 10% initial stop, 0.5% trail from 10:00 ET, MARKET orders, no peak exit, and a contingency closing-minute MARKET exit if the trail is not hit. Text below about peak exits, LIMIT exits or the closing-minute LIMIT exit applies only to legacy replays.
+> **Archived `regular-peak-v3` description.** See "Current exit policy" above for installed entry and exit rules. The timings and LIMIT orders below apply only to legacy replays.
 
 The held stock's exit read also hears the news, from free key-less RSS feeds: Yahoo
 Finance headlines for the symbol, and Google News for the macro backdrop (the Fed and
@@ -882,10 +892,11 @@ test. Research replay also models depth, costs and stress. Both expire DAY
 orders at the end of their supported session before processing later quotes.
 New recordings distinguish screener-only estimates from observed quotes;
 older recordings cannot establish quote provenance retroactively. A research
-quote needs a source timestamp, an observed trade reference price (not a
-computed midpoint), and executable whole-share depth on both sides to count
-toward the data audit. A missing reference trade can leave an otherwise useful
-live book ineligible for this research audit. Repeated observations of the same
+quote needs a fresh source timestamp and executable whole-share depth on both sides.
+Without a trade print, only explicitly identified Webull depth with a matching
+midpoint reference qualifies. That midpoint is not a trade or fill; simulated stops
+use bid for longs, ask for shorts. Old generic midpoint records remain excluded.
+Repeated observations of the same
 book do not replenish liquidity. Winning trades do not count as losses in the loss-severity metric.
 
 Policy, dataset fingerprint, stage checkpoints, reports and candidate settings
@@ -910,7 +921,7 @@ Rollback waits for flatness and does not alter management of an open position.
 
 ### Strategy lab and `strategy_lab.log` (fixed-policy audit; peak tuning archived)
 
-> **Archived `regular-peak-v3` description.** The installed bot follows "Current exit policy" above: 10% initial stop, 0.5% trail from 10:00 ET, MARKET orders, no peak exit, and a contingency closing-minute MARKET exit if the trail is not hit. Text below about peak exits, LIMIT exits or the closing-minute LIMIT exit applies only to legacy replays.
+> **Archived `regular-peak-v3` description.** See "Current exit policy" above for installed entry and exit rules. The timings and LIMIT orders below apply only to legacy replays.
 
 The same research worker also runs the **strategy lab** every time it launches (on
 the first tick after the bot starts, then hourly). It does not wait for the
@@ -1425,8 +1436,8 @@ rotations to the release backup's `logs/` directory
 while the service is stopped; `research/worker.log` is archived too. The epoch
 comparison is read from the new release's source before the service is stopped. Use
 `TRADEBOT_ARCHIVE_LOGS=1` to force a fresh operational log set or `=0` to retain
-the current files. The `regular-band-trailing-v3` deploy changes the epoch, so the default
-archives the previous epoch's logs and the new logs start clean. The bot exits any open
+the current files. The opening-minute release retains `regular-band-trailing-v3`,
+so an upgrade from that epoch keeps the existing logs by default. The bot exits any open
 position at market in the closing minute, but a position can still be open after an outage,
 so check the sandbox for positions before
 any deploy; the updater refuses while its ledger shows one. The system journal, raw research data and order/fill records are never
@@ -1453,7 +1464,8 @@ journalctl --no-pager "_SYSTEMD_INVOCATION_ID=$invocation" |
 ```
 
 Review the fresh startup lines for `account_ready`, `regular_session_mode` (it must say
-`CORE MARKET entries` and `10% initial stop, then a 0.5% bot-managed GTC stop-market trail
+`CORE MARKET entries only during the opening minute (09:30 ET), including chunks`
+and `10% initial stop, then a 1% bot-managed GTC stop-market trail
 from 10:00 ET`), `account_buying_power`, `fallback_policy` (`market_only=True`),
 `review_logs`, `top_mover_ready`, `trailing_stop_ready` and any errors. The updater checks
 these markers itself before reporting success. Do not print the service environment:
@@ -1596,8 +1608,10 @@ Equity discovery refreshes once per 60 seconds and starts at most four
 100-symbol quote batches per pass. Each batch gets at most one retry after
 unsupported symbols named by Webull are removed from the current process cache,
 so quote enrichment is capped at eight snapshot requests per pass. Additional
-invalid symbols wait for a later pass. HTTP 429 stops further quote/screener
-requests for that cycle and backs off for 300 seconds; it does not count toward
+invalid symbols wait for a later pass. The installed bot budgets depth calls across
+execution and research. A depth HTTP 429 pauses that endpoint for 60 seconds,
+not independent order reconciliation. Other loop-level rate limits back off
+for 5, 10, 20, 40, then at most 60 seconds (legacy: 300 seconds); this does not count toward
 the fatal consecutive-error halt. Other errors still use the normal halt/restart
 guard. `entry_blocked` events include a concise rejection reason.
 

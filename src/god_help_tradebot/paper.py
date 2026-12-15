@@ -22,6 +22,9 @@ class OrderStatus(str, Enum):
     CANCELED = "CANCELED"
 
 
+WEBULL_DEPTH_BASIS = "webull_depth_midpoint_not_trade_price"
+
+
 @dataclass(frozen=True)
 class Quote:
     symbol: str
@@ -193,13 +196,16 @@ class PaperBroker:
         if order.order_type is OrderType.STOP:
             if order.stop_triggered:
                 return quote.ask if order.side is OrderSide.BUY else quote.bid
-            if order.side is OrderSide.BUY and quote.last >= order.stop_price:
+            trigger = quote.last
+            if quote.reference_price_basis == WEBULL_DEPTH_BASIS:
+                trigger = quote.ask if order.side is OrderSide.BUY else quote.bid
+            if order.side is OrderSide.BUY and trigger >= order.stop_price:
                 order.stop_triggered = True
                 return quote.ask
-            if order.side is OrderSide.SELL and quote.last <= order.stop_price:
+            if order.side is OrderSide.SELL and trigger <= order.stop_price:
                 order.stop_triggered = True
                 return quote.bid
-            if order.side is OrderSide.SHORT and quote.last <= order.stop_price:
+            if order.side is OrderSide.SHORT and trigger <= order.stop_price:
                 order.stop_triggered = True
                 return quote.bid
         return None
