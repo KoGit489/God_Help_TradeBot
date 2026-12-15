@@ -15,6 +15,7 @@ from typing import Any, Callable
 from .backtest import ExecutionStress, _snapshot_from, load_timeline, merge_observations, research_strategy, run_research_backtest
 from .config import LAB_BOUNDS, LAB_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .execution_evidence import ENTRY_CHAIN_SECONDS, entry_book_symbols, entry_report_known, observed_borrow, observed_quote
+from .risk import MAX_SHARE_REDUCTIONS, OPENING_CHUNK_LIMIT
 from .schedule import EASTERN, opening_minute, order_window_open
 from .selection_policy import SELECTION_POLICY_RULES
 
@@ -29,7 +30,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "joint-selection-execution-v23"
+EXECUTION_RULES = "joint-selection-execution-v24"
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
                    "rejected_stress", "rejected_shadow", "promotion_unapplied")
 # Every promotion must survive each scenario, including thin books while entries are open.
@@ -38,6 +39,7 @@ STRESS_SCENARIOS = (
     ExecutionStress(partial_fraction=0.5, reject_every=7),
     ExecutionStress(outage_every=5, disable_borrow=True),
     ExecutionStress(reject_stops=True, slippage_bps=10),
+    ExecutionStress(share_limit=4_999),
     ExecutionStress(entry_spread_multiplier=3, entry_partial_fraction=0.25, slippage_bps=10),
 )
 POLICY = {"version": 4, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
@@ -126,6 +128,8 @@ def entry_policy(config: BotConfig) -> dict[str, Any]:
     from .topmovers import MOVER_RANK_RULES
     return {"strategy_epoch": STRATEGY_EPOCH, "min_price": config.min_symbol_price, "max_price": config.max_symbol_price,
             "entry_window": "opening minute only (09:30 ET), including chunks" if config.timed_trailing_mode else "regular",
+            "initial_chunk_limit": OPENING_CHUNK_LIMIT if config.timed_trailing_mode else None,
+            "share_limit_reductions": MAX_SHARE_REDUCTIONS if config.timed_trailing_mode else 0,
             "spread_cap_enabled": config.spread_cap_enabled,
             "max_spread_percent": config.max_spread_percent if config.spread_cap_enabled else None,
             "fallback_max_spread_percent": config.fallback_max_spread_percent if config.spread_cap_enabled else None,

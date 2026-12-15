@@ -204,6 +204,50 @@ def test_counterfactual_cohort_records_components_and_reuses_reports_for_live_se
     assert all(step["confirmations"][symbol]["bullish"]["base_threshold"] == .5 for symbol in calls)
 
 
+def test_fourth_comparison_stays_with_its_scan_and_replay_requires_the_observed_trend(tmp_path, monkeypatch):
+    from god_help_tradebot import MonitorLoop, patterns
+    from god_help_tradebot.backtest import run_research_backtest
+    from god_help_tradebot.broker import WebullSandboxBroker
+    from god_help_tradebot.monitor import LoopSummary
+
+    day = date(2026, 12, 15)
+    when = rd.at(day, "09:30:05")
+    data = tmp_path / "data"
+    broker = WebullSandboxBroker.__new__(WebullSandboxBroker)
+    broker.session = SimpleNamespace()
+    broker.get_buying_power = lambda: Decimal(100000)
+    broker.get_execution_quote = lambda symbol: Quote(
+        symbol, *(Decimal("10"),) * 3, Decimal("10000"), Decimal("10000"), asof=when)
+    snapshots = [MarketSnapshot(**rd.snapshot_row(symbol, 10, 300000 - 10000 * i))
+                 for i, symbol in enumerate(("AAA", "BBB", "CCC", "DDD"))]
+    monkeypatch.setattr(patterns, "trend_direction", lambda _, symbol: None if symbol == "DDD" else "down")
+    config = regular_session_strategy(BotConfig())
+    loop = MonitorLoop(broker, config, recorder=SessionRecorder(data), snapshot_provider=lambda: snapshots,
+                       confirmation=lambda _: SimpleNamespace(score=.9, passed=True, signals_present=3,
+                                                              threshold=.5, base_threshold=.5),
+                       now_provider=lambda: when, allow_entries=True,
+                       performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "test-only"))
+    picks = []
+    monkeypatch.setattr(loop, "_enter", lambda chosen, summary: picks.append(chosen[0].candidate.snapshot.symbol))
+    loop._maybe_enter(LoopSummary())
+    assert picks == ["DDD"]
+    pipeline = ResearchPipeline(tmp_path / "research", data)
+    pipeline.store.refresh(rd.after(day).date())
+    step, = list(pipeline.store.steps(day.isoformat()))
+    assert step["selection_checks"] == {"AAA": "down", "BBB": "down", "CCC": "down", "DDD": "unknown"}
+    assert len(step["quotes"]) == len(step["confirmations"]) == 4
+    fill = when + timedelta(seconds=2)
+    later = {"time": fill.isoformat(), "quotes": [rd.quote_row("DDD", 10, fill)]}
+    step["rejected_sizes"] = {"DDD:BUY": 9800}
+    result = run_research_backtest([step, later], config, tmp_path / "observed", recorded=True, logger_data=data)
+    assert not result["errors"] and not result["missing_signals"] and not result["entry_quote_gaps"]
+    assert result["share_limit_retries"] == 1 and result["fill_events"] == 1
+    del step["selection_checks"]["AAA"]
+    missing = run_research_backtest([step, later], config, tmp_path / "missing", recorded=True, logger_data=data)
+    assert missing["trend_gaps"] == missing["missing_signals"] == 1
+    assert missing["order_attempts"] == 0
+
+
 def test_collector_retains_alternative_paths_after_entry_and_rejects_undated_books(tmp_path):
     day = date(2026, 12, 9)
     when = rd.at(day, "09:30:00")
@@ -259,6 +303,9 @@ def test_joint_short_replay_needs_observed_borrow_and_compactor_keeps_it(tmp_pat
     store.refresh(date(2026, 12, 10))
     steps = list(store.steps(day.isoformat()))
     assert steps[0]["borrow"]["DOWN"]["shortable"]
+    for step in steps:
+        if step["snapshots"]:
+            step["selection_checks"] = {"DOWN": "down"}
     config = regular_session_strategy(BotConfig())
     result = run_research_backtest(steps, config, tmp_path / "known", recorded=True, logger_data=data)
     assert result["trades"] == 1 and result["logger_evidence"]["rows"][0]["direction"] == "short"

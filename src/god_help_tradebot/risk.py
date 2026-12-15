@@ -4,10 +4,12 @@ from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR
 from .config import BotConfig
 from .paper import OrderType
 
-# Webull platform rules: market orders need buying power 2% above the estimated
-# cost during regular hours, and a single order must stay below 200,000 shares.
+# Keep headroom for market fills. The platform can impose a lower per-order
+# share limit than the general ceiling, even for a previously accepted size.
 MARKET_ORDER_HEADROOM = Decimal("0.98")
 MAX_ORDER_QUANTITY = 199_999
+OPENING_CHUNK_LIMIT = MAX_ORDER_QUANTITY // 2
+MAX_SHARE_REDUCTIONS = 4
 MIN_TICK = Decimal("0.0001")
 
 

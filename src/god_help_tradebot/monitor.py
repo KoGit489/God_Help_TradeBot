@@ -14,17 +14,19 @@ import re
 import time
 import uuid
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .broker import WEBULL_STATUS_MAP, BrokerAdapter, WebullSandboxBroker, is_rate_limit_error, is_service_unavailable_error, webull_error_code
 from .config import BotConfig
 from .confirm import confirm_candidate, confirm_candidate_bearish
 from .paper import OrderSide, OrderStatus, OrderType, PaperOrder, Position, Quote
 from .peak import BookSample, NewsSignal, PeakBar, PeakParams, PeakTracker, vwap_since
-from .risk import TradePlan, affordable_buy_limit, buffered_limit_price, build_short_plan, build_trade_plan, exit_limit_price
+from .risk import (MAX_ORDER_QUANTITY, MAX_SHARE_REDUCTIONS, OPENING_CHUNK_LIMIT, TradePlan,
+                   affordable_buy_limit, buffered_limit_price, build_short_plan, build_trade_plan, exit_limit_price)
 from .schedule import (
     EASTERN,
     TradingSession,
@@ -283,6 +285,11 @@ class MonitorLoop:
         self._armed_pick: tuple[date, str, str] | None = None
         self._opening_pick: tuple[datetime, ProfiledCandidate, list[MarketSnapshot]] | None = None
         self._held_quotes: dict[str, Quote] = {}
+        self._chunk_limits: dict[tuple[date, str], int] = {}
+        self._decision_books: dict[str, Quote] | None = None
+        self._decision_checks: dict[str, str] = {}
+        self._decision_time: datetime | None = None
+        self._rejected_sizes: dict[str, int] = {}
         self._rate_limit_attempts = 0
         # Optional news evidence for peak exits (a PeakNewsService); None means neutral news.
         self.peak_news: Any | None = None
@@ -578,8 +585,9 @@ class MonitorLoop:
             self._reconcile_pending_entry(summary)
         if self.flatten_before_close:
             self._maybe_flatten(positions, summary)
-        if self.config.full_account_allocation:
-            self._maybe_allocate(positions, summary)
+        if self.config.full_account_allocation and self.performance_store.data.get("allocation"):
+            with self._record_selection(allocation=True):
+                self._maybe_allocate(positions, summary)
 
         if not self._startup_positions_checked:
             self._startup_positions_checked = True
@@ -862,6 +870,42 @@ class MonitorLoop:
             or "INSUFFICIENT BUY POWER" in message
         )
 
+    def _chunk_limit(self, symbol: str) -> int:
+        if not self.config.timed_trailing_mode:
+            return MAX_ORDER_QUANTITY
+        day = self._now().astimezone(EASTERN).date()
+        limit = self._chunk_limits.get((day, symbol), OPENING_CHUNK_LIMIT)
+        if self.performance_store is not None:
+            campaign = self.performance_store.data.get("allocation")
+            if campaign and campaign["symbol"] == symbol and campaign.get("chunk_limit") and campaign.get("started_at"):
+                if datetime.fromisoformat(campaign["started_at"]).astimezone(EASTERN).date() == day:
+                    limit = min(limit, campaign["chunk_limit"])
+        return limit
+
+    def _scan_reserve(self) -> int:
+        """While flat, release unused chunk capacity as the submission deadline approaches."""
+        now = self._now().astimezone(EASTERN)
+        if not opening_minute(now):
+            return 19
+        return max(3, (60 - now.second + 4) // 5)
+
+    def _reduce_chunk(self, symbol: str, requested: int, error: Exception, summary: LoopSummary,
+                      role: str) -> bool:
+        if (not self.config.timed_trailing_mode or requested <= 1
+                or not self._is_deterministic_rejection(error) or not self._is_quantity_rejection(error)):
+            return False
+        reduced = requested // 2
+        day = self._now().astimezone(EASTERN).date()
+        self._chunk_limits[day, symbol] = reduced
+        if self.performance_store is not None:
+            campaign = self.performance_store.data.get("allocation")
+            if campaign and campaign["symbol"] == symbol:
+                campaign["chunk_limit"] = reduced
+                self.performance_store.save()
+        summary.events.append(LoopEvent("share_limit_retry", symbol,
+                                        f"{role}: broker rejected {requested} shares; reducing chunk to {reduced}"))
+        return True
+
     def _submit_execution_order(self, symbol: str, side: OrderSide, quantity: int,
                                 order_type: OrderType, summary: LoopSummary, *,
                                 trading_session: str, limit_price: float | None = None,
@@ -876,10 +920,13 @@ class MonitorLoop:
                 raise ValueError("timed-trailing entries and exits must be CORE market orders")
         elif entry and self.config.daily_peak_mode and (order_type is not OrderType.LIMIT or trading_session != "CORE"):
             raise ValueError("regular-session entries must be CORE limit orders")
+        reductions = 0
         while True:
-            requested = quantity
+            requested = min(quantity, self._chunk_limit(symbol)) if entry and self.config.timed_trailing_mode else quantity
             if entry and self.config.full_account_allocation:
                 from .risk import allocation_quantity
+                if self.config.timed_trailing_mode and not self._market_open():
+                    raise _EntryPricingUnavailable("entry window changed before submission; no order sent")
                 buying_power = self._account_value()
                 if buying_power is None or not Decimal(str(buying_power)).is_finite() or buying_power <= 0:
                     raise _EntryPricingUnavailable("positive current buying power required")
@@ -903,7 +950,14 @@ class MonitorLoop:
                     active = self.performance_store.data["active"].get(symbol)
                     if campaign and campaign["symbol"] == symbol and active:
                         remaining = min(power, Decimal(campaign["budget"]) - Decimal(active["entry_notional"]))
-                requested = min(quantity, allocation_quantity(power, price, remaining, order_type))
+                requested = min(requested, allocation_quantity(power, price, remaining, order_type))
+                if self.config.timed_trailing_mode:
+                    # Leave room for a distinct protective stop for each successive full-sized fill.
+                    working_sizes = {order.quantity for order in self._protection_orders(symbol)}
+                    while requested > 0 and requested in working_sizes:
+                        requested -= 1
+                    if requested == 0 and 1 in working_sizes:
+                        raise _EntryPricingUnavailable("no affordable distinct protective stop size")
                 if requested < 1 and order_type is OrderType.MARKET:
                     raise _EntryPricingUnavailable("buying power cannot fund a market order with required headroom")
                 if requested < 1 and order_type is OrderType.LIMIT and side is OrderSide.BUY:
@@ -914,6 +968,8 @@ class MonitorLoop:
                         limit_price = float(funded)
                 if requested < 1:
                     raise _EntryPricingUnavailable("available buying power cannot fund another whole share at the limit")
+            if entry and self._decision_books is not None:
+                self._decision_time = self._now()
             if entry and self.config.daily_peak_mode and (
                 not self._market_open() or self._exit_trading_session(symbol) != trading_session
                 or (side is OrderSide.SHORT and not self._short_entry_open())
@@ -925,6 +981,14 @@ class MonitorLoop:
                     **({"limit_price": limit_price} if limit_price is not None else {}),
                 )
             except Exception as exc:
+                if (entry and self._decision_books is not None and self._is_deterministic_rejection(exc)
+                        and self._is_quantity_rejection(exc)):
+                    self._rejected_sizes[f"{symbol}:{side.value}"] = requested
+                    self._decision_time = None
+                if (entry and reductions < MAX_SHARE_REDUCTIONS
+                        and self._reduce_chunk(symbol, requested, exc, summary, "entry")):
+                    reductions += 1
+                    continue  # refresh buying power, depth and session before every smaller attempt
                 if not (self.config.daily_peak_mode and not self.config.timed_trailing_mode and order_type is OrderType.MARKET
                         and self._market_unavailable(exc)):
                     if self.performance_store is not None and not self._is_deterministic_rejection(exc):
@@ -1267,10 +1331,10 @@ class MonitorLoop:
             summary.events.append(LoopEvent("protection_wait", symbol, "stop submitted; awaiting broker working status"))
             return False
         covered = sum(order.quantity - order.filled_quantity for order in orders)
-        from .risk import MAX_ORDER_QUANTITY
         sent = {order.quantity for order in orders}
+        reductions = 0
         while covered < remaining:
-            quantity = min(MAX_ORDER_QUANTITY, remaining - covered)
+            quantity = min(self._chunk_limit(symbol), remaining - covered)
             while quantity > 1 and quantity in sent:
                 quantity -= 1
             client_id = uuid.uuid4().hex
@@ -1287,6 +1351,10 @@ class MonitorLoop:
                     self.performance_store.save()
                     summary.events.append(LoopEvent("protection_rejected", symbol, _error_summary(error)))
                     sent.add(quantity)
+                    if (reductions < MAX_SHARE_REDUCTIONS
+                            and self._reduce_chunk(symbol, quantity, error, summary, "protection")):
+                        reductions += 1
+                        continue
                     attempts = self._protection_duplicates.get(symbol, 0)
                     if "DUPLICATE" in str(error).upper() and attempts < PROTECTION_DUPLICATE_RETRIES:
                         # Nothing was placed; the software stop still guards this cycle, so
@@ -1342,6 +1410,8 @@ class MonitorLoop:
     @staticmethod
     def _is_deterministic_rejection(exc: Exception) -> bool:
         """HTTP 417 rejections (session/eligibility/params) won't fix themselves this cycle."""
+        if isinstance(exc, (TimeoutError, ConnectionError)):
+            return False
         status = getattr(exc, "http_status", None)
         if status is None:
             status = getattr(exc, "status_code", None)
@@ -1350,11 +1420,14 @@ class MonitorLoop:
             if match is not None:
                 return match.group(1) == "417"
             return "OPENAPI_SIM_REJECTION" in str(exc)
-        return int(status) == 417
+        return str(status) == "417"
 
     @staticmethod
     def _is_quantity_rejection(exc: Exception) -> bool:
-        message = str(exc).upper()
+        code = webull_error_code(exc).upper().split(";")[0].strip()
+        if code.startswith("OPENAPI_") and code != "OPENAPI_SIM_REJECTION":
+            return code in {"OPENAPI_ORDER_RISK_RULE_SHARES", "OPENAPI_ORDER_QUANTITY_EXCEED_LIMIT"}
+        message = f"{code} {exc}".upper()
         return any(
             marker in message
             for marker in (
@@ -1430,8 +1503,7 @@ class MonitorLoop:
                         "exit_quote_reused", symbol,
                         f"re-quote failed after the stop was cancelled ({_error_summary(exc)}); using the earlier limit {limit_price}"))
             trading_session = current_session
-        from .risk import MAX_ORDER_QUANTITY
-        requested = min(quantity, MAX_ORDER_QUANTITY) if self.config.full_account_allocation else quantity
+        requested = min(quantity, self._chunk_limit(symbol)) if self.config.full_account_allocation else quantity
         while requested > 0:
             try:
                 order = self._submit_execution_order(
@@ -1453,7 +1525,9 @@ class MonitorLoop:
                     )
                 return order, requested
             except Exception as exc:
-                if not self._is_quantity_rejection(exc) or requested <= 1:
+                if not self._is_deterministic_rejection(exc) or not self._is_quantity_rejection(exc) or requested <= 1:
+                    raise
+                if self.config.timed_trailing_mode and not self._reduce_chunk(symbol, requested, exc, summary, "exit"):
                     raise
                 requested = max(1, requested // 2)
         raise RuntimeError(f"unable to submit exit for {symbol}")
@@ -1835,6 +1909,7 @@ class MonitorLoop:
             "budget": str(account_value),
             "key": self.performance_store.key(order), "quantity": order.quantity,
             "started_at": self._now().isoformat(),
+            **({"chunk_limit": self._chunk_limit(order.symbol)} if self.config.timed_trailing_mode else {}),
         }
         self.performance_store.save()
         self._allocation_event(self.performance_store.data["allocation"], summary, "allocation_started", "entry submitted")
@@ -1979,7 +2054,8 @@ class MonitorLoop:
                     self._record([without_signals(snapshot) for snapshot in roster])
                     summary.events.append(LoopEvent("opening_pick", symbol, "rechecking confirmed pre-open pick at CORE open"))
                     before = len(summary.entries)
-                    self._enter((pick, False), summary)
+                    with self._record_selection():
+                        self._enter((pick, False), summary)
                     if len(summary.entries) != before or not self._market_open():
                         return
                     if (session and self._now() < session.market_open + timedelta(seconds=8)
@@ -1987,7 +2063,7 @@ class MonitorLoop:
                         # At the bell Webull may still serve the final premarket book.
                         self._opening_pick = prepared
                         return
-            if isinstance(self.broker, WebullSandboxBroker) and not self.broker.depth_available(reserve=12):
+            if isinstance(self.broker, WebullSandboxBroker) and not self.broker.depth_available(reserve=self._scan_reserve()):
                 summary.events.append(LoopEvent("depth_wait", "scan", "reserving depth for execution and protection"))
                 return
         discovery_power = None
@@ -2031,22 +2107,23 @@ class MonitorLoop:
             self._record(snapshots)
 
             fallback_offset = self._fallback_quote_offset
-            chosen = self._select_candidate(snapshots, summary)
-            if chosen is None:
-                if self.config.daily_peak_mode and self._fallback_quote_offset > fallback_offset:
-                    continue  # earlier fallback entry: examine the next page of the pool this poll
-                return
-            if self._scan_started_preopen and self._core_session_open():
-                return  # the opening decision needs the regular session's roster
-            if not self._market_open():
-                if self.config.timed_trailing_mode:
-                    if not self._scan_started_preopen or chosen[1]:
-                        return
-                    self._opening_pick = (now, chosen[0], snapshots)
-                self._arm_prepop(chosen, today, summary)
-                return
-            blocked, entries, events = len(self._entry_blocked), len(summary.entries), len(summary.events)
-            self._enter(chosen, summary)
+            with self._record_selection():
+                chosen = self._select_candidate(snapshots, summary)
+                if chosen is None:
+                    if self.config.daily_peak_mode and self._fallback_quote_offset > fallback_offset:
+                        continue  # earlier fallback entry: examine the next page of the pool this poll
+                    return
+                if self._scan_started_preopen and self._core_session_open():
+                    return  # the opening decision needs the regular session's roster
+                if not self._market_open():
+                    if self.config.timed_trailing_mode:
+                        if not self._scan_started_preopen or chosen[1]:
+                            return
+                        self._opening_pick = (now, chosen[0], snapshots)
+                    self._arm_prepop(chosen, today, summary)
+                    return
+                blocked, entries, events = len(self._entry_blocked), len(summary.entries), len(summary.events)
+                self._enter(chosen, summary)
             if len(summary.entries) > entries:
                 return
             if any(e.kind in {"spread_rejected", "quote_rejected", "entry_price_rejected", "entry_quote_wait", "sizing_blocked"}
@@ -2113,8 +2190,31 @@ class MonitorLoop:
         else:
             self._record_step(snapshots, quotes)
 
+    @contextmanager
+    def _record_selection(self, *, allocation: bool = False) -> Iterator[None]:
+        """Keep all checks through the final submission together, never as later fill opportunities."""
+        if self.config.timed_trailing_mode and hasattr(self.recorder, "record_selection"):
+            self._decision_books = {}
+            self._decision_checks = {}
+            self._decision_time = None
+            self._rejected_sizes = {}
+        try:
+            yield
+        finally:
+            books, self._decision_books = self._decision_books, None
+            if books is not None and self.recorder is not None and (not allocation or books or self._decision_checks):
+                try:
+                    self.recorder.record_selection(self._decision_time or self._now(), list(books.values()),
+                                                   self._decision_checks, self._rejected_sizes, allocation=allocation)
+                except (OSError, TypeError, ValueError) as error:
+                    logging.getLogger("god_help_tradebot").warning(
+                        "[recording_gap] selection inputs: %s", type(error).__name__)
+
     def _record_quotes(self, quotes: list[Quote]) -> None:
         """Persist live quotes for held positions (best effort)."""
+        if self._decision_books is not None:
+            self._decision_books.update((quote.symbol, quote) for quote in quotes)
+            return
         self._record_step([], quotes)
 
     def _record_step(self, snapshots: list[MarketSnapshot], quotes: list[Quote]) -> None:
@@ -2227,7 +2327,7 @@ class MonitorLoop:
             symbol, profile = key
             profiled = ranked[key]
             if (self.config.timed_trailing_mode and isinstance(self.broker, WebullSandboxBroker)
-                    and symbol not in self._cohort_quotes and not self.broker.depth_available(reserve=12)):
+                    and symbol not in self._cohort_quotes and not self.broker.depth_available(reserve=self._scan_reserve())):
                 summary.events.append(LoopEvent("depth_wait", symbol, "reserving depth for execution and protection"))
                 return None
             if self._confirm_budget_used >= self.config.max_confirmations_per_cycle:
@@ -2537,7 +2637,7 @@ class MonitorLoop:
         start = self._fallback_quote_offset if self._fallback_quote_offset < len(pool) else 0
         for index, (_, score, symbol, snapshot, profile) in enumerate(pool[start:start + FALLBACK_EXAMINE_LIMIT]):
             if (self.config.timed_trailing_mode and isinstance(self.broker, WebullSandboxBroker)
-                    and not self.broker.depth_available(reserve=12)):
+                    and not self.broker.depth_available(reserve=self._scan_reserve())):
                 summary.events.append(LoopEvent("depth_wait", symbol, "fallback quote budget reached"))
                 if not picks:
                     self._fallback_quote_offset = start + index
@@ -2585,11 +2685,7 @@ class MonitorLoop:
 
     def _fallback_tape_rank(self, symbol: str, direction: str) -> int:
         """Tiebreak only: 0 = the tape agrees with the trade, 1 = flat or unknown, 2 = it runs against the trade."""
-        if not isinstance(self.broker, WebullSandboxBroker) or self.broker.session is None:
-            return 1
-        from .patterns import trend_direction
-
-        trend = trend_direction(self.broker, symbol)
+        trend = self._symbol_trend(symbol)
         if trend is None:
             return 1
         return 0 if trend == ("down" if direction == "short" else "up") else 2
@@ -3301,6 +3397,13 @@ class MonitorLoop:
         quote = cohort_quote
         if quote is None:
             quote = (self.broker.get_execution_quote(symbol) if webull else self.broker.get_latest_quote(symbol))
+        if self._decision_books is not None:
+            if quote is None:
+                self._decision_books.pop(symbol, None)
+                if webull and self.broker.depth_available():
+                    self._decision_checks[symbol] = "no_book"
+            elif quote is not None and self._decision_checks.get(symbol) == "no_book":
+                del self._decision_checks[symbol]
         if quote is None and not (webull or self.config.full_account_allocation):
             return True  # legacy paper strategies may price a simulated order from their snapshot
         if (quote is None or quote.symbol != symbol or
@@ -3315,9 +3418,12 @@ class MonitorLoop:
                 summary.events.append(LoopEvent("quote_rejected", symbol, "execution quote stale or future-dated"))
                 return False
             if session and session.market_open <= now < session.market_close and quote.asof < session.market_open:
+                if self._decision_books is not None:
+                    self._decision_books.pop(symbol, None)
+                    self._decision_checks[symbol] = "no_book"
                 summary.events.append(LoopEvent("quote_rejected", symbol, "waiting for a regular-session execution quote"))
                 return False
-        if cohort_quote is None:
+        if cohort_quote is None or self._decision_books is not None:
             self._record_quotes([quote])
         if self.config.timed_trailing_mode and not all(
                 self.config.accepts_price(float(value)) for value in (quote.bid, quote.ask, quote.last)):
@@ -3336,15 +3442,22 @@ class MonitorLoop:
         self._entry_quote = quote
         return True
 
+    def _symbol_trend(self, symbol: str) -> str | None:
+        from .patterns import trend_direction
+
+        trend = None
+        if isinstance(self.broker, WebullSandboxBroker) and self.broker.session is not None:
+            trend = trend_direction(self.broker, symbol)
+        if self._decision_books is not None:
+            key = f"{symbol}:recheck" if symbol in self._decision_checks else symbol
+            self._decision_checks[key] = trend or "unknown"
+        return trend
+
     def _entry_gates_pass(self, symbol: str, direction: str, summary: LoopSummary) -> bool:
         """Accuracy gates for confirmed entries: tape alignment with the direction."""
         if not self.config.require_trend_alignment:
             return True
-        if not isinstance(self.broker, WebullSandboxBroker) or self.broker.session is None:
-            return True
-        from .patterns import trend_direction
-
-        trend = trend_direction(self.broker, symbol)
+        trend = self._symbol_trend(symbol)
         if trend is None:
             return True  # no bar data — don't block on missing information
         aligned = (direction == "long" and trend == "up") or (direction == "short" and trend == "down")
@@ -3460,22 +3573,24 @@ class MonitorLoop:
             self._tape_check = True
             for symbol, profile in work:
                 if (isinstance(self.broker, WebullSandboxBroker)
-                        and not self.broker.depth_available(reserve=19 if self._scan_started_preopen else 12)):
+                        and not self.broker.depth_available(reserve=self._scan_reserve())):
                     break
                 direction = self._profile_side(profile)
                 key = (symbol, direction, True)
                 if key not in self._research_confirmations:
                     self._research_confirmations[key] = self._confirm(symbol, direction)
+                if symbol in self._cohort_quotes:
+                    continue
                 quote = self.broker.get_execution_quote(symbol)
                 if quote is not None:
                     quotes.append(quote)
                     self._cohort_quotes[symbol] = quote
-            self._record_quotes(quotes)
         except Exception as error:
             logging.getLogger("god_help_tradebot").warning(
                 "[research_capture_gap] confirmation cohort: %s; ordinary entry checks continue", type(error).__name__)
         finally:
             self._tape_check = prior
+            self._record_quotes(quotes)
 
     def _market_news_report(self) -> Any | None:
         """Fetch the broad market backdrop and refresh it every 30 minutes."""

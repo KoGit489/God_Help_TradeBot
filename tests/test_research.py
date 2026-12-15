@@ -974,7 +974,8 @@ def test_sequential_pipeline_reaches_shadow_only_after_all_historical_gates(tmp_
     result = pipeline.run(now)
     assert result["status"] == "awaiting_forward_shadow" and result["tier"] == "history"
     assert len(result["walk_forward"]) == 3
-    assert len(result["stress"]) == len(STRESS_SCENARIOS) == 5
+    assert len(result["stress"]) == len(STRESS_SCENARIOS)
+    assert any(row["scenario"]["share_limit"] == 4999 for row in result["stress"])
     assert result["stress"][-1]["scenario"]["entry_spread_multiplier"] == 3
     assert not (pipeline.root / "promotion.json").exists()
     first_calls = len(calls)
@@ -2316,7 +2317,11 @@ def test_the_worker_summary_says_where_the_recorded_research_stands_and_reuses_i
     root, data = tmp_path / "research", tmp_path / "data"
     days = rd.trading_days(12, before=datetime.now(EASTERN).date())  # completed days whatever today's date is
     for day in days:
-        rd.write_day(data, day)
+        lines = rd.raw_day_lines(day)
+        for previous, line in zip(lines, lines[1:]):
+            if "confirmations" in previous:
+                line["selection_checks"] = {"TEST": "up"}
+        rd.write_lines(data, day, lines)
     summary, output = invoke_main(monkeypatch, capsys, root, data)  # the real replay, as on the VPS
     assert summary["status"] == "blocked_price_path" and summary["tier"] == "recorded"
     recorded = summary["recorded"]

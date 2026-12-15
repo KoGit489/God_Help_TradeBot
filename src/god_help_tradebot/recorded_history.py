@@ -34,7 +34,7 @@ from .peakstudies import STUDY_RULES, clean_peak_input
 from .schedule import EASTERN, get_trading_session, order_window_open
 from .selection_signals import validate
 
-COMPACT_VERSION = 7
+COMPACT_VERSION = 8
 CAPTURE_BEFORE_OPEN = timedelta(minutes=60)
 CAPTURE_AFTER_CLOSE = timedelta(minutes=5)
 MAX_LINE_BYTES = 4 * 1024 * 1024
@@ -115,13 +115,15 @@ def _merge(target: dict[str, dict[str, Any]], more: Mapping[str, Mapping[str, An
 class _Group:
     """One replay step in the making: the lines of a single entry attempt, or a single hold-poll quote."""
 
-    __slots__ = ("start", "time", "snapshots", "quotes", "confirmations")
+    __slots__ = ("start", "time", "snapshots", "quotes", "confirmations", "selection_checks", "rejected_sizes")
 
     def __init__(self, when: datetime, snapshots: list[Any], quotes: list[dict[str, Any]]) -> None:
         self.start = self.time = when
         self.snapshots = snapshots
         self.quotes = quotes
         self.confirmations: dict[str, dict[str, Any]] = {}
+        self.selection_checks: dict[str, str] | None = None
+        self.rejected_sizes: dict[str, int] = {}
 
 
 class _DayBuilder:
@@ -151,6 +153,7 @@ class _DayBuilder:
         self.peak_sources: Counter[str] = Counter()
         self.review_seed: dict[str, Any] | None = None
         self.seeded_start = False
+        self.selection_recorded = False
         self.borrow: dict[str, Any] = {}
 
     def drop(self, reason: str) -> None:
@@ -174,6 +177,9 @@ class _DayBuilder:
         except (ValueError, RecursionError):
             self.drop("unparseable")
             return
+        self.observe(row)
+
+    def observe(self, row: Any) -> None:
         if not isinstance(row, dict):
             self.drop("unparseable")
             return
@@ -215,6 +221,31 @@ class _DayBuilder:
             else:
                 prior = self.peak_inputs.get(symbol, {})
                 self.peak_inputs[symbol] = {**(prior if prior.get("rules") == peak["rules"] else {}), **peak}
+        if "selection_checks" in row:
+            allocation = row.get("allocation_check") is True
+            if allocation:
+                self._close()
+            group = _Group(when, [], []) if allocation else self.group
+            checks = row["selection_checks"]
+            sizes = row.get("rejected_sizes", {})
+            if (group is None or (not allocation and not group.snapshots) or group.quotes or snapshots
+                    or (when - group.start).total_seconds() > ENTRY_CHAIN_SECONDS
+                    or not isinstance(sizes, dict) or any(not symbol or type(size) is not int or size <= 0
+                                                         for symbol, size in sizes.items())
+                    or not isinstance(checks, dict) or any(not symbol or value not in ("up", "down", "unknown", "no_book")
+                                                           for symbol, value in checks.items())
+                    or any(checks.get(q.get("symbol")) == "no_book" for q in quotes
+                           if isinstance(q.get("symbol"), str))):
+                self.drop("bad_selection_checks")
+                return
+            group.selection_checks = checks
+            group.rejected_sizes = sizes
+            group.time = when
+            group.quotes.extend(quotes)
+            self.selection_recorded |= not allocation
+            self.group = group
+            self._close()
+            return
         if snapshots:
             self._start(when, snapshots, quotes)
         elif quotes:
@@ -314,7 +345,7 @@ class _DayBuilder:
         if self.last_step is not None and when <= self.last_step:
             when = self.last_step + MICROSECOND
         quotes = [kept for raw in group.quotes if (kept := self._executable(raw, when)) is not None]
-        if not quotes:
+        if not quotes and group.selection_checks is None:
             _merge(self.pending, group.confirmations)
             return
         symbols = {quote["symbol"] for quote in quotes}
@@ -338,9 +369,15 @@ class _DayBuilder:
             for bar, known in tape.drain(self.emitted.get(symbol, -1), minute):
                 bars.append([symbol, bar.minute, bar.open, bar.high, bar.low, bar.close, bar.volume if known else None])
                 self.emitted[symbol] = bar.minute
-        confirmations = {symbol: dict(directions) for symbol, directions in self.pending.items()}
+        confirmations = {} if group.selection_checks is not None else {
+            symbol: dict(directions) for symbol, directions in self.pending.items()}
         _merge(confirmations, group.confirmations)
         step: dict[str, Any] = {"time": when.isoformat(), "snapshots": rows, "quotes": quotes, "bars": bars}
+        if group.selection_checks is not None:
+            step["selection_checks"] = group.selection_checks
+            step["rejected_sizes"] = group.rejected_sizes
+            if not group.snapshots:
+                step["allocation_check"] = True
         if self.review_seed is not None:
             step["review_seed"] = self.review_seed
         if self.borrow:
@@ -392,6 +429,7 @@ class _DayBuilder:
         return {"day": self.day.isoformat(), "lines": self.lines, "steps": self.steps, "quotes": self.quotes,
                 "bars": self.bars, "entry_steps": self.entry_steps, "eligible": self.entry_steps > 0,
                 "band_entry_steps": self.band_entry_steps, "seeded_start": self.seeded_start,
+                "selection_recorded": self.selection_recorded,
                 "symbols": sorted(self.symbols)[:40], "placeholders": self.placeholders,
                 "first": self.first.isoformat() if self.first else None,
                 "last": self.last.isoformat() if self.last else None, "drops": dict(self.drops),
@@ -399,8 +437,11 @@ class _DayBuilder:
 
 
 def seeded_window(days: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Start joint evidence at the first restorable ledger; retain every subsequent day, including gaps."""
-    first = next((index for index, item in enumerate(days) if item.get("seeded_start")), 0)
+    """Start with the first seeded decision recording; never drop subsequent gaps."""
+    first = next((index for index, item in enumerate(days) if item.get("seeded_start")
+                  and item.get("selection_recorded")), None)
+    if first is None:
+        first = next((index for index, item in enumerate(days) if item.get("seeded_start")), 0)
     return days[first:]
 
 
@@ -446,6 +487,33 @@ def read_compact(path: Path) -> Iterator[dict[str, Any]]:
     with Path(path).open("r", encoding="utf-8") as handle:
         for line in handle:
             if line.strip():
+                yield json.loads(line)
+
+
+def decision_timeline(rows: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Use the worker's roster boundaries for direct backtests of recorder output."""
+    from io import StringIO
+    from itertools import groupby
+
+    if all("bars" in row for row in rows):
+        yield from rows
+        return
+    def local_day(row: dict[str, Any]) -> date:
+        when = source_time(row.get("time"))
+        if when is None:
+            raise ValueError("recording requires dated observations")
+        return when.astimezone(EASTERN).date()
+
+    for day, records in groupby(rows, key=local_day):
+        with StringIO() as output:
+            builder = _DayBuilder(day, output)
+            for row in records:
+                builder.observe(row)
+            builder.finish()
+            if builder.drops["bad_selection_checks"] or builder.drops["out_of_order"]:
+                raise ValueError(f"invalid recorded selection boundary for {day}")
+            output.seek(0)
+            for line in output:
                 yield json.loads(line)
 
 

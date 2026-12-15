@@ -19,9 +19,11 @@ The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per 
   of outstanding entries and manages any fills. Missing the window means skipping the trade
   or retaining a partial allocation, never chasing at 09:40. Neither the exact submission
   second nor the fill time, price or full investment is guaranteed.
-  Positions above 199,999 shares are entered
-  and protected in several chunks, each with a distinct share count, because Webull rejects
-  a second working order with identical details.
+  The first chunk is capped at **99,999 shares** by policy, not a guaranteed Webull limit.
+  A definite per-order share-limit rejection halves the requested quantity for the same
+  ticker (up to four reductions per entry), with fresh checks on each attempt. The campaign
+  remembers smaller limits. Timeouts and uncertain submissions are never retried automatically.
+  Protective stops use distinct share counts because Webull rejects identical working orders.
 - **Fallback tier.** If necessary, the bot can rescore a recent premarket roster once
   before refreshing discovery. Once the opening main review finishes without a pick, fallback keeps
   scanning until an eligible candidate appears or entries close. This handoff survives
@@ -106,9 +108,9 @@ The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per 
 - **Strategy Lab (joint selection/execution evidence).** The research worker replays the bot's own recorded
   quotes through the real order logic for opening-minute entries and the fixed 10:00 / 1% policy with the
   closing-minute market exit, continuously across days, and reports trades, P&L, drawdown,
-  the same-session exit rate and the five
-  execution stress scenarios (wider spreads, slippage, partial fills, rejected orders and
-  refused stop amends) in `strategy_lab.log`. It never publishes parameters: the 10% stop,
+  the same-session exit rate and six execution stresses, including a modeled 4,999-share
+  order cap, wider spreads, slippage, partial fills, rejected orders and refused stop amends.
+  These are simulations, not actual fills. The Lab never publishes parameters: the 10% stop,
   the 1% trail, the 10:00 activation and the closing-minute exit are fixed. Results are
   cached and re-used. It includes all three logger scores and the joint experiment's status,
   training search, significance and shadow progress. A replayed market exit whose recorded path ends fills once against the last
@@ -118,7 +120,9 @@ The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per 
   `exit_chase_polls` (1, 2 or 4). The default blends retain the live strategy;
   alternatives emphasize volume/flow or follow-through/news. Screening, inverse fallback,
   signal quorum, double confirmation, sizing, stops and fills run through the production
-  monitor, not an end-of-day winner picker. Completed historical observations seed the
+  monitor, not an end-of-day winner picker. Books, confirmations, trend checks and observed
+  entry size refusals are grouped by decision. A missing trend check is not a neutral tape.
+  Completed historical observations seed the
   actual starting logger/adaptive state. Final lists grade outcomes, and influence later
   reviews only after their recorded capture time, never the earlier selection.
   It needs 10 eligible days with an opening-minute candidate and a matching fresh,

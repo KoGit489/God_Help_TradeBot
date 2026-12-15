@@ -601,7 +601,7 @@ def test_chunk_sync_batches_working_orders_but_reconciles_disappearing_ids():
     assert active.broker_status == "SUBMITTED" and active.status is OrderStatus.OPEN
 
 
-def test_depth_budget_reserves_opening_requests_and_isolates_throttling(monkeypatch):
+def test_depth_budget_reserves_opening_requests_and_isolates_throttling(monkeypatch, tmp_path):
     from datetime import datetime, timezone
     from god_help_tradebot import broker, schedule
     from god_help_tradebot.paper import WEBULL_DEPTH_BASIS
@@ -623,6 +623,22 @@ def test_depth_budget_reserves_opening_requests_and_isolates_throttling(monkeypa
     assert len(calls) == 10
     phase[0] = "CORE"
     assert adapter.get_execution_quote("TEST").reference_price_basis == WEBULL_DEPTH_BASIS
+    from god_help_tradebot.config import BotConfig, regular_session_strategy
+    from god_help_tradebot.monitor import MonitorLoop
+    from god_help_tradebot.state import EquityPerformanceStore
+    bell = datetime(2026, 12, 15, 9, 30, tzinfo=schedule.EASTERN)
+    moment = [bell]
+    loop = MonitorLoop(adapter, regular_session_strategy(BotConfig()), now_provider=lambda: moment[0],
+                       performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "test"))
+    while adapter.depth_available(reserve=loop._scan_reserve()):
+        adapter.get_execution_quote("TEST")
+    assert len(calls) == 17
+    moment[0] = bell.replace(second=15)
+    assert adapter.depth_available(reserve=loop._scan_reserve())
+    moment[0] = bell.replace(second=55)
+    while adapter.depth_available(reserve=loop._scan_reserve()):
+        adapter.get_execution_quote("TEST")
+    assert len(calls) == 26  # two final checks plus one reduced retry still possible
     for _ in range(30):
         adapter.get_execution_quote("TEST")
     assert len(calls) == 29

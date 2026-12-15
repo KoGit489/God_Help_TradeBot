@@ -104,6 +104,10 @@ def _poll_interval(loop, config: BotConfig, poll_seconds: float) -> float:
         return min(2.5, fast, (cutoff - now).total_seconds())
     if loop.exit_plans or loop._pending_limit or loop._pending_exits:
         if config.timed_trailing_mode:
+            if loop._pending_exits:
+                session = get_trading_session(now.date())
+                if session and session.exit_time <= now < session.market_close:
+                    return min(fast, 2.5, (session.market_close - now).total_seconds())
             from datetime import datetime
             from .trailing import ACTIVATION_TIME
             activation = datetime.combine(now.date(), ACTIVATION_TIME, EASTERN)
@@ -349,6 +353,9 @@ def run_bot(
         logger.info("[selection_signal_policy] rules=%s matched-time M5 volume and SPY/QQQ-relative strength; "
                     "bounded ranking only; missing data is reported; no exit authority", SELECTION_RULES)
         if config.timed_trailing_mode:
+            from .risk import MAX_SHARE_REDUCTIONS, OPENING_CHUNK_LIMIT
+            logger.info("[entry_chunk_policy] initial_cap=%s; definite share-limit reductions=%s; "
+                        "fresh funding, book and deadline on each attempt", OPENING_CHUNK_LIMIT, MAX_SHARE_REDUCTIONS)
             logger.info("[entry_universe] $%g-$%g inclusive; spread cap=%s; "
                         "rank affordable picks; main favors volume-backed upside continuation",
                         config.min_symbol_price, config.max_symbol_price,

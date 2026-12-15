@@ -36,6 +36,17 @@ class SessionRecorder:
     def _path_for(self, when: datetime) -> Path:
         return self.data_dir / f"{when.date().isoformat()}.jsonl"
 
+    def record_selection(self, when: datetime, quotes: list[Quote], checks: dict[str, str],
+                         rejected_sizes: dict[str, int], *, allocation: bool = False) -> None:
+        """Close the current roster with the books and symbol trends actually consulted."""
+        row = {"time": when.isoformat(), "quotes": [self._quote_to_dict(q) for q in quotes],
+               "selection_checks": checks, "rejected_sizes": rejected_sizes, "allocation_check": allocation}
+        with self._path_for(when).open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, allow_nan=False) + "\n")
+        for quote in quotes:
+            if quote.asof is not None and quote.asof.tzinfo is not None:
+                self._last_book[quote.symbol] = quote.asof
+
     def record_step(
         self,
         when: datetime,

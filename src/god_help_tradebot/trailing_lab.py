@@ -45,6 +45,7 @@ def run_trailing_lab(root: Path, data: Path, config: BotConfig, moment: datetime
             "recorded path ends fills once against the last observed book (with modeled slippage and fees)",
             "bar archives still support entry studies, but cannot establish the path of a 1% trailing stop",
             "dated Webull depth without a trade uses bid for long stops and ask for short stops, never a midpoint fill",
+            "the lower share-limit stress models explicit per-order rejections, not known historical broker limits",
             "shorts use observed historical borrow; missing borrow decisions block promotion",
             "only observed decision polls are replayed; no end-of-day winner list or inferred depth; "
             "the best eligible affordable read is decided by the production monitor using simulated buying power",
@@ -70,7 +71,8 @@ def run_trailing_lab(root: Path, data: Path, config: BotConfig, moment: datetime
                 result = pipeline.replay_window(days, config, scenario, starting_cash=starting_cash)
                 report["stress"].append({"scenario": asdict(scenario), "result": result,
                                          "blockers": [key for key in BLOCKERS if result.get(key)]})
-            log("lab_trailing", f"observed trades={base['trades']}; net_pnl={base['net_pnl']:.2f}; "
+            log("lab_trailing", f"simulated trades={base['trades']}; net_pnl={base['net_pnl']:.2f}; "
+                               f"share-limit retries={base.get('share_limit_retries', 0)}; "
                                f"same-session exits={base['on_time_exit_rate']:.0%}; "
                                f"unresolved={','.join(blockers) or 'none'}; no parameters published")
     except _BudgetExceeded:

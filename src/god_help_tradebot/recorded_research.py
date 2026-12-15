@@ -293,7 +293,8 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
             "missing regular-hours price paths, unresolved exits and overnight carries veto promotion",
             "joint signal blends and exit retry cadence are searched; price band, stops and closing exit are fixed",
             "all three logger targets are required in training, each fold, holdout, stress and prospective shadow",
-            "short attempts need observed historical borrow; unknown borrow or confirmation inputs veto promotion",
+            "short attempts need observed historical borrow; missing borrow, confirmation or trend checks veto promotion",
+            "replays model fills, not broker acknowledgments; share-limit refusals apply only at the observed decision and side",
         ]
         recorded["directions"] = "long_and_short_with_observed_borrow"
         recorded["directions_note"] = "short attempts require dated borrow evidence; unknown availability blocks promotion"

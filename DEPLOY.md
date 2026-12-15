@@ -52,6 +52,12 @@ replays and tests); none of it runs in the installed bot.
   At cutoff cancel outstanding entries, reconcile racing fills and retain protection;
   no late retry. A skipped trade or partial deployment is possible.
   Research launches and historical collection defer from 09:29 through the opening minute.
+- **Adaptive sizing.** `[entry_chunk_policy]` reports a starting ceiling of 99,999 shares,
+  not a universal Webull limit. A definite share-limit refusal (`share_limit_retry`)
+  halves the request for that symbol. Each entry or protection pass allows up to four
+  reductions. Entries refresh funds, depth and the deadline; the campaign persists a
+  smaller ceiling. No blind retry after a timeout or uncertain write. Confirmed coverage
+  is still required for another chunk. Split exits reconcile before the next order.
 - **Entries and exits are CORE MARKET orders.** Main and fallback require an affordable
   $1-$20 stock and a valid in-band last, bid and ask. **Neither tier has a hard spread cap**,
   including the final fresh quote check before submission. Reviews cannot restore a cap.
@@ -149,14 +155,20 @@ The recorder compaction retains supplied dated borrow observations, but no
 historical borrow provider is automatically available. The sampled recorded
 universe is not the entire stock market. OHLC-only historical archives remain
 diagnostic, not a substitute for executable evidence.
-Once a restorable starting ledger is recorded, new joint windows begin there;
-earlier unseeded sessions remain archived for diagnostics. Every subsequent day,
+`selection_checks` closes a decision, including contenders beyond the initial three.
+An observed unknown trend is distinct from a missing check (`trend_gaps`, included
+in `missing_signals`). `rejected_sizes` applies to that decision, symbol and side;
+it cannot establish that any smaller size filled. The sixth stress models a
+4,999-share ceiling. Check `share_limit_rejections`, `share_limit_retries`,
+`entry_limits` and blockers together; none are live broker acknowledgments.
+New joint windows start at the first seeded session with these decision records;
+older sessions remain archived for diagnostics. Every subsequent day,
 including sessions with data gaps, stays in the window rather than being cherry-picked.
 
 Startup must include `[joint_research_ready] rules=joint-signal-blends-v1`.
 `research/report.json` explains the current blocker; `strategy-lab.json` includes
-logger metrics and joint-search progress. Research rules/cache version v23 (mover
-rank rules `webull-start-price-1-20-v2`, logger rules v2) and compaction version 7
+logger metrics and joint-search progress. Research rules/cache version v24 (mover
+rank rules `webull-start-price-1-20-v2`, logger rules v2) and compaction version 8
 invalidate old experiment results. Live ranks recorded under the earlier final-price
 rule are kept but treated as unranked by replay and the mover study. **Do not clear logs or
 the account ledger:** the default trading blends and strategy epoch are unchanged.
@@ -843,7 +855,7 @@ Each experiment:
 3. picks at most one single-setting candidate on the training days from `max_limit_slippage_percent`
    0.1/0.3/0.5, `entry_chase_polls` 1/2/4 and `exit_chase_polls` 1/2/4, and searches again only after 5
    more verified days when nothing qualified (`no_supported_refinement`);
-4. validates it: no worse than the baseline on every fold, on the holdout and in each of the five
+4. validates it: no worse than the baseline on every fold, on the holdout and in each of the six
    stress scenarios, with at least 5 bps of the baseline's traded notional as out-of-sample gain, a
    positive lower bound on a seeded 95% bootstrap over at least 10 out-of-sample days (resampling
    whole days) and more days improved than worsened. Every stage also keeps the existing net P&L,
@@ -984,7 +996,7 @@ credentials. Each run:
    It must also pass the first 20 eligible recorded days strictly after the proposal date,
    with at least 20 baseline and candidate trades, positive paired-bootstrap lower bound,
    the execution research effect-size gate, non-inferiority in both ten-day halves, and all
-   five execution stress scenarios. Fewer fills, missing peak observations, or a recorded
+   six execution stress scenarios. Fewer fills, missing peak observations, or a recorded
    price path that ends before a candidate exit veto promotion. The window freezes once
    selected, including its file fingerprints; changed or missing files reject the evidence.
    A failed candidate cannot retry against a more flattering later window.
@@ -1609,7 +1621,9 @@ Equity discovery refreshes once per 60 seconds and starts at most four
 unsupported symbols named by Webull are removed from the current process cache,
 so quote enrichment is capped at eight snapshot requests per pass. Additional
 invalid symbols wait for a later pass. The installed bot budgets depth calls across
-execution and research. A depth HTTP 429 pauses that endpoint for 60 seconds,
+execution and research. While flat the opening scan reserves 12 calls at the bell,
+releasing one every five seconds down to three, still within 29 calls per rolling minute.
+A depth HTTP 429 pauses that endpoint for 60 seconds,
 not independent order reconciliation. Other loop-level rate limits back off
 for 5, 10, 20, 40, then at most 60 seconds (legacy: 300 seconds); this does not count toward
 the fatal consecutive-error halt. Other errors still use the normal halt/restart

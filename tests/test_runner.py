@@ -516,6 +516,9 @@ def test_poll_interval_is_fast_while_a_position_or_order_is_live(busy):
     assert runner._poll_interval(loop, config, 30.0) == 5.0
     assert runner._poll_interval(loop, config, 2.0) == 2.0
     assert runner._poll_interval(loop, BotConfig(), 30.0) == 30.0  # the legacy loop keeps its configured cadence
+    if loop._pending_exits:
+        loop._now = lambda: datetime(2026, 11, 27, 12, 59, 30, tzinfo=EASTERN)
+        assert runner._poll_interval(loop, config, 30.0) == 2.5
 
 
 def _daily_sandbox(monkeypatch, tmp_path, now, funds=5_000):

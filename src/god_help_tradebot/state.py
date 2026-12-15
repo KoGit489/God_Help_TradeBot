@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import uuid
 from dataclasses import replace
 from datetime import date, datetime
@@ -245,6 +246,9 @@ class EquityPerformanceStore:
                         raise ValueError("invalid allocation")
                     if type(allocation.get("quantity")) is not int or not 1 <= allocation["quantity"] <= 199_999:
                         raise ValueError("invalid allocation quantity")
+                    if "chunk_limit" in allocation and (type(allocation["chunk_limit"]) is not int
+                                                        or not 1 <= allocation["chunk_limit"] <= 199_999):
+                        raise ValueError("invalid allocation chunk limit")
                     budget = Decimal(str(allocation["budget"]))
                     if not budget.is_finite() or budget <= 0:
                         raise ValueError("invalid allocation budget")
@@ -340,6 +344,16 @@ class EquityPerformanceStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temp = self.path.with_suffix(self.path.suffix + ".tmp")
         temp.write_text(json.dumps(self.data, indent=2) + "\n", encoding="utf-8")
+        # Rapid chunk reconciliation can encounter a brief Windows lock. Retry
+        # only the atomic replacement, never the order or the fill operation.
+        for delay in (0.01, 0.03, 0.06):
+            try:
+                temp.replace(self.path)
+                return
+            except PermissionError as error:
+                if getattr(error, "winerror", None) not in (5, 32):
+                    raise
+                time.sleep(delay)
         temp.replace(self.path)
 
     def key(self, order: PaperOrder) -> str:

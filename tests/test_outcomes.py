@@ -312,6 +312,30 @@ def test_performance_ledger_is_created_at_startup_and_corruption_blocks_load(tmp
     assert path.read_text(encoding="utf-8") == "invalid json"
 
 
+def test_ledger_replace_recovers_a_brief_windows_lock_but_surfaces_persistent_failure(tmp_path, monkeypatch):
+    path = tmp_path / "performance.json"
+    ledger = EquityPerformanceStore(path, "test-account")
+    replace = type(path).replace
+    locked = PermissionError("locked")
+    locked.winerror = 5
+    attempts = []
+
+    def replace_after_lock(source, target):
+        attempts.append(source)
+        if len(attempts) != 2:
+            raise locked
+        return replace(source, target)
+
+    monkeypatch.setattr(type(path), "replace", replace_after_lock)
+    ledger.data["paused"] = True
+    ledger.save()
+    assert EquityPerformanceStore(path, "test-account").data["paused"]
+    ledger.data["paused"] = False
+    with pytest.raises(PermissionError, match="locked"):
+        ledger.save()
+    assert EquityPerformanceStore(path, "test-account").data["paused"]
+
+
 def test_pending_exit_recovers_cumulative_fill_after_restart(tmp_path):
     ledger = EquityPerformanceStore(tmp_path / "performance.json", "test-account")
     entry = PaperOrder(1, "TEST", OrderSide.BUY, 100, OrderType.MARKET,
