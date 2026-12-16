@@ -47,8 +47,8 @@ from .peak import PeakBar
 from .peakstudies import STUDY_RULES, clean_peak_input, valid_bar
 from .risk import MAX_ORDER_QUANTITY
 from .screen import MarketSnapshot, ProfiledCandidate
-from .schedule import (EASTERN, equity_order_session, extended_close, get_trading_session, opening_minute,
-                       opening_scan, order_window_open, trading_period_day)
+from .schedule import (EASTERN, OPENING_WINDOW, REDUCED_WINDOW, equity_order_session, extended_close, get_trading_session,
+                       opening_entry, opening_scan, order_window_open, trading_period_day)
 from .state import EquityPerformanceStore
 
 
@@ -307,11 +307,12 @@ class ExecutionStress:
     # Overnight (20:00-04:00) books are thinner: extra spread and partial fills.
     night_spread_multiplier: float = 1.0
     night_partial_fraction: float = 1.0
-    # Applies while entries may be placed (the open to the closing minute): thin-book stress.
+    # Applies while entries may be placed: thin-book stress.
     entry_spread_multiplier: float = 1.0
     entry_partial_fraction: float = 1.0
     reject_stops: bool = False
     share_limit: int = MAX_ORDER_QUANTITY
+    capital_multiplier: int = 1
 
 
 VOLUME_WINDOW = 13  # the peak detector's volume read looks at this many recent bars
@@ -517,6 +518,9 @@ class ResearchBroker(_ReplayBroker):
         self.order_attempts = 0
         self.rejected_sizes: dict[str, int] = {}
         self.share_limit_rejections = 0
+        self.max_entry_request = 0
+        self.extended_entries = 0
+        self.reduced_entry: Callable[[str, OrderSide], bool] | None = None
         self.fill_events = 0
         self.outage = False
         self.settling = False  # recorded days end at the last decision quote: see _settle_recorded_end
@@ -539,6 +543,8 @@ class ResearchBroker(_ReplayBroker):
         self.order_attempts += 1
         position = self.get_position(symbol)
         entry = side is OrderSide.SHORT or (side is OrderSide.BUY and (not position or position.quantity >= 0))
+        if entry:
+            self.max_entry_request = max(self.max_entry_request, quantity)
         refused = self.rejected_sizes.get(f"{symbol}:{side.value}") if entry else None
         if quantity > min(self.stress.share_limit, MAX_ORDER_QUANTITY) or (refused is not None and quantity >= refused):
             self.share_limit_rejections += 1
@@ -563,8 +569,13 @@ class ResearchBroker(_ReplayBroker):
             # A sparse tape must not fill a resting entry with a post-window quote.
             session = get_trading_session(self.now.date())
             assert session is not None
-            self._entry_cutoffs[order.order_id] = (session.market_open + timedelta(minutes=1)
-                                                   if self.opening_only else session.exit_time)
+            if self.opening_only:
+                reduced = self.reduced_entry is not None and self.reduced_entry(symbol, side)
+                cutoff = session.market_open + (REDUCED_WINDOW if reduced else OPENING_WINDOW)
+                self.extended_entries += int(self.now >= session.market_open + OPENING_WINDOW)
+            else:
+                cutoff = session.exit_time
+            self._entry_cutoffs[order.order_id] = cutoff
         order.client_order_id = kwargs.get("client_order_id") or f"simulation-{order.order_id}"
         return order
 
@@ -589,9 +600,6 @@ class ResearchBroker(_ReplayBroker):
         if session == "NIGHT" and quote.symbol not in self.overnight_symbols:
             return []
         partial = self.stress.partial_fraction * (self.stress.night_partial_fraction if session == "NIGHT" else 1.0)
-        entry_window = opening_minute(self.now) if self.opening_only else order_window_open(self.now)
-        if entry_window:
-            partial *= self.stress.entry_partial_fraction
         filled = []
         assert quote.ask_volume is not None and quote.bid_volume is not None
         depth_left = {True: int(quote.ask_volume), False: int(quote.bid_volume)}
@@ -616,7 +624,10 @@ class ResearchBroker(_ReplayBroker):
             buy = order.side is OrderSide.BUY
             if not depth_left[buy]:
                 continue
-            quantity = min(remaining, max(1, int(remaining * partial)), depth_left[buy])
+            fraction = partial
+            if not self.settling and order.order_id in self._entry_cutoffs:
+                fraction *= self.stress.entry_partial_fraction
+            quantity = min(remaining, max(1, int(remaining * fraction)), depth_left[buy])
             fee_per_share = Decimal(str(self.stress.fee_per_share))
             position = self.get_position(quote.symbol)
             if order.side is OrderSide.SHORT or (order.side is OrderSide.BUY and (not position or position.quantity >= 0)):
@@ -680,7 +691,9 @@ class _RecordedMonitor(MonitorLoop):
             self._opening_pick = None
 
     def _maybe_allocate(self, positions: dict[str, Position], summary: LoopSummary) -> None:
-        if self.recorded_decisions and self._market_open() and not self.allocation_check:
+        campaign = self.performance_store.data.get("allocation") if self.performance_store else None
+        if (campaign and self.recorded_decisions and not self.allocation_check
+                and self._entry_order_open(campaign["symbol"], OrderSide(campaign["side"]))):
             return
         try:
             super()._maybe_allocate(positions, summary)
@@ -831,6 +844,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     ledger = EquityPerformanceStore(directory / "execution.json", "isolated-research")
     if ledger.data["trades"] or ledger.data["active"] or ledger.data["orders"] or ledger.data["fallback_scan_day"]:
         raise ValueError("research replay requires a fresh isolated directory")
+    starting_cash *= stress.capital_multiplier
     broker = ResearchBroker(starting_cash, stress)
     broker.opening_only = config.timed_trailing_mode
     entry_limits = {tier: {"submitted": 0, "any_fill": 0, "fully_filled": 0} for tier in ("main", "fallback")}
@@ -903,6 +917,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                             performance_store=ledger, confirmation=lambda symbol: confirmation(symbol),
                             min_confirmation_score=min_confirmation)
     loop.observed_confirmation = confirmation
+    broker.reduced_entry = loop.entry_reduced
     loop.recorded_decisions = config.timed_trailing_mode and (archive is not None or "selection_checks" in first[1])
     loop.observed_borrow_required = archive is not None or loop.recorded_decisions
     if archive is not None:
@@ -995,7 +1010,12 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         night = equity_order_session(when) == "NIGHT"
         spread_multiplier = Decimal(str(stress.spread_multiplier)) * (
             Decimal(str(stress.night_spread_multiplier)) if night else Decimal("1"))
-        entry_window = opening_minute(when) if config.timed_trailing_mode else order_window_open(when)
+        campaign = loop.performance_store.data.get("allocation") if loop.performance_store else None
+        reduced = bool(campaign and campaign.get("entry_reduced") is True)
+        entry_window = opening_entry(when, reduced=reduced) if config.timed_trailing_mode else order_window_open(when)
+        if config.timed_trailing_mode and step.get("rejected_sizes") and not entry_window:
+            # A grouped retry can straddle cutoff. Never backdate its final book or assume a prior rejection.
+            entry_quote_gaps += 1
         if entry_window:
             spread_multiplier *= Decimal(str(stress.entry_spread_multiplier))
         for raw in step.get("quotes", []):
@@ -1068,7 +1088,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                 elif event.kind == "share_limit_retry":
                     share_limit_retries += 1
                 elif (config.timed_trailing_mode and event.kind == "quote_rejected"
-                      and opening_scan(when, config.scan_lead_minutes)
+                      and (opening_scan(when, config.scan_lead_minutes) or (loop.allocation_check and entry_window))
                       and (loop.selection_checks or {}).get(event.symbol) != "no_book"):
                     entry_quote_gaps += 1
         for symbol, trade in ledger.data["active"].items():
@@ -1134,6 +1154,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             "trades": len(completed), "net_pnl": float(gross - broker.costs + income), "drawdown": float(drawdown),
             "peak_input_gaps": peak_input_gaps, "truncated_peak_replay": truncated_peak_replay,
             "entry_quote_gaps": entry_quote_gaps, "share_limit_retries": share_limit_retries,
+            "max_entry_request": broker.max_entry_request, "extended_entries": broker.extended_entries,
             "share_limit_rejections": broker.share_limit_rejections, "trend_gaps": loop.trend_gaps,
             "trailing_quote_gaps": trailing_quote_gaps,
             "truncated_trailing_replay": int(config.timed_trailing_mode and exposed),

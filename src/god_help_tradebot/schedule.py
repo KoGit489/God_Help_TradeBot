@@ -9,6 +9,9 @@ from .config import REGULAR_SCAN_LEAD_MINUTES
 
 
 EASTERN = ZoneInfo("America/New_York")
+OPENING_WINDOW = timedelta(minutes=3)
+REDUCED_WINDOW = timedelta(minutes=5)
+ENTRY_WINDOW_DESCRIPTION = "from 09:30 ET; cutoff 09:33, extended to 09:35 only after an entry share-limit rejection"
 
 
 def equity_order_session(now: datetime) -> str:
@@ -81,11 +84,12 @@ def order_window_open(now: datetime) -> bool:
     return session is not None and session.market_open <= now < session.exit_time
 
 
-def opening_minute(now: datetime) -> bool:
-    """The installed strategy's entire entry window, including additional chunks."""
+def opening_entry(now: datetime, *, reduced: bool = False) -> bool:
+    """Only a campaign halved after a definite entry share refusal gets the longer window."""
     local = now.astimezone(EASTERN)
     session = get_trading_session(local.date())
-    return session is not None and session.market_open <= local < session.market_open + timedelta(minutes=1)
+    duration = REDUCED_WINDOW if reduced else OPENING_WINDOW
+    return session is not None and session.market_open <= local < session.market_open + duration
 
 
 def opening_scan(now: datetime, lead_minutes: int) -> bool:
@@ -93,7 +97,7 @@ def opening_scan(now: datetime, lead_minutes: int) -> bool:
     local = now.astimezone(EASTERN)
     session = get_trading_session(local.date())
     return (session is not None and session.market_open - timedelta(minutes=lead_minutes) <= local
-            < session.market_open + timedelta(minutes=1))
+            < session.market_open + OPENING_WINDOW)
 
 
 def last_trading_minute(day: date) -> datetime | None:

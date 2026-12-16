@@ -126,6 +126,42 @@ def test_recorded_depth_replays_at_the_touch_and_late_signals_do_not_qualify(tmp
     assert pipeline.replay_window([late.isoformat()], config)["order_attempts"] == 0
 
 
+def test_recorded_late_open_and_rejection_only_extension_use_different_deadlines(tmp_path):
+    from god_help_tradebot.backtest import ExecutionStress
+    from god_help_tradebot.research import STRESS_SCENARIOS
+
+    day, late = date(2026, 12, 9), date(2026, 12, 10)
+    data = tmp_path / "data"
+    for current, clock in ((day, "09:32:56"), (late, "09:32:58")):
+        rows = rd.raw_day_lines(current, price=2, size=500000, path=(), chains=(clock,),
+                                closing=(("09:34:05", 2), ("09:34:10", 2), ("09:34:59", 2), ("09:35:00", 2)))
+        for report in rows[1]["confirmations"]["TEST"].values():
+            report.update(threshold=.5, base_threshold=.5)
+        rows[2]["selection_checks"] = {"TEST": "up"}
+        if current == late:
+            # Only the final retry book was recorded, exactly at the normal cutoff.
+            rows[2]["rejected_sizes"] = {"TEST:BUY": 199999}
+        # The intervening watcher quotes can fill but never authorize another chunk.
+        for row in (rows[3], rows[5]):
+            row.update(selection_checks={"TEST": "up"}, allocation_check=True)
+        rd.write_lines(data, current, rows)
+    pipeline = ResearchPipeline(tmp_path / "research", data)
+    inventory = pipeline.store.refresh(rd.after(late).date())
+    assert inventory["band_eligible_days"] == 1
+    assert inventory["entry_evidence"]["extended_allocation_checks"] == 4
+    assert not inventory["entry_evidence"]["seeded_decision_days"]
+    config = regular_session_strategy(BotConfig())
+    normal = pipeline.replay_window([day.isoformat()], config)
+    assert normal["entry_limits"]["main"] == {"submitted": 1, "any_fill": 0, "fully_filled": 0}
+    large = next(stress for stress in STRESS_SCENARIOS if stress.capital_multiplier > 1)
+    reduced = pipeline.replay_window([day.isoformat()], config, large)
+    assert reduced["max_entry_request"] == 199999 and reduced["share_limit_retries"] == 1
+    assert reduced["entry_limits"]["main"] == {"submitted": 3, "any_fill": 2, "fully_filled": 2}
+    assert reduced["extended_entries"] == 2 and not reduced["errors"] and not reduced["missing_signals"]
+    unsupported = pipeline.replay_window([late.isoformat()], config, ExecutionStress(share_limit=1))
+    assert not unsupported["order_attempts"] and unsupported["entry_quote_gaps"] == 1
+
+
 def test_replay_uses_its_own_adaptive_threshold_with_the_observed_market_adjustment():
     report = dict(score=0.75, passed=False, signal_profile=0, threshold=0.85, base_threshold=0.8)
     softer = replay_confirmation(report, "bullish", 0, min_score=0.6)

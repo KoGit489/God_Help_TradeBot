@@ -507,7 +507,7 @@ def apply_mover_levels(items: list[Any], rank_of: Callable[[Any], int | None],
 
 # --- Research backtest: which persistent levels best capture final top-3 movers ---
 
-STUDY_VERSION = 8
+STUDY_VERSION = 9
 STUDY_MIN_DAYS = 10
 STUDY_MIN_COVERAGE = 0.5
 STUDY_MAX_DAYS = 60
@@ -626,7 +626,7 @@ def run_top_mover_study(data_dir: str | Path, config: BotConfig, *, now: datetim
     """Replay recorded main rosters against archived final lists for all 25 level combinations.
 
     Credential-free and streaming (one JSONL line at a time, sampled every 5
-    minutes, from the pre-open scan through the opening minute,
+    minutes, from the pre-open scan through the three-minute selection window,
     graded against DAY_1). This measures roster ordering, not executable
     trades or confirmed peaks. The head under each
     (list, top3) level pair is graded against that day's final Top Gainer/Loser

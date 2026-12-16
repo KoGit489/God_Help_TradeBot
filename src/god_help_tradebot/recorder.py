@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .paper import Quote
-from .schedule import get_trading_session
+from .schedule import REDUCED_WINDOW, get_trading_session
 from .screen import MarketSnapshot
 
 DEFAULT_DATA_DIR = Path("data")
@@ -118,7 +118,7 @@ class SessionRecorder:
         due = [symbol for symbol in self.watched if symbol not in self._last_book
                or not 0 <= (when - self._last_book[symbol]).total_seconds() < 8]
         quotes = []
-        reserve = 12 if (when - session.market_open).total_seconds() < 60 else 6
+        reserve = 12 if when < session.market_open + REDUCED_WINDOW else 6
         for symbol in due:
             if hasattr(broker, "depth_available") and not broker.depth_available(reserve=reserve):
                 break

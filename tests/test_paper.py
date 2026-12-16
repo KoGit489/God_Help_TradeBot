@@ -633,9 +633,11 @@ def test_depth_budget_reserves_opening_requests_and_isolates_throttling(monkeypa
     while adapter.depth_available(reserve=loop._scan_reserve()):
         adapter.get_execution_quote("TEST")
     assert len(calls) == 17
-    moment[0] = bell.replace(second=15)
+    moment[0] = bell.replace(minute=31, second=55)
+    assert not adapter.depth_available(reserve=loop._scan_reserve())
+    moment[0] = bell.replace(minute=32, second=15)
     assert adapter.depth_available(reserve=loop._scan_reserve())
-    moment[0] = bell.replace(second=55)
+    moment[0] = bell.replace(minute=32, second=55)
     while adapter.depth_available(reserve=loop._scan_reserve()):
         adapter.get_execution_quote("TEST")
     assert len(calls) == 26  # two final checks plus one reduced retry still possible

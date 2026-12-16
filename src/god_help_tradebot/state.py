@@ -8,7 +8,6 @@ required for a single-machine bot.
 from __future__ import annotations
 
 import json
-import os
 import time
 import uuid
 from dataclasses import replace
@@ -21,6 +20,7 @@ from .config import EARLIER_EPOCHS, STRATEGY_EPOCH, BotConfig
 from .monitor import ExitPlan
 from .paper import PaperOrder, Position
 from .peak import SENSITIVITY_LIMIT, PeakParams
+from .risk import MAX_ORDER_QUANTITY
 from .schedule import EASTERN, get_trading_session
 
 DEFAULT_STATE_FILE = Path("bot_state.json")
@@ -30,6 +30,19 @@ LIMIT_PAUSE_REASONS = (
     "Loss refinement reached all tightening limits; manual review required",
 )
 PEAK_TIMINGS = ("peak", "early", "late", "unknown")
+
+
+def replace_state_file(temp: Path, target: Path) -> None:
+    """Retry only the atomic replacement on a transient Windows lock, never the operation that produced it."""
+    for delay in (0.01, 0.03, 0.06):
+        try:
+            temp.replace(target)
+            return
+        except PermissionError as error:
+            if getattr(error, "winerror", None) not in (5, 32):
+                raise
+            time.sleep(delay)
+    temp.replace(target)
 
 
 def peak_allowed_percent(extreme: Decimal, high: Decimal, low: Decimal, tolerance: float, range_fraction: float) -> Decimal:
@@ -121,7 +134,7 @@ class StateStore:
         }
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        os.replace(tmp, self.path)
+        replace_state_file(tmp, self.path)
 
     def clear(self, symbol: str, plans: dict[str, ExitPlan]) -> None:
         """Drop one symbol's plan and persist the rest."""
@@ -244,11 +257,17 @@ class EquityPerformanceStore:
                 if allocation is not None:
                     if not isinstance(allocation, dict) or allocation.get("side") not in ("BUY", "SHORT") or not allocation.get("symbol") or not allocation.get("key"):
                         raise ValueError("invalid allocation")
-                    if type(allocation.get("quantity")) is not int or not 1 <= allocation["quantity"] <= 199_999:
+                    if type(allocation.get("quantity")) is not int or not 1 <= allocation["quantity"] <= MAX_ORDER_QUANTITY:
                         raise ValueError("invalid allocation quantity")
                     if "chunk_limit" in allocation and (type(allocation["chunk_limit"]) is not int
-                                                        or not 1 <= allocation["chunk_limit"] <= 199_999):
+                                                        or not 1 <= allocation["chunk_limit"] <= MAX_ORDER_QUANTITY):
                         raise ValueError("invalid allocation chunk limit")
+                    if type(allocation.get("entry_reduced", False)) is not bool or (
+                        allocation.get("entry_reduced") and (
+                            allocation.get("chunk_limit", MAX_ORDER_QUANTITY) > MAX_ORDER_QUANTITY // 2
+                            or not allocation.get("started_at"))
+                    ):
+                        raise ValueError("invalid allocation share-limit reduction")
                     budget = Decimal(str(allocation["budget"]))
                     if not budget.is_finite() or budget <= 0:
                         raise ValueError("invalid allocation budget")
@@ -344,17 +363,7 @@ class EquityPerformanceStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temp = self.path.with_suffix(self.path.suffix + ".tmp")
         temp.write_text(json.dumps(self.data, indent=2) + "\n", encoding="utf-8")
-        # Rapid chunk reconciliation can encounter a brief Windows lock. Retry
-        # only the atomic replacement, never the order or the fill operation.
-        for delay in (0.01, 0.03, 0.06):
-            try:
-                temp.replace(self.path)
-                return
-            except PermissionError as error:
-                if getattr(error, "winerror", None) not in (5, 32):
-                    raise
-                time.sleep(delay)
-        temp.replace(self.path)
+        replace_state_file(temp, self.path)
 
     def key(self, order: PaperOrder) -> str:
         return order.client_order_id or str(order.order_id)

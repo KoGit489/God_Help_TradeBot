@@ -8,8 +8,8 @@ from .paper import OrderType
 # share limit than the general ceiling, even for a previously accepted size.
 MARKET_ORDER_HEADROOM = Decimal("0.98")
 MAX_ORDER_QUANTITY = 199_999
-OPENING_CHUNK_LIMIT = MAX_ORDER_QUANTITY // 2
-MAX_SHARE_REDUCTIONS = 4
+OPENING_CHUNK_LIMIT = MAX_ORDER_QUANTITY
+MAX_SHARE_REDUCTIONS = 6  # 199,999 down to 3,124 even under the 4,999-share stress
 MIN_TICK = Decimal("0.0001")
 
 

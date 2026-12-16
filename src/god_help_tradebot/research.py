@@ -16,8 +16,9 @@ from .backtest import ExecutionStress, _snapshot_from, load_timeline, merge_obse
 from .config import LAB_BOUNDS, LAB_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .execution_evidence import ENTRY_CHAIN_SECONDS, entry_book_symbols, entry_report_known, observed_borrow, observed_quote
 from .risk import MAX_SHARE_REDUCTIONS, OPENING_CHUNK_LIMIT
-from .schedule import EASTERN, opening_minute, order_window_open
+from .schedule import EASTERN, ENTRY_WINDOW_DESCRIPTION, opening_entry, order_window_open
 from .selection_policy import SELECTION_POLICY_RULES
+from .state import replace_state_file
 
 
 BOUNDS = {"max_limit_slippage_percent": (0.1, 0.5), "entry_chase_polls": (1, 4), "exit_chase_polls": (1, 4)}
@@ -30,7 +31,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "joint-selection-execution-v24"
+EXECUTION_RULES = "joint-selection-execution-v25"
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
                    "rejected_stress", "rejected_shadow", "promotion_unapplied")
 # Every promotion must survive each scenario, including thin books while entries are open.
@@ -40,6 +41,8 @@ STRESS_SCENARIOS = (
     ExecutionStress(outage_every=5, disable_borrow=True),
     ExecutionStress(reject_stops=True, slippage_bps=10),
     ExecutionStress(share_limit=4_999),
+    # The usual $100k cannot reach the 199,999-share ceiling on in-band stocks.
+    ExecutionStress(share_limit=99_999, capital_multiplier=10),
     ExecutionStress(entry_spread_multiplier=3, entry_partial_fraction=0.25, slippage_bps=10),
 )
 POLICY = {"version": 4, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
@@ -81,7 +84,7 @@ def write_json(path: Path, payload: Any, *, compact: bool = False) -> None:
     text = (json.dumps(payload, separators=(",", ":"), allow_nan=False) if compact
             else json.dumps(payload, indent=2, allow_nan=False))
     temporary.write_text(text + "\n", encoding="utf-8")
-    temporary.replace(path)
+    replace_state_file(temporary, path)
 
 
 def read_json(path: Path, default: Any = None) -> Any:
@@ -127,7 +130,7 @@ def compatible_parameters(config: BotConfig, parameters: Any) -> bool:
 def entry_policy(config: BotConfig) -> dict[str, Any]:
     from .topmovers import MOVER_RANK_RULES
     return {"strategy_epoch": STRATEGY_EPOCH, "min_price": config.min_symbol_price, "max_price": config.max_symbol_price,
-            "entry_window": "opening minute only (09:30 ET), including chunks" if config.timed_trailing_mode else "regular",
+            "entry_window": ENTRY_WINDOW_DESCRIPTION if config.timed_trailing_mode else "regular",
             "initial_chunk_limit": OPENING_CHUNK_LIMIT if config.timed_trailing_mode else None,
             "share_limit_reductions": MAX_SHARE_REDUCTIONS if config.timed_trailing_mode else 0,
             "spread_cap_enabled": config.spread_cap_enabled,
@@ -266,7 +269,7 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
     unmatched_quotes = missing_borrow = 0
     for step in steps:
         when = datetime.fromisoformat(step["time"]).astimezone(EASTERN)
-        entry_window = opening_minute(when) if config.timed_trailing_mode else order_window_open(when)
+        entry_window = opening_entry(when) if config.timed_trailing_mode else order_window_open(when)
         roster = {s["symbol"] for s in step["snapshots"]}
         candidates = (entry_book_symbols(step["snapshots"], step["quotes"], when, config)
                       if config.timed_trailing_mode else roster)
@@ -1190,7 +1193,7 @@ def main() -> None:
                     "progress": report.get("progress"), "work": report.get("work"),
                     "recorded": {**{key: recorded.get(key) for key in (
                         "completed_days", "eligible_days", "required_eligible_days", "verified_days", "baseline_trades",
-                        "trades_per_day", "pending_compaction", "directions", "unverifiable_window")},
+                        "trades_per_day", "pending_compaction", "directions", "unverifiable_window", "entry_evidence")},
                                  "unverifiable_days": len(recorded.get("unverifiable_days") or {})} if recorded else None,
                     "history_bundle": report.get("history_bundle"),
                     "feature_export": audit.get("feature_export"), "audit_reasons": audit.get("reasons"),

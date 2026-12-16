@@ -13,16 +13,20 @@ The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per 
   afford), with headroom for a market fill above the quote. No order is sent premarket.
   At **09:30 ET** the bot rechecks its recent confirmed pick against fresh CORE depth,
   tape and buying power without waiting for another full scan. Entries are **CORE MARKET
-  orders only from 09:30:00 to before 09:31:00 ET**, including follow-up chunks. The bot
-  checks for fills every 2.5 seconds or sooner on an order event, and requires reconciled
+  orders from 09:30:00 to before 09:33:00 ET** for both tiers. Only a definite entry
+  share-limit rejection extends that ticker and side's reduced chunks to **before 09:35:00**.
+  New selections stop at 09:33. The bot checks for fills every 2.5 seconds or sooner
+  on an order event, and requires reconciled
   fills and broker stop coverage before adding shares. At cutoff it requests cancellation
   of outstanding entries and manages any fills. Missing the window means skipping the trade
   or retaining a partial allocation, never chasing at 09:40. Neither the exact submission
   second nor the fill time, price or full investment is guaranteed.
-  The first chunk is capped at **99,999 shares** by policy, not a guaranteed Webull limit.
-  A definite per-order share-limit rejection halves the requested quantity for the same
-  ticker (up to four reductions per entry), with fresh checks on each attempt. The campaign
-  remembers smaller limits. Timeouts and uncertain submissions are never retried automatically.
+  Start at up to **199,999 shares** per order. A definite per-order share-limit rejection
+  halves the actual request (199,999 to 99,999 to 49,999, up to six reductions per entry).
+  Each attempt checks the clock, fresh depth, buying power with market-order headroom,
+  and the original budget less priced fills. The campaign remembers smaller limits
+  across restarts. A small remainder or a protective-stop reduction alone does not extend
+  entry time. Timeouts and uncertain submissions are never retried automatically.
   Protective stops use distinct share counts because Webull rejects identical working orders.
 - **Fallback tier.** If necessary, the bot can rescore a recent premarket roster once
   before refreshing discovery. Once the opening main review finishes without a pick, fallback keeps
@@ -103,13 +107,15 @@ The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per 
   runs to $38 is a hit if it ranks on that list or in its top 3. These aren't
   exchange-wide ranks.
   The separate mover study compares 25 combinations of rank restrictions on pre-open
-  and opening-minute rosters, not later picks; it reports
+  and opening rosters before 09:33 ET, not later picks; it reports
   recommendations but cannot change a live setting on that in-sample evidence.
 - **Strategy Lab (joint selection/execution evidence).** The research worker replays the bot's own recorded
-  quotes through the real order logic for opening-minute entries and the fixed 10:00 / 1% policy with the
+  quotes through the real order logic for both entry cutoffs and the fixed 10:00 / 1% policy with the
   closing-minute market exit, continuously across days, and reports trades, P&L, drawdown,
-  the same-session exit rate and six execution stresses, including a modeled 4,999-share
+  the same-session exit rate and seven execution stresses, including a modeled 4,999-share
   order cap, wider spreads, slippage, partial fills, rejected orders and refused stop amends.
+  One stress uses 10 times the simulated starting capital and a 99,999-share cap on the
+  same observed depth so that large orders can actually encounter the new sizing rule.
   These are simulations, not actual fills. The Lab never publishes parameters: the 10% stop,
   the 1% trail, the 10:00 activation and the closing-minute exit are fixed. Results are
   cached and re-used. It includes all three logger scores and the joint experiment's status,
@@ -125,7 +131,7 @@ The sandbox strategy (`regular-band-trailing-v3`) trades at most one ticker per 
   Completed historical observations seed the
   actual starting logger/adaptive state. Final lists grade outcomes, and influence later
   reviews only after their recorded capture time, never the earlier selection.
-  It needs 10 eligible days with an opening-minute candidate and a matching fresh,
+  It needs 10 eligible days with a candidate from 09:30 to before 09:33 ET and a matching fresh,
   in-band CORE book. New timestamped two-sided Webull depth with whole-share sizes
   is usable without a trade print; an unverified midpoint is not. Replay models fills on the
   appropriate bid/ask side plus slippage and fees, and preserves those costs under stress.

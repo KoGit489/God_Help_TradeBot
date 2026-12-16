@@ -45,7 +45,8 @@ def run_trailing_lab(root: Path, data: Path, config: BotConfig, moment: datetime
             "recorded path ends fills once against the last observed book (with modeled slippage and fees)",
             "bar archives still support entry studies, but cannot establish the path of a 1% trailing stop",
             "dated Webull depth without a trade uses bid for long stops and ask for short stops, never a midpoint fill",
-            "the lower share-limit stress models explicit per-order rejections, not known historical broker limits",
+            "share-limit stresses model per-order rejections, not known historical limits; the 99,999-share stress "
+            "uses 10x starting capital on the same recorded depth to exercise full-size requests",
             "shorts use observed historical borrow; missing borrow decisions block promotion",
             "only observed decision polls are replayed; no end-of-day winner list or inferred depth; "
             "the best eligible affordable read is decided by the production monitor using simulated buying power",

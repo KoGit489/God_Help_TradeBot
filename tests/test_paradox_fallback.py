@@ -181,6 +181,67 @@ def test_regular_entry_refreshes_funds_again_at_submission(tmp_path, monkeypatch
     assert next(funds, None) is None
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("bearish", [False, True])
+def test_only_rejected_entry_gets_extra_time_and_restart_keeps_remaining_budget(tmp_path, monkeypatch, fallback, bearish):
+    from dataclasses import replace
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.monitor import LoopSummary
+    from god_help_tradebot.paper import OrderStatus
+    from god_help_tradebot.runner import _poll_interval
+    from god_help_tradebot.state import EquityPerformanceStore
+
+    now = _opening_minute().replace(minute=32, second=59)
+    config = regular_session_strategy(BotConfig())
+    broker = PaperBroker(410020)
+    broker.get_buying_power = lambda: Decimal("410020")  # delayed balance, even after fills
+    quote = Quote("PICK", *(Decimal("2"),) * 3, asof=now)
+    broker.process_quote(quote)
+    attempts = []
+    submit = broker.submit_order
+
+    def limited(symbol, side, quantity, kind, **kwargs):
+        nonlocal now
+        if kind is OrderType.MARKET:
+            attempts.append(quantity)
+            if quantity > 99999:
+                now = now.replace(minute=33, second=0)
+                raise RuntimeError("HTTP Status: 417, Code: OPENAPI_ORDER_RISK_RULE_SHARES")
+        return submit(symbol, side, quantity, kind, **kwargs)
+
+    broker.submit_order = limited
+    path = tmp_path / "ledger.json"
+    loop = MonitorLoop(broker, config, now_provider=lambda: now, allow_entries=True,
+                       performance_store=EquityPerformanceStore(path, "test"))
+    monkeypatch.setattr(loop, "_passes_confirmation", lambda *args, **kwargs: True)
+    snapshot = replace(_snapshot("PICK", 2, -6 if bearish else 6, 1 if fallback else 5,
+                                 2 if bearish else 1.9, 2.1 if bearish else 2), bid=2, ask=2)
+    summary = LoopSummary()
+    chosen = loop._select_candidate([snapshot], summary)
+    assert chosen is not None and chosen[1] is fallback
+    loop._enter(chosen, summary)
+    first, = summary.entries
+    assert first.side is (OrderSide.SHORT if bearish != fallback else OrderSide.BUY)
+    assert attempts == [199999, 99999]
+
+    broker.restore_tracked_order = lambda client_id, record: first
+    ledger = EquityPerformanceStore(path, "test")
+    loop = MonitorLoop(broker, config, now_provider=lambda: now, allow_entries=True, performance_store=ledger)
+    assert _poll_interval(loop, config, 30) == 2.5
+    assert not loop.run_once().entries and first.status is OrderStatus.OPEN
+    for second, expected in ((50, 99998), (59, 5013)):
+        now = now.replace(minute=34, second=second)
+        broker.process_quote(replace(quote, asof=now))
+        follow, = loop.run_once().entries
+        assert follow.quantity == expected and follow.side == first.side
+        assert ledger.data["allocation"]["fallback"] is fallback
+    assert _poll_interval(loop, config, 30) == 1
+    now = now.replace(minute=35, second=0)
+    assert not loop.run_once().entries and follow.status is OrderStatus.CANCELED
+    assert ledger.data["allocation"] is None
+    assert sum(stop.quantity for stop in loop._protection_orders("PICK")) == 199997
+
+
 @pytest.mark.parametrize("bearish", [False, True])
 @pytest.mark.parametrize("paradox, blocked, expected", [
     (True, False, "LOW"), (True, True, "HIGH_WEAK"), (False, False, "HIGH"),

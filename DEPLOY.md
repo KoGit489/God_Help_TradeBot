@@ -44,20 +44,24 @@ peak logger, the peak-mode closing-minute LIMIT exit and LIMIT exit pricing. Tho
 kept only as the record of the archived `regular-peak-v3` policy (still used for legacy
 replays and tests); none of it runs in the installed bot.
 
-- **Opening minute only.** Scan from 09:00 ET. A confirmed main pick no older than
+- **Opening entries (both tiers).** Scan from 09:00 ET. A confirmed main pick no older than
   60 seconds gets a fresh execution check at 09:30 before another full scan.
-  Submit the first and subsequent chunks only during `[09:30:00, 09:31:00)` ET.
+  Submit the first and subsequent chunks during `[09:30:00, 09:33:00)` ET. Only a
+  definite entry share-limit refusal allows a reduced retry and follow-ups for the
+  same ticker and side until **before 09:35:00 ET**. No new picks from 09:33.
   Poll at most 2.5 seconds apart between opening cycles (API work adds latency).
   Wait for priced fills, matching positions and broker coverage before increasing exposure.
   At cutoff cancel outstanding entries, reconcile racing fills and retain protection;
   no late retry. A skipped trade or partial deployment is possible.
-  Research launches and historical collection defer from 09:29 through the opening minute.
-- **Adaptive sizing.** `[entry_chunk_policy]` reports a starting ceiling of 99,999 shares,
+  Research launches and historical collection defer from 09:29 to 09:35.
+- **Adaptive sizing.** `[entry_chunk_policy]` reports a starting ceiling of 199,999 shares,
   not a universal Webull limit. A definite share-limit refusal (`share_limit_retry`)
-  halves the request for that symbol. Each entry or protection pass allows up to four
-  reductions. Entries refresh funds, depth and the deadline; the campaign persists a
-  smaller ceiling. No blind retry after a timeout or uncertain write. Confirmed coverage
-  is still required for another chunk. Split exits reconcile before the next order.
+  halves the actual request, rounded down. Each entry or protection pass allows up to six
+  reductions. Recheck funds, unspent starting budget, depth and deadline at each entry.
+  The ledger persists the smaller ceiling and `entry_reduced` separately. A small remainder
+  or a rejected protective stop does not grant extra entry time. No blind retry after a
+  timeout or uncertain write. Confirmed coverage is still required for another chunk.
+  Split exits reconcile before the next order.
 - **Entries and exits are CORE MARKET orders.** Main and fallback require an affordable
   $1-$20 stock and a valid in-band last, bid and ask. **Neither tier has a hard spread cap**,
   including the final fresh quote check before submission. Reviews cannot restore a cap.
@@ -100,7 +104,7 @@ replays and tests); none of it runs in the installed bot.
   `[fallback_policy] ... closing-minute market exit ... market_only=True ...`,
   `[entry_universe] $1-$20 inclusive; spread cap=disabled (both tiers)`,
   `[daily_reviews_ready] strategy=regular-band-trailing-v3` and
-  `[trailing_stop_ready] open-minute-ten-am-one-percent-v3; activation=10:00 America/New_York;
+  `[trailing_stop_ready] adaptive-open-ten-am-one-percent-v4; activation=10:00 America/New_York;
   trail=1%`. Trading: `opening_pick`, `trailing_stop_armed`, `trailing_stop_confirmed`,
   `trailing_stop_exit`, `eod_flatten`. The three review logs are `win_rate.log`, `top_mover.log` and
   `top3_mover.log`; `peak_study.log` is no longer written.
@@ -118,8 +122,9 @@ replays and tests); none of it runs in the installed bot.
   fill on the appropriate bid/ask side with modeled slippage and fees, including under
   the wider-spread stress scenarios. Missing depth is never fabricated. Reports expose
   `spread_cap_enabled=false` and null effective numeric caps, not a misleading 5% limit.
-  Eligibility requires a matching fresh in-band opening-minute book. The mover study
-  (version 8) samples pre-open rosters and the opening decision only.
+  Eligibility requires a matching fresh in-band book from 09:30 to before 09:33 ET.
+  A reduced follow-up does not count as another selection. The mover study
+  (version 9) samples pre-open and opening rosters before 09:33.
   Promotion still requires the existing training, fold, holdout, stress and prospective
   shadow gates; removing a cap is not evidence that the policy is profitable.
 
@@ -158,17 +163,23 @@ diagnostic, not a substitute for executable evidence.
 `selection_checks` closes a decision, including contenders beyond the initial three.
 An observed unknown trend is distinct from a missing check (`trend_gaps`, included
 in `missing_signals`). `rejected_sizes` applies to that decision, symbol and side;
-it cannot establish that any smaller size filled. The sixth stress models a
-4,999-share ceiling. Check `share_limit_rejections`, `share_limit_retries`,
-`entry_limits` and blockers together; none are live broker acknowledgments.
+it cannot establish that any smaller size filled. A grouped rejection whose only
+book is past its allowed window cannot be backdated and counts as an entry quote gap.
+The seven stresses include a 4,999-share ceiling and a separate 99,999-share
+ceiling with 10x simulated starting capital and unchanged historical depth.
+Check `max_entry_request`, `share_limit_rejections`, `share_limit_retries`,
+`extended_entries`, `entry_limits` and blockers together; none are live broker acknowledgments.
+`entry_evidence` distinguishes days with a recorded review seed and an in-band
+decision from raw book coverage, and counts refusal steps and 09:33-09:35 allocation
+checks. Those counts are not proof of a fill, a clean replay or an improvement.
 New joint windows start at the first seeded session with these decision records;
 older sessions remain archived for diagnostics. Every subsequent day,
 including sessions with data gaps, stays in the window rather than being cherry-picked.
 
 Startup must include `[joint_research_ready] rules=joint-signal-blends-v1`.
 `research/report.json` explains the current blocker; `strategy-lab.json` includes
-logger metrics and joint-search progress. Research rules/cache version v24 (mover
-rank rules `webull-start-price-1-20-v2`, logger rules v2) and compaction version 8
+logger metrics and joint-search progress. Research rules/cache version v25 (mover
+rank rules `webull-start-price-1-20-v2`, logger rules v2) and compaction version 9
 invalidate old experiment results. Live ranks recorded under the earlier final-price
 rule are kept but treated as unranked by replay and the mover study. **Do not clear logs or
 the account ledger:** the default trading blends and strategy epoch are unchanged.
@@ -996,7 +1007,7 @@ credentials. Each run:
    It must also pass the first 20 eligible recorded days strictly after the proposal date,
    with at least 20 baseline and candidate trades, positive paired-bootstrap lower bound,
    the execution research effect-size gate, non-inferiority in both ten-day halves, and all
-   six execution stress scenarios. Fewer fills, missing peak observations, or a recorded
+   seven execution stress scenarios. Fewer fills, missing peak observations, or a recorded
    price path that ends before a candidate exit veto promotion. The window freezes once
    selected, including its file fingerprints; changed or missing files reject the evidence.
    A failed candidate cannot retry against a more flattering later window.
@@ -1448,7 +1459,7 @@ rotations to the release backup's `logs/` directory
 while the service is stopped; `research/worker.log` is archived too. The epoch
 comparison is read from the new release's source before the service is stopped. Use
 `TRADEBOT_ARCHIVE_LOGS=1` to force a fresh operational log set or `=0` to retain
-the current files. The opening-minute release retains `regular-band-trailing-v3`,
+the current files. The adaptive opening release retains `regular-band-trailing-v3`,
 so an upgrade from that epoch keeps the existing logs by default. The bot exits any open
 position at market in the closing minute, but a position can still be open after an outage,
 so check the sandbox for positions before
@@ -1472,13 +1483,14 @@ To inspect just the new service invocation after the updater reports success:
 systemctl show tradebot --no-pager -p ActiveState -p MainPID -p NRestarts
 invocation="$(systemctl show tradebot --no-pager -p InvocationID --value)"
 journalctl --no-pager "_SYSTEMD_INVOCATION_ID=$invocation" |
-  grep -E '\[(account_ready|regular_session_mode|account_buying_power|daily_reviews_ready|fallback_policy|review_logs|top_mover_ready|trailing_stop_ready|historical_trade_carried|historical_carry_unavailable)\]'
+  grep -E '\[(account_ready|regular_session_mode|entry_chunk_policy|account_buying_power|daily_reviews_ready|fallback_policy|review_logs|top_mover_ready|trailing_stop_ready|historical_trade_carried|historical_carry_unavailable)\]'
 ```
 
 Review the fresh startup lines for `account_ready`, `regular_session_mode` (it must say
-`CORE MARKET entries only during the opening minute (09:30 ET), including chunks`
+`CORE MARKET entries from 09:30 ET; cutoff 09:33, extended to 09:35 only after an entry share-limit rejection`
 and `10% initial stop, then a 1% bot-managed GTC stop-market trail
-from 10:00 ET`), `account_buying_power`, `fallback_policy` (`market_only=True`),
+from 10:00 ET`), `entry_chunk_policy` (`initial_cap=199999; definite share-limit reductions=6;`),
+`account_buying_power`, `fallback_policy` (`market_only=True`),
 `review_logs`, `top_mover_ready`, `trailing_stop_ready` and any errors. The updater checks
 these markers itself before reporting success. Do not print the service environment:
 it contains credentials. Systemd's journal is shared with other services;

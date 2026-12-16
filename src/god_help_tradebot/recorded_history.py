@@ -31,10 +31,11 @@ from .config import BotConfig, regular_session_strategy
 from .execution_evidence import ENTRY_CHAIN_SECONDS, entry_book_symbols, fresh, observed_quote, source_time
 from .paper import WEBULL_DEPTH_BASIS
 from .peakstudies import STUDY_RULES, clean_peak_input
-from .schedule import EASTERN, get_trading_session, order_window_open
+from .schedule import EASTERN, get_trading_session, opening_entry, order_window_open
 from .selection_signals import validate
+from .state import replace_state_file
 
-COMPACT_VERSION = 8
+COMPACT_VERSION = 9
 CAPTURE_BEFORE_OPEN = timedelta(minutes=60)
 CAPTURE_AFTER_CLOSE = timedelta(minutes=5)
 MAX_LINE_BYTES = 4 * 1024 * 1024
@@ -54,7 +55,7 @@ def _write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-    os.replace(temporary, path)
+    replace_state_file(temporary, path)
 
 
 def _read_json(path: Path) -> Any:
@@ -136,6 +137,7 @@ class _DayBuilder:
         self.drops: Counter[str] = Counter()
         self.lines = self.steps = self.quotes = self.bars = self.entry_steps = self.placeholders = 0
         self.band_entry_steps = 0
+        self.band_decisions = self.share_refusals = self.extended_checks = 0
         self.entry_config = regular_session_strategy(BotConfig())
         self.symbols: set[str] = set()
         self.first: datetime | None = None
@@ -421,14 +423,21 @@ class _DayBuilder:
         self.quotes += len(quotes)
         self.bars += len(bars)
         self.symbols.update(symbols)
+        self.share_refusals += bool(group.rejected_sizes)
+        if step.get("allocation_check") and quotes and opening_entry(when, reduced=True) and not opening_entry(when):
+            self.extended_checks += 1
         if any(row["symbol"] in symbols for row in rows) and order_window_open(when):
             self.entry_steps += 1
-            self.band_entry_steps += bool(entry_book_symbols(rows, quotes, when, self.entry_config))
+            if entry_book_symbols(rows, quotes, when, self.entry_config):
+                self.band_entry_steps += 1
+                self.band_decisions += group.selection_checks is not None
 
     def summary(self) -> dict[str, Any]:
         return {"day": self.day.isoformat(), "lines": self.lines, "steps": self.steps, "quotes": self.quotes,
                 "bars": self.bars, "entry_steps": self.entry_steps, "eligible": self.entry_steps > 0,
                 "band_entry_steps": self.band_entry_steps, "seeded_start": self.seeded_start,
+                "band_decisions": self.band_decisions, "share_refusal_steps": self.share_refusals,
+                "extended_allocation_checks": self.extended_checks,
                 "selection_recorded": self.selection_recorded,
                 "symbols": sorted(self.symbols)[:40], "placeholders": self.placeholders,
                 "first": self.first.isoformat() if self.first else None,
@@ -476,7 +485,7 @@ def compact_day(raw: Path, day: date, directory: Path) -> dict[str, Any]:
         meta["hash"] = digest.hexdigest()
         meta["compact"] = f"{day.isoformat()}-{meta['hash'][:12]}-c{COMPACT_VERSION}.jsonl"
         meta["compact_version"] = COMPACT_VERSION
-        os.replace(temporary, directory / meta["compact"])
+        replace_state_file(temporary, directory / meta["compact"])
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
@@ -575,7 +584,12 @@ class RecordedStore:
         return {"raw_days": len(raws), "completed_days": len(completed), "compacted_now": compacted,
                 "pending_compaction": pending, "partial_days": sorted(partial),
                 "eligible_days": sum(bool(item["eligible"]) for item in completed),
-                "band_eligible_days": sum(item["band_entry_steps"] > 0 for item in completed)}
+                "band_eligible_days": sum(item["band_entry_steps"] > 0 for item in completed),
+                "entry_evidence": {
+                    "seeded_decision_days": sum(bool(item["seeded_start"] and item["band_decisions"]) for item in completed),
+                    "share_refusal_steps": sum(item["share_refusal_steps"] for item in completed),
+                    "extended_allocation_checks": sum(item["extended_allocation_checks"] for item in completed),
+                }}
 
     def _prune(self, today: date, protect: set[str]) -> None:
         cutoff = today - timedelta(days=KEEP_CALENDAR_DAYS)
@@ -661,7 +675,7 @@ class ReplayCache:
         temporary = self.path.with_name(self.path.name + ".tmp")
         temporary.write_text("".join(json.dumps(entry, separators=(",", ":")) + "\n" for entry in self.items.values()),
                              encoding="utf-8")
-        os.replace(temporary, self.path)
+        replace_state_file(temporary, self.path)
         self.dirty = False
 
 

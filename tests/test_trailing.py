@@ -52,17 +52,19 @@ def test_opening_share_refusals_reduce_same_pick_and_protect_actual_fills(tmp_pa
             assert ledger.data["allocation"]["quantity"] == result.entries[0].quantity
         clock[0] += timedelta(seconds=3)
     entries = [size for action, size in attempts if action == side]
-    assert entries[:2] == [99999, 49999] and len(entries) > 2
+    assert entries[:3] == [199999, 99999, 49999] and len(entries) > 3
     if not lower_on_stop:
-        assert entries[2:4] == [49998, 24999]
-    assert all(0 < size <= 24999 for size in entries[2 if lower_on_stop else 3:])
+        assert entries[3:5] == [49998, 24999]
+    assert all(0 < size <= 24999 for size in entries[3 if lower_on_stop else 4:])
     stops = loop._protection_orders(symbol)
     assert len({o.quantity for o in stops}) == len(stops)
     assert sum(o.quantity for o in stops) == abs(broker.get_position(symbol).quantity)
     assert not ledger.data.get("submission_uncertain") and not loop._entry_blocked
     assert EquityPerformanceStore(tmp_path / "ledger.json", "paper").data["allocation"]["chunk_limit"] == 24999
     store = RecordedStore(tmp_path / "research", tmp_path / "data")
-    store.refresh(rd.after(clock[0].date()).date())
+    inventory = store.refresh(rd.after(clock[0].date()).date())
+    assert inventory["entry_evidence"]["seeded_decision_days"] == 1
+    assert inventory["entry_evidence"]["share_refusal_steps"] == (1 if lower_on_stop else 2)
     steps = list(store.steps("2026-12-15"))
     decisions = [s for s in steps if s.get("snapshots")]
     assert decisions[-1]["rejected_sizes"] == {f"{symbol}:{side.value}": 99999}
@@ -74,7 +76,7 @@ def test_opening_share_refusals_reduce_same_pick_and_protect_actual_fills(tmp_pa
 
 @pytest.mark.parametrize("mode", ["timeout", "borrow", "cutoff", "power", "stale", "limit"])
 def test_opening_retry_requires_definite_size_error_fresh_funding_and_time(tmp_path, mode):
-    clock = [datetime(2026, 12, 15, 9, 30, 59, tzinfo=EASTERN)]
+    clock = [datetime(2026, 12, 15, 9, 32, 59, tzinfo=EASTERN)]
     broker = PaperBroker(1_000_000)
     broker.get_buying_power = lambda: broker.cash
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "paper")
@@ -90,7 +92,8 @@ def test_opening_retry_requires_definite_size_error_fresh_funding_and_time(tmp_p
         if mode == "borrow":
             raise RuntimeError("HTTP 417, Code: NOT_EASY_TO_BORROW")
         if mode == "cutoff":
-            clock[0] += timedelta(seconds=1)
+            clock[0] = clock[0].replace(minute=35, second=0)
+            broker.last_quotes[symbol] = replace(broker.last_quotes[symbol], asof=clock[0])
         if mode == "power":
             broker.cash = Decimal(0)
         if mode == "stale":
@@ -103,7 +106,7 @@ def test_opening_retry_requires_definite_size_error_fresh_funding_and_time(tmp_p
     with pytest.raises((TimeoutError, RuntimeError, ValueError)):
         loop._submit_execution_order("TEST", OrderSide.SHORT, 199999, OrderType.MARKET, LoopSummary(),
                                      trading_session="CORE", entry=True)
-    assert attempts == ([99999, 49999, 24999, 12499, 6249] if mode == "limit" else [99999])
+    assert attempts == ([199999, 99999, 49999, 24999, 12499, 6249, 3124] if mode == "limit" else [199999])
     assert bool(ledger.data.get("submission_uncertain")) == (mode == "timeout")
     assert not broker.orders
 
@@ -145,7 +148,7 @@ def test_prepared_open_uses_core_book_and_finishes_chunks_in_first_minute(tmp_pa
         clock[0] = bell
         assert not loop.run_once().entries
     first, = poll(bell + timedelta(seconds=book_delay), "2.75").entries
-    assert (first.quantity, first.order_type) == (99999, OrderType.MARKET)
+    assert (first.quantity, first.order_type) == (199999, OrderType.MARKET)
     for seconds in range(book_delay + 3, 60, 3):
         poll(bell + timedelta(seconds=seconds), "2.75")
         if ledger.data["allocation"] is None:
@@ -162,7 +165,7 @@ def test_prepared_open_uses_core_book_and_finishes_chunks_in_first_minute(tmp_pa
 
 
 def test_opening_cutoff_rechecked_after_slow_quote_and_late_restart(tmp_path):
-    clock = [datetime(2026, 12, 14, 9, 30, 59, tzinfo=EASTERN)]
+    clock = [datetime(2026, 12, 14, 9, 32, 59, tzinfo=EASTERN)]
     broker = PaperBroker(1000)
     broker.get_buying_power = lambda: broker.cash
 
@@ -178,9 +181,42 @@ def test_opening_cutoff_rechecked_after_slow_quote_and_late_restart(tmp_path):
         loop._submit_execution_order("TEST", OrderSide.BUY, 1, OrderType.MARKET, LoopSummary(),
                                      trading_session="CORE", entry=True)
     assert not broker.orders
-    for minute in (31, 40):
+    for minute in (33, 34, 35, 40):
         clock[0] = clock[0].replace(minute=minute)
         assert not loop.run_once().events
+
+
+def test_small_entry_and_reduced_protection_do_not_extend_the_entry_window(tmp_path):
+    from types import SimpleNamespace
+    import recorded_days as rd
+    from god_help_tradebot.screen import MarketSnapshot
+
+    now = datetime(2026, 12, 14, 9, 32, 59, tzinfo=EASTERN)
+    broker = PaperBroker(1000)
+    broker.get_buying_power = lambda: broker.cash
+    submit = broker.submit_order
+
+    def stop_limit(symbol, side, size, kind, **kwargs):
+        if kind is OrderType.STOP and size > 50:
+            raise RuntimeError("HTTP Status: 417, Code: OPENAPI_ORDER_RISK_RULE_SHARES")
+        return submit(symbol, side, size, kind, **kwargs)
+
+    broker.submit_order = stop_limit
+    ledger = EquityPerformanceStore(tmp_path / "ledger.json", "paper")
+    snapshot = MarketSnapshot(**rd.snapshot_row("TEST", 10, 300000))
+    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=lambda: now,
+                       performance_store=ledger, allow_entries=True, snapshot_provider=lambda: [snapshot],
+                       confirmation=lambda _: SimpleNamespace(score=.9, passed=True, signals_present=4))
+    quote = Quote("TEST", *(Decimal("10"),) * 3, asof=now)
+    broker.process_quote(quote)
+    first, = loop.run_once().entries
+    assert first.quantity == 98
+    now = now.replace(minute=33, second=0)
+    broker.process_quote(replace(quote, asof=now))
+    result = loop.run_once()
+    assert any(e.kind == "share_limit_retry" and "protection" in e.detail for e in result.events)
+    assert not result.entries and ledger.data["allocation"] is None
+    assert sum(stop.quantity for stop in loop._protection_orders("TEST")) == 98
 
 
 def test_direct_backtest_uses_recorded_opening_trend_and_allocation_checks(tmp_path):
@@ -564,7 +600,7 @@ def recorded_trail(directory, day, *, end=None, spread=0):
     while when < stop:
         price = Decimal("11" if when.hour >= 10 else "10")
         quotes = [Quote("TEST", price - half, price + half, price, Decimal("100000"), Decimal("100000"), asof=when)]
-        if when < rd.at(day, "09:31:00"):
+        if when < rd.at(day, "09:33:00"):
             recorder.record_selection(when, quotes, {"TEST": "up"}, {}, allocation=True)
         else:
             recorder.record_step(when, [], quotes)
@@ -637,7 +673,7 @@ def test_real_recording_replays_market_trail_and_lab_stresses_without_peak_data(
     assert report["work"] == {"replays": 1 + len(STRESS_SCENARIOS), "cache_hits": 0, "skipped": 0}
     again = run_strategy_lab(root, config, data_dir=data, now=datetime(2026, 12, 10, 9, tzinfo=EASTERN))
     assert again["work"] == {"replays": 0, "cache_hits": 1 + len(STRESS_SCENARIOS), "skipped": 0}
-    assert json.loads((root / "strategy-lab.json").read_text())["rules"] == "open-minute-ten-am-one-percent-v3"
+    assert json.loads((root / "strategy-lab.json").read_text())["rules"] == "adaptive-open-ten-am-one-percent-v4"
 
 
 @pytest.mark.parametrize("end", ["16:00:00", "15:59:11"])

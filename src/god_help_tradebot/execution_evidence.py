@@ -6,7 +6,7 @@ from typing import Any
 
 from .config import BotConfig
 from .paper import WEBULL_DEPTH_BASIS, Quote
-from .schedule import EASTERN, get_trading_session, opening_minute
+from .schedule import EASTERN, get_trading_session, opening_entry
 
 Row = dict[str, Any]
 ENTRY_CHAIN_SECONDS = 120  # snapshots, confirmation and the execution quote for one entry check
@@ -69,7 +69,7 @@ def entry_book_symbols(snapshots: list[Row], quotes: list[Row], when: datetime, 
     session = get_trading_session(when.astimezone(EASTERN).date())
     if session is None or not session.market_open <= when < session.exit_time:
         return set()
-    if config.timed_trailing_mode and not opening_minute(when):
+    if config.timed_trailing_mode and not opening_entry(when):
         return set()
     candidates = {row["symbol"] for row in snapshots if type(row.get("price")) in (int, float)
                   and config.accepts_price(row["price"])}

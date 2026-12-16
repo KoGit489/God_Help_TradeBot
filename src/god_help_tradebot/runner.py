@@ -25,7 +25,7 @@ from .monitor import ENTRY_ATTEMPTS_PER_CYCLE, FALLBACK_MIN_VOLUME, LoopEvent, L
 from .recorder import SessionRecorder, list_recorded_days
 from .state import StateStore, EquityPerformanceStore
 from .study import load_study_state, run_study, save_study_state, write_config_file
-from .schedule import EASTERN, get_trading_session, opening_minute
+from .schedule import EASTERN, ENTRY_WINDOW_DESCRIPTION, REDUCED_WINDOW, get_trading_session, opening_entry
 from .topmovers import MoverListArchive
 
 LOG_FILE = Path("bot.log")
@@ -95,13 +95,15 @@ def _poll_interval(loop, config: BotConfig, poll_seconds: float) -> float:
         return poll_seconds
     fast = min(poll_seconds, FAST_POLL_SECONDS)
     now = loop._now().astimezone(EASTERN)
-    if config.timed_trailing_mode and opening_minute(now):
-        if loop.exit_plans and not loop._pending_limit:
-            store = getattr(loop, "performance_store", None)
-            if store is not None and not store.data.get("allocation"):
+    if config.timed_trailing_mode:
+        store = getattr(loop, "performance_store", None)
+        campaign = store.data.get("allocation") if store is not None else None
+        reduced = bool(campaign and campaign.get("entry_reduced") is True)
+        if opening_entry(now, reduced=reduced):
+            if loop.exit_plans and not loop._pending_limit and store is not None and not campaign:
                 return fast
-        cutoff = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
-        return min(2.5, fast, (cutoff - now).total_seconds())
+            next_minute = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+            return min(2.5, fast, (next_minute - now).total_seconds())
     if loop.exit_plans or loop._pending_limit or loop._pending_exits:
         if config.timed_trailing_mode:
             if loop._pending_exits:
@@ -340,7 +342,7 @@ def run_bot(
             "bearish shorts, full available buying power; fallback = loosest weakest read traded inverse %s minutes after the open "
             "when main found nothing; %s; execution time and fill prices are not guaranteed",
             config.scan_lead_minutes, "MARKET" if config.timed_trailing_mode else "LIMIT",
-            "only during the opening minute (09:30 ET), including chunks" if config.timed_trailing_mode else
+            ENTRY_WINDOW_DESCRIPTION if config.timed_trailing_mode else
             "run from the open until the closing minute", config.fallback_after_minutes,
             "BOTH tiers have a 10% initial stop, then a 1% bot-managed GTC stop-market trail from 10:00 ET; "
             "if the trail is not hit, a closing-minute MARKET exit (15:59 ET); no peak exit, no overnight carry; "
@@ -491,7 +493,7 @@ def run_bot(
                 now = loop._now().astimezone(EASTERN)
                 session = get_trading_session(now.date())
                 opening = (session is not None and
-                           session.market_open - timedelta(minutes=1) <= now < session.market_open + timedelta(minutes=1))
+                           session.market_open - timedelta(minutes=1) <= now < session.market_open + REDUCED_WINDOW)
             if execution_controller is not None and not loop._account_recovery_required and not opening:
                 try:
                     execution_controller.tick(loop, summary)

@@ -203,7 +203,7 @@ def regular_session_strategy(config: BotConfig) -> BotConfig:
     """Pin the regular-session contract, even when upgrading an older VPS configuration.
 
     Main and inverse fallback require affordable $1-$20 entries without a hard spread cap. Entries
-    are CORE market orders only during the opening minute. The initial 10% broker
+    are CORE market orders for the first three minutes, five after entry size rejection. The initial 10% broker
     stop becomes a fixed 1% trailing stop at 10:00 Eastern. The bot
     tightens a GTC stop-market order. A position the trail has not closed is
     sold or covered at market in the session's closing minute (15:59, or the

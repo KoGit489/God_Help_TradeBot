@@ -6,7 +6,7 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from .paper import Quote
 from .schedule import EASTERN, get_trading_session
 
-TRAILING_RULES = "open-minute-ten-am-one-percent-v3"
+TRAILING_RULES = "adaptive-open-ten-am-one-percent-v4"
 TRAIL_FRACTION = Decimal("0.01")
 ACTIVATION_TIME = time(10)
 MAX_QUOTE_AGE_SECONDS = 30

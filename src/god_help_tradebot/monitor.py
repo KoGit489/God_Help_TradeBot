@@ -29,10 +29,11 @@ from .risk import (MAX_ORDER_QUANTITY, MAX_SHARE_REDUCTIONS, OPENING_CHUNK_LIMIT
                    affordable_buy_limit, buffered_limit_price, build_short_plan, build_trade_plan, exit_limit_price)
 from .schedule import (
     EASTERN,
+    OPENING_WINDOW,
     TradingSession,
     equity_order_session,
     get_trading_session,
-    opening_minute,
+    opening_entry,
     opening_scan,
     order_window_open,
     scan_window_open,
@@ -286,6 +287,7 @@ class MonitorLoop:
         self._opening_pick: tuple[datetime, ProfiledCandidate, list[MarketSnapshot]] | None = None
         self._held_quotes: dict[str, Quote] = {}
         self._chunk_limits: dict[tuple[date, str], int] = {}
+        self._reduced_entries: set[tuple[date, str, OrderSide]] = set()
         self._decision_books: dict[str, Quote] | None = None
         self._decision_checks: dict[str, str] = {}
         self._decision_time: datetime | None = None
@@ -882,25 +884,46 @@ class MonitorLoop:
                     limit = min(limit, campaign["chunk_limit"])
         return limit
 
+    def entry_reduced(self, symbol: str, side: OrderSide) -> bool:
+        """An entry rejection, never the size of a remainder or protective stop, extends the deadline."""
+        day = self._now().astimezone(EASTERN).date()
+        if (day, symbol, side) in self._reduced_entries:
+            return True
+        campaign = self.performance_store.data.get("allocation") if self.performance_store else None
+        return bool(campaign and campaign.get("entry_reduced") is True and campaign["symbol"] == symbol
+                    and campaign["side"] == side.value and campaign.get("started_at")
+                    and datetime.fromisoformat(campaign["started_at"]).astimezone(EASTERN).date() == day)
+
+    def _entry_order_open(self, symbol: str, side: OrderSide) -> bool:
+        if self.config.timed_trailing_mode:
+            return self._market_open(reduced=self.entry_reduced(symbol, side))
+        return self._market_open() and (side is not OrderSide.SHORT or self._short_entry_open())
+
     def _scan_reserve(self) -> int:
         """While flat, release unused chunk capacity as the submission deadline approaches."""
         now = self._now().astimezone(EASTERN)
-        if not opening_minute(now):
+        session = get_trading_session(now.date())
+        if session is None or not opening_entry(now):
             return 19
-        return max(3, (60 - now.second + 4) // 5)
+        seconds = int((session.market_open + OPENING_WINDOW - now).total_seconds())
+        return min(12, max(3, (seconds + 4) // 5))
 
     def _reduce_chunk(self, symbol: str, requested: int, error: Exception, summary: LoopSummary,
-                      role: str) -> bool:
+                      role: str, *, entry_side: OrderSide | None = None) -> bool:
         if (not self.config.timed_trailing_mode or requested <= 1
                 or not self._is_deterministic_rejection(error) or not self._is_quantity_rejection(error)):
             return False
         reduced = requested // 2
         day = self._now().astimezone(EASTERN).date()
         self._chunk_limits[day, symbol] = reduced
+        if entry_side is not None:
+            self._reduced_entries.add((day, symbol, entry_side))
         if self.performance_store is not None:
             campaign = self.performance_store.data.get("allocation")
             if campaign and campaign["symbol"] == symbol:
                 campaign["chunk_limit"] = reduced
+                if entry_side is not None and campaign["side"] == entry_side.value:
+                    campaign["entry_reduced"] = True
                 self.performance_store.save()
         summary.events.append(LoopEvent("share_limit_retry", symbol,
                                         f"{role}: broker rejected {requested} shares; reducing chunk to {reduced}"))
@@ -925,7 +948,7 @@ class MonitorLoop:
             requested = min(quantity, self._chunk_limit(symbol)) if entry and self.config.timed_trailing_mode else quantity
             if entry and self.config.full_account_allocation:
                 from .risk import allocation_quantity
-                if self.config.timed_trailing_mode and not self._market_open():
+                if self.config.timed_trailing_mode and not self._entry_order_open(symbol, side):
                     raise _EntryPricingUnavailable("entry window changed before submission; no order sent")
                 buying_power = self._account_value()
                 if buying_power is None or not Decimal(str(buying_power)).is_finite() or buying_power <= 0:
@@ -941,10 +964,8 @@ class MonitorLoop:
                     limit_price = float(price)
                 power = Decimal(str(buying_power))
                 remaining = power
-                if side is OrderSide.SHORT:
-                    # A sell limit is a floor, not the value of the stock. Do
-                    # not finance a more expensive short with a discounted limit
-                    # or the cash proceeds of earlier chunks.
+                if side is OrderSide.SHORT or self.config.timed_trailing_mode:
+                    # Neither delayed buying-power updates nor short proceeds can replenish the budget.
                     price = max(price, quote.ask)
                     campaign = self.performance_store.data.get("allocation")
                     active = self.performance_store.data["active"].get(symbol)
@@ -968,11 +989,10 @@ class MonitorLoop:
                         limit_price = float(funded)
                 if requested < 1:
                     raise _EntryPricingUnavailable("available buying power cannot fund another whole share at the limit")
-            if entry and self._decision_books is not None:
+            if entry:
                 self._decision_time = self._now()
             if entry and self.config.daily_peak_mode and (
-                not self._market_open() or self._exit_trading_session(symbol) != trading_session
-                or (side is OrderSide.SHORT and not self._short_entry_open())
+                self._exit_trading_session(symbol) != trading_session or not self._entry_order_open(symbol, side)
             ):
                 raise _EntryPricingUnavailable("entry window changed before submission; no order sent")
             try:
@@ -986,7 +1006,7 @@ class MonitorLoop:
                     self._rejected_sizes[f"{symbol}:{side.value}"] = requested
                     self._decision_time = None
                 if (entry and reductions < MAX_SHARE_REDUCTIONS
-                        and self._reduce_chunk(symbol, requested, exc, summary, "entry")):
+                        and self._reduce_chunk(symbol, requested, exc, summary, "entry", entry_side=side)):
                     reductions += 1
                     continue  # refresh buying power, depth and session before every smaller attempt
                 if not (self.config.daily_peak_mode and not self.config.timed_trailing_mode and order_type is OrderType.MARKET
@@ -1908,8 +1928,9 @@ class MonitorLoop:
             "symbol": order.symbol, "side": order.side.value, "fallback": fallback,
             "budget": str(account_value),
             "key": self.performance_store.key(order), "quantity": order.quantity,
-            "started_at": self._now().isoformat(),
-            **({"chunk_limit": self._chunk_limit(order.symbol)} if self.config.timed_trailing_mode else {}),
+            "started_at": (self._decision_time or self._now()).isoformat(),
+            **({"chunk_limit": self._chunk_limit(order.symbol),
+                "entry_reduced": self.entry_reduced(order.symbol, order.side)} if self.config.timed_trailing_mode else {}),
         }
         self.performance_store.save()
         self._allocation_event(self.performance_store.data["allocation"], summary, "allocation_started", "entry submitted")
@@ -1925,13 +1946,15 @@ class MonitorLoop:
         if self.performance_store.data["paused"]:
             self._stop_allocation(summary, "ledger reconciliation pause")
             return
-        if not self.allow_entries or not self._market_open():
+        side = OrderSide(allocation["side"])
+        if not self.allow_entries or not self._entry_order_open(symbol, side):
             self._stop_allocation(summary, "observation mode" if not self.allow_entries else "entry window closed")
             return
         if self.config.timed_trailing_mode and allocation.get("started_at"):
             started = datetime.fromisoformat(allocation["started_at"]).astimezone(EASTERN)
-            if started.date() != self._now().astimezone(EASTERN).date() or not opening_minute(started):
-                self._stop_allocation(summary, "allocation not started in today's opening minute")
+            if started.date() != self._now().astimezone(EASTERN).date() or not opening_entry(
+                    started, reduced=allocation.get("entry_reduced") is True):
+                self._stop_allocation(summary, "allocation not started in today's entry window")
                 return
         if symbol in self._pending_exits or (plan and plan.liquidation_requested):
             self._stop_allocation(summary, "liquidation requested")
@@ -1958,10 +1981,6 @@ class MonitorLoop:
         if any(other != symbol and held.quantity for other, held in positions.items()):
             self._stop_allocation(summary, "another position exists")
             return
-        side = OrderSide(allocation["side"])
-        if side is OrderSide.SHORT and not self._short_entry_open():
-            self._allocation_event(allocation, summary, "allocation_wait", "short entry window closed")
-            return
         if not self._spread_ok_at_entry(symbol, summary, max_spread=self._entry_spread_cap(fallback),
                                         cohort_quote=self._held_quotes.get(symbol)):
             self._allocation_event(allocation, summary, "allocation_wait", summary.events[-1].kind)
@@ -1986,8 +2005,7 @@ class MonitorLoop:
 
         power = Decimal(str(account_value))
         remaining = power
-        if side is OrderSide.SHORT:
-            # Short proceeds raise cash; they must never fund shorting beyond the starting budget.
+        if side is OrderSide.SHORT or self.config.timed_trailing_mode:
             remaining = min(power, Decimal(str(allocation["budget"])) - Decimal(str(trade["entry_notional"])))
         quantity = allocation_quantity(power, touch, remaining, OrderType.LIMIT)
         if quantity < 1:
@@ -2247,7 +2265,7 @@ class MonitorLoop:
 
         scan_time = self._now().astimezone(EASTERN)
         window = (scan_time.date(), equity_order_session(scan_time))
-        if (self.config.timed_trailing_mode and opening_minute(scan_time) and self._discovery_window
+        if (self.config.timed_trailing_mode and opening_entry(scan_time) and self._discovery_window
                 and self._discovery_window[0] == scan_time.date() and self._discovery_window[1] != "CORE"
                 and self._discovery_at is not None and time.monotonic() - self._discovery_at < 60
                 and self._discovery_cache):
@@ -3048,9 +3066,8 @@ class MonitorLoop:
         symbol = pending["symbol"]
         paused = self.performance_store is not None and self.performance_store.data["paused"]
         plan = self.exit_plans.get(symbol)
-        if not self.allow_entries or paused or (plan and plan.liquidation_requested) or not self._market_open() or (
-            order.side is OrderSide.SHORT and not self._short_entry_open()
-        ):
+        if (not self.allow_entries or paused or (plan and plan.liquidation_requested)
+                or not self._entry_order_open(symbol, order.side)):
             if not confirmed_reprice and not self._cancel_confirmed(pending["order_id"], symbol, summary):
                 return
             self._log_fills(summary)
@@ -3646,11 +3663,11 @@ class MonitorLoop:
         session = get_trading_session(now.date())
         return session is not None and session.market_open <= now < session.market_close
 
-    def _market_open(self) -> bool:
+    def _market_open(self, *, reduced: bool = False) -> bool:
         """Entry permission, never used to gate protection or liquidation."""
         if self.config.daily_peak_mode:
             now = self._now().astimezone(EASTERN)
-            allowed = opening_minute(now) if self.config.timed_trailing_mode else order_window_open(now)
+            allowed = opening_entry(now, reduced=reduced) if self.config.timed_trailing_mode else order_window_open(now)
             return allowed and not self._overdue_symbols(now.date())
         now = self._now()
         session = get_trading_session(now.date())

@@ -486,7 +486,7 @@ def test_review_loggers_write_four_files_beside_the_main_log_and_leave_the_lab_l
     ((2026, 11, 24, 9, 28, 59), 30.0), ((2026, 11, 24, 9, 29, 0), 25.0),
     ((2026, 11, 24, 9, 30, 0), 2.5), ((2026, 11, 24, 9, 30, 55), 2.5),
     ((2026, 11, 24, 9, 30, 59), 1.0),
-    ((2026, 11, 24, 9, 32, 59), 5.0), ((2026, 11, 24, 9, 33, 0), 30.0),
+    ((2026, 11, 24, 9, 32, 50), 2.5), ((2026, 11, 24, 9, 32, 59), 1.0), ((2026, 11, 24, 9, 33, 0), 30.0),
     ((2026, 11, 24, 11, 0, 0), 30.0),
     ((2026, 11, 24, 15, 55, 59), 30.0), ((2026, 11, 24, 15, 56, 0), 5.0),
     ((2026, 11, 24, 16, 0, 59), 5.0), ((2026, 11, 24, 16, 1, 0), 30.0),
@@ -561,8 +561,10 @@ def test_daily_startup_announces_the_regular_session_policy_and_opens_the_review
     config = dataclasses.replace(regular_session_strategy(BotConfig()), research_enabled=False)
     with caplog.at_level(logging.INFO):
         runner.run_bot(config=config, allow_entries=False, record_data=False, max_polls=0, log_file=tmp_path / "bot.log")
-    assert ("[regular_session_mode] sandbox only; the pre-open scan starts 30 minutes before the open; CORE MARKET entries only during "
-            "the opening minute (09:30 ET), including chunks (holidays and early closes come from the exchange calendar)") in caplog.text
+    assert ("[regular_session_mode] sandbox only; the pre-open scan starts 30 minutes before the open; CORE MARKET entries "
+            "from 09:30 ET; cutoff 09:33, extended to 09:35 only after an entry share-limit rejection "
+            "(holidays and early closes come from the exchange calendar)") in caplog.text
+    assert "[entry_chunk_policy] initial_cap=199999; definite share-limit reductions=6;" in caplog.text
     assert "BOTH tiers have a 10% initial stop, then a 1% bot-managed GTC stop-market trail from 10:00 ET" in caplog.text
     assert "[fallback_policy] enabled=True inverse=True starts=0m after the open; 10% initial stop; 1% trail from 10:00 ET; closing-minute market exit;" in caplog.text
     # deploy-vps.sh refuses a deploy whose startup log lacks this exact ending.
@@ -571,7 +573,7 @@ def test_daily_startup_announces_the_regular_session_policy_and_opens_the_review
     assert "[entry_universe] $1-$20 inclusive; spread cap=disabled (both tiers)" in caplog.text
     assert "floors volume>=50000 spread cap=disabled" in caplog.text
     assert "paused=False" in caplog.text and "[selection_signal_policy] rules=matched-m5-volume-market-strength-v1 " in caplog.text  # also deploy gates
-    assert "[trailing_stop_ready] open-minute-ten-am-one-percent-v3;" in caplog.text
+    assert "[trailing_stop_ready] adaptive-open-ten-am-one-percent-v4;" in caplog.text
     assert "contingency MARKET exit in the closing minute" in caplog.text
     assert not any(marker in caplog.text for marker in ("[peak_study_ready]", "[peak_context_ready]", "[peak_news_ready]"))
     assert "last confirmed stop survives a bot outage but cannot trail without the bot" in caplog.text
