@@ -57,7 +57,8 @@ def _knobs(config: BotConfig) -> dict[str, Any]:
 
 def paired_count(baseline: dict[str, Any], candidate: dict[str, Any], *, selection: bool) -> int:
     if selection:
-        return sum(min(row["trades"], candidate["by_day"].get(day, {}).get("trades", 0))
+        # The policy makes one pick per day. Parallel paths cannot create extra paired days.
+        return sum(row["trades"] == 1 and candidate["by_day"].get(day, {}).get("trades") == 1
                    for day, row in baseline["by_day"].items())
     return len(set(baseline.get("trade_keys", [])) & set(candidate.get("trade_keys", [])))
 
@@ -629,14 +630,18 @@ def _shadow_cutoff(last_day: str, selected_at: str) -> str:
 def directional_evidence(parts: list[dict[str, Any]]) -> dict[str, Any]:
     """Pool unique non-training periods. Stress replays of the same days never add observations."""
     report: dict[str, Any] = {}
+    unique_days = True
     for arm in ("baseline", "candidate"):
         periods = [part[arm].get("logger_evidence", {}).get("rows", []) for part in parts]
-        report[arm] = main_by_side([row for rows in periods for row in rows])
+        combined = [row for rows in periods for row in rows]
+        unique_days &= len({row["day"] for row in combined}) == len(combined)
+        report[arm] = main_by_side(combined)
         for side in MAIN_SIDES:
             report[arm][side]["periods"] = sum(
                 any(row["main"] and row["direction"] == side for row in rows) for rows in periods)
-    report["sufficient"] = all(group["trades"] >= MIN_MAIN_TRADES and group["periods"] >= MIN_SIDE_PERIODS
-                               for arm in ("baseline", "candidate") for group in report[arm].values())
+    report["sufficient"] = unique_days and all(
+        group["trades"] >= MIN_MAIN_TRADES and group["periods"] >= MIN_SIDE_PERIODS
+        for arm in ("baseline", "candidate") for group in report[arm].values())
     report["passed"] = report["sufficient"] and all(
         after["trades"] >= before["trades"] and after["net_pnl"] > 0 and after["realized_targets"] > 0
         and after["target_rate"] >= before["target_rate"]
@@ -793,6 +798,7 @@ def valid_recorded_promotion(promotion: Any) -> bool:
     """Re-derive every recorded-tier gate from the promotion's own evidence (nothing in it is trusted)."""
     try:
         if (not isinstance(promotion, dict) or promotion["policy"] != POLICY or promotion.get("tier") != "recorded"
+                or promotion.get("promotion_eligible", True) is not True
                 or not valid_parameters(promotion["parameters"]) or not valid_parameters(promotion["previous"])
                 or promotion["parameters"] == promotion["previous"]):
             return False
@@ -804,6 +810,7 @@ def valid_recorded_promotion(promotion: Any) -> bool:
         audit = evidence["audit"]
         hashes = audit["day_hashes"]
         if (audit["ready"] is not True or audit.get("tier") != "recorded" or audit.get("coverage_mode") != COVERAGE
+                or any(item.get("promotion_eligible", True) is not True for item in (evidence, audit))
                 or audit.get("source") != SOURCE or not isinstance(hashes, dict) or audit["trading_days"] != len(hashes)
                 or len(hashes) < gates["min_eligible_days"] or not all(isinstance(value, str) and value for value in hashes.values())
                 or audit["fingerprint"] != window_fingerprint(hashes) or audit["first_day"] != min(hashes)
@@ -847,6 +854,18 @@ def valid_recorded_promotion(promotion: Any) -> bool:
                 or not acceptable(base, cand, quotas["shadow"], logger_targets=joint) or not math.isfinite(float(base["closed_drawdown"]))):
             return False
         if joint:
+            # Replaying easier days under stress or regrouping losses across five-trade
+            # boundaries can hide a failed logger. Check the underlying days and order.
+            for part in (training, *folds, held, *stress, shadow):
+                if part.get("promotion_eligible", True) is not True:
+                    return False
+                for arm in ("baseline", "candidate"):
+                    rows = part[arm]["logger_evidence"]["rows"]
+                    if [row["day"] for row in rows] != sorted(row["day"] for row in rows):
+                        return False
+            if any(set(item[arm]["by_day"]) != set(held[arm]["by_day"])
+                   for item in stress for arm in ("baseline", "candidate")):
+                return False
             directional = directional_evidence([*folds, held, shadow])
             if not directional["passed"] or directional != evidence["directional_evidence"]:
                 return False

@@ -34,6 +34,8 @@ class SessionRecorder:
         self._last_book: dict[str, datetime] = {}
         self._warning_at: datetime | None = None
         self._short_requests: dict[int, str] = {}
+        # Attached only by the paper runner. Historical replay never starts a stream.
+        self.shadow = None
 
     def _path_for(self, when: datetime) -> Path:
         return self.data_dir / f"{when.date().isoformat()}.jsonl"

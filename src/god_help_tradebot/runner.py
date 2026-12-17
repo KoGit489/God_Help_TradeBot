@@ -447,6 +447,8 @@ def run_bot(
     research_worker = None
     execution_controller = None
     webull_history = None
+    shadow = None
+    shadow_worker = None
     if config.research_enabled:
         from .research import ExecutionController, ResearchWorker
         if performance_store is None:
@@ -459,6 +461,13 @@ def run_bot(
         if isinstance(broker, WebullSandboxBroker):
             webull_history = WebullHistoryResearch(root / "webull", broker.session.data_client.market_data.get_batch_history_bar,
                                                   broker.session.data_client)
+            if (config.timed_trailing_mode and loop.recorder is not None
+                    and getattr(getattr(broker, "config", None), "sandbox_mode", False)):
+                from .shadow_capture import ShadowCapture
+                from .shadow_worker import ShadowWorker
+                shadow = loop.recorder.shadow = ShadowCapture(data_dir, broker.config)
+                shadow_worker = ShadowWorker(root, Path(data_dir).resolve())
+                logger.info("[shadow_ready] isolated sandbox quote and tick stream, no order access")
 
     if config.timed_trailing_mode:
         from .selection_policy import SELECTION_POLICY_RULES
@@ -517,6 +526,12 @@ def run_bot(
                 except Exception as error:
                     logger.warning("[research_wait] %s: strategy-lab sync error; account execution continues", type(error).__name__)
             loop.run_once(summary)
+            if shadow is not None:
+                try:
+                    shadow.tick(loop._now())
+                    shadow_worker.tick(loop._now())
+                except Exception as error:
+                    logger.warning("[shadow_gap] recorder unavailable (%s)", type(error).__name__)
             if (config.timed_trailing_mode and loop.recorder is not None and isinstance(broker, WebullSandboxBroker)
                     and not loop._account_recovery_required and not loop._consecutive_errors):
                 try:
@@ -552,6 +567,9 @@ def run_bot(
             else:
                 time.sleep(loop.error_backoff_seconds if backoff else interval)
     finally:
+        if shadow is not None:
+            shadow.close()
+            shadow_worker.close()
         if peak_context is not None:
             peak_context.close()
         if use_events:

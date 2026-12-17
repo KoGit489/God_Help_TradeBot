@@ -202,6 +202,16 @@ The sandbox strategy (`bracket-directional-v2`) trades at most one ticker per da
   The hourly `[execution_research]` log reports the tier, days, trades, replay and cache counts
   and the blocker. A global mover rank, or one measured on final board prices, is not substituted
   for a start-price rank, and backfilling an old recording is not prospective shadow evidence.
+- **Parallel paper research.** In addition to the three primary comparisons,
+  the bot records the first observation of each ranked ticker and direction,
+  including a separate comparison group without the movement filter. A sandbox
+  stream watches up to 20 tickers, alternating long and short within each tier.
+  The companion simulates independent one-share paths. It cannot submit orders.
+  Delayed samples, unverified borrow, data gaps and overflow remain visible.
+  The two reports share a `parallel_research` section. Counts of hypothetical
+  trades never increase the number of eligible days or change the three loggers.
+  See [the research guide](DEPLOY.md#parallel-paper-research) for sandbox
+  monitoring, optional historical data access and offline replay.
 - **Collection and retained history.** The recorder stores confirmation components and their
   observed thresholds for a bounded three-read main cohort before selection (the live check
   reuses those same-poll reports), plus a daily isolated review-state seed. After position management,

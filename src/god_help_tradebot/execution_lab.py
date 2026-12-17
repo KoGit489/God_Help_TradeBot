@@ -76,6 +76,11 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
     if prices:
         report["historical_prices"] = prices
         log("historical_prices", f"{prices['status']} | historical price observations only, excluded from promotions")
+    from .shadow_study import summary as shadow_summary
+    parallel = shadow_summary(root)
+    if parallel:
+        report["parallel_research"] = parallel
+        log("parallel_research", f"{parallel['status']} | independent paper candidates excluded from promotions")
     log("lab_start", f"{BRACKET_RULES}; {len(days)} recorded days; fixed policy, no peak studies")
     try:
         if inventory["pending_compaction"]:

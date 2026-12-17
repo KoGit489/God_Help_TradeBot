@@ -233,12 +233,95 @@ unmeasured. Bars alone cannot authorize a promotion.
 
 Startup must include `[joint_research_ready] rules=joint-signal-blends-v2`.
 `research/report.json` explains the current blocker; `strategy-lab.json` includes
-logger metrics and joint-search progress. Research rules v30 and compaction version 12
+logger metrics and joint-search progress. Research rules v31 and compaction version 12
 invalidate prior replay results. This history release preserves the application logs,
 review batches, account ledger and raw market data. Accepted promotions apply
 only while flat, survive restart, and roll back on live P&L/drawdown or logger
 failure; probation cannot be confirmed without enough graded main picks and is
 rolled back after 30 trades if logger evidence remains insufficient.
+
+### Parallel paper research
+
+The Webull **sandbox** keeps the original one-pick policy, depth budget,
+account ledger and logger batches. Check for `[shadow_ready]` at startup and
+`[shadow_roster]` and `[shadow_feed]` at an opening with candidates.
+`[shadow_gap]` reports capture or subprocess problems. An acknowledged subscription
+can still return delayed data or no messages. [Webull's market data FAQ](https://developer.webull.com/apis/docs/market-data-api/faq/)
+explains sandbox entitlements. No new live brokerage account is required.
+
+**Forward sampling.** The writer stores the first valid opening observation for
+each symbol and side in `data/shadow/YYYY-MM-DD.jsonl`. It retains the ranking,
+observed inputs and scan clock, including a still-valid prepared premarket roster.
+It watches up to 20 distinct tickers, alternating sides when both are available
+and prioritizing main contenders ahead of comparison profiles. An overflow record
+can use a separately observed book or a later historical tape. The independent
+sandbox stream samples each ticker's quote and print at most once per ten seconds.
+It reserves 2 GiB free and stops at 48 MiB per day or 4 GiB total. Keep the files
+for replay. Samples received 30 seconds to 20 minutes late are stored separately
+under `data/shadow/delayed` and used only for historical comparison.
+
+**Reading results.** During the session a separate process rebuilds
+`research/shadow/current.json` from received data about every 30 to 60 seconds.
+Review its session date and timestamp. The hourly audit stores completed days
+under `research/shadow/days`. The two backtesters expose the same
+`parallel_research` summary. Compare fresh forward observations, the main
+subset, archived scans, delayed prices and reconstructed tapes separately.
+The groups can overlap. The simulated quantity is one share per independent
+candidate, with the 30% target and 10% stop priced from its simulated entry.
+The simulation crosses the displayed spread with 2 bps adverse slippage and
+$0.005 per share per leg. A stop triggered by a print needs a subsequent book.
+The closing exit needs a fresh book in the final regular minute, including on
+half days. Sampling can miss touches or liquidity changes. The per-share result
+omits financing and borrow charges. Short paths without confirmed borrow are
+hypothetical. Reported outcomes include gapped paths for inspection. Equal-day
+metrics use only closed paths without flagged gaps and with any required borrow
+confirmed. They average within each date before averaging dates. Compare by
+calendar quarter and profile. No automated threshold selection uses these rates.
+
+**Historical collection.** The hourly audit screens archived opening rosters
+and builds a separate premarket list using only the last 09:25 candle, prior
+close, price band and already completed range evidence. The premarket list can
+include dates before discovery, so it remains exploratory. The request queue in
+`research/shadow/requests.json` rotates sessions and directions without using outcomes.
+The off-hours process archives recent regular-session Webull prints for watched
+names in `research/recent-ticks`. These pages are limited to the latest 1,000 prints
+per request. They cannot supply past bid and ask depth.
+
+For full historical quote and trade pages, the optional downloader uses only
+the [Alpaca stock quotes](https://docs.alpaca.markets/us/reference/stockquotesingle-1)
+and [stock trades](https://docs.alpaca.markets/us/reference/stocktradesingle-1)
+data endpoints. It requests completed regular sessions on the SIP feed with
+contemporaneous tickers. Configure `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`
+privately in the service environment if already authorized for that feed.
+Keep secrets outside Git. Without those variables the status is
+`missing_credentials`. Webull collection and paper trading continue.
+The task runs outside market hours, allows 60 data requests per scheduled run,
+and resumes paginated downloads in `research/ticks/alpaca-v1.sqlite3`.
+The database limit is 768 MiB with a 2 GiB free-space reserve.
+Both streams must finish before a tape can be replayed. Check `tape_status`
+for missing, partial or invalid pairs and `research/shadow/collection.json`
+for the latest download attempt. Create `research/shadow/pause` to pause new
+companion launches and further downloads. The recorder and ordinary bot continue.
+
+For an authorized local export, give each input file one complete single-symbol
+API response page per JSON line in pagination order. Include the symbol, quotes
+or trades, and next_page_token with a null final token. Imported tapes stay
+marked unverified. An example from an installed checkout follows.
+
+```sh
+python -B -m god_help_tradebot.shadow_study --mode import --day 2026-12-15 --symbol ABC --quotes quotes.jsonl --trades trades.jsonl
+python -B -m god_help_tradebot.shadow_study --mode audit
+```
+
+**Promotion boundary.** The only supplemental input to the actual recorded
+strategy replay is timely observed Webull depth after 09:35 for a symbol that
+already has a qualifying opening book in the original recording. A fresh sample
+can improve exit coverage. It cannot add an entry or another eligible day.
+No simulated path, delayed sample or reconstructed tick tape reaches the ledger
+or promotion gates. The three 4-of-5 rules still cover wins, main mover-list
+placement and main top-three placement. The separate paired prospective trial,
+walk-forward folds, holdout and all eight stresses still apply. Duplicate sessions,
+reordered logger batches and substituted stress days cannot earn promotion.
 
 ### Expanded price history
 

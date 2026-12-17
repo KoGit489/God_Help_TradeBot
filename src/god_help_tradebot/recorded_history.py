@@ -20,10 +20,12 @@ import math
 import os
 import random
 import time
-from collections import Counter
+from collections import Counter, deque
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from itertools import chain, groupby
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping, Sequence
 
 from .backtest import MinuteTape, _same_roster_chain, _snapshot_from
@@ -31,7 +33,7 @@ from .config import STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .execution_evidence import ENTRY_CHAIN_SECONDS, entry_book_symbols, fresh, observed_quote, source_time
 from .paper import WEBULL_DEPTH_BASIS
 from .peakstudies import STUDY_RULES, clean_peak_input
-from .schedule import EASTERN, get_trading_session, opening_entry, order_window_open, replay_calendar
+from .schedule import EASTERN, REDUCED_WINDOW, get_trading_session, opening_entry, order_window_open, replay_calendar
 from .selection_signals import completed_backfill, validate
 from .state import replace_state_file
 
@@ -39,6 +41,7 @@ COMPACT_VERSION = 12
 CAPTURE_BEFORE_OPEN = timedelta(minutes=60)
 CAPTURE_AFTER_CLOSE = timedelta(minutes=5)
 MAX_LINE_BYTES = 4 * 1024 * 1024
+MAX_STREAM_BYTES = 48 * 1024**2
 KEEP_CALENDAR_DAYS = 365  # allow 180 trading sessions plus the prospective shadow
 MICROSECOND = timedelta(microseconds=1)
 SNAPSHOT_FIELDS = (
@@ -143,6 +146,7 @@ class _DayBuilder:
         self.drops: Counter[str] = Counter()
         self.lines = self.steps = self.quotes = self.bars = self.entry_steps = self.placeholders = 0
         self.band_entry_steps = 0
+        self.entry_symbols: set[str] = set()
         self.band_decisions = self.share_refusals = self.extended_checks = 0
         self.entry_config = regular_session_strategy(BotConfig())
         self.symbols: set[str] = set()
@@ -504,6 +508,7 @@ class _DayBuilder:
             books = entry_book_symbols(rows, quotes, when, self.entry_config)
             if books:
                 self.band_entry_steps += 1
+                self.entry_symbols.update(books)
                 self.band_decisions += group.selection_checks is not None
             if opening_entry(when):
                 from .screen import rank_opening_profiles
@@ -574,6 +579,141 @@ def _lines(handle: BinaryIO, digest: Any) -> Iterator[bytes | None]:
             yield chunk
 
 
+def _stream_signature(raw: Path) -> list[int] | None:
+    """The only supplemental path is the recorder's fresh, same-day sandbox stream."""
+    path = raw.parent / "shadow" / raw.name
+    try:
+        if (any(p.is_symlink() for p in (raw, raw.parent, path.parent, path))
+                or not path.is_file() or not path.resolve().is_relative_to(raw.parent.resolve())):
+            return None
+        stat = path.stat()
+        if 0 < stat.st_size <= MAX_STREAM_BYTES:
+            return [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+    except OSError:
+        pass
+    return None
+
+
+def _stream_books(handle: BinaryIO, builder: _DayBuilder, digest: Any) -> Iterator[tuple[datetime, dict]]:
+    """Admit only observed closing-path depth, never decisions, simulated trades or delayed prints.
+
+    Hold 30 seconds of receipts. A conflicting book with the same source time
+    can no longer be fresh once that buffer expires. Primary recordings win ties.
+    """
+    session = get_trading_session(builder.day)
+    assert session is not None
+    cutoff = session.market_open + REDUCED_WINDOW
+    primary = {(symbol, source_time(stamp)) for symbol, stamp in builder.books if symbol in builder.entry_symbols}
+    pending: dict[tuple[str, datetime], dict | None] = {}
+    queue: deque[tuple[datetime, tuple[str, datetime]]] = deque()
+    last = cutoff
+    newest = {}
+    limit = timedelta(seconds=30)
+    for chunk in _lines(handle, digest):
+        if handle.tell() > MAX_STREAM_BYTES:
+            raise ValueError("oversized stream")
+        if not chunk or len(chunk) > 8192 or not chunk.endswith(b"\n"):
+            continue
+        try:
+            row = json.loads(chunk)
+            if (not isinstance(row, dict) or row.get("source") != "webull_sandbox_stream"
+                    or row.get("promotion_eligible") is not False or row.get("delayed") is not False
+                    or row.get("sampled", True) is not True
+                    or set(row) - {"time", "source", "sampled", "promotion_eligible", "delayed", "quotes"}
+                    or not isinstance(row.get("quotes"), list) or len(row["quotes"]) != 1):
+                continue
+            raw = row["quotes"][0]
+            received = source_time(row["time"])
+            if (received is None or not cutoff < received < session.market_close or not isinstance(raw, dict)
+                    or set(raw) != set(QUOTE_FIELDS) or raw["symbol"] not in builder.entry_symbols
+                    or raw["reference_price_basis"] != WEBULL_DEPTH_BASIS):
+                continue
+            quote = observed_quote(raw, received)
+            if quote is None or quote.asof is None or quote.asof <= cutoff:
+                continue
+        except (KeyError, TypeError, ValueError, ArithmeticError, RecursionError):
+            continue
+        received = received.astimezone(EASTERN)
+        if received < last:
+            raise ValueError("out-of-order stream")
+        last = received
+        while queue and received - queue[0][0] > limit:
+            stamp, key = queue.popleft()
+            if (book := pending.pop(key)) is not None:
+                yield stamp, book
+        key = quote.symbol, quote.asof
+        if key in primary:
+            continue
+        if key in pending:
+            if raw != pending[key]:
+                pending[key] = None
+            continue
+        if quote.asof <= newest.get(quote.symbol, cutoff):
+            continue
+        newest[quote.symbol] = quote.asof
+        pending[key] = raw
+        queue.append((received, key))
+        if len(queue) > 1000:
+            raise ValueError("excessive stream density")
+    for stamp, key in queue:
+        if (book := pending[key]) is not None:
+            yield stamp, book
+
+
+def _merge_stream(raw: Path, temporary: Path, builder: _DayBuilder, meta: dict) -> None:
+    """Interleave independent quote-only polls after the primary decisions have been compacted."""
+    signature = _stream_signature(raw)
+    if not signature or raw.name != f"{builder.day}.jsonl":
+        return
+    meta["stream_signature"] = signature
+    if not builder.entry_symbols:
+        return
+    path = raw.parent / "shadow" / raw.name
+    merged = None
+    digest = hashlib.sha256()
+    digest.update(meta.get("feature_hash", "").encode())
+    latest = None
+    count = polls = 0
+    try:
+        with (path.open("rb") as extra, temporary.open("r", encoding="utf-8") as source,
+              NamedTemporaryFile("w", dir=temporary.parent, delete=False, encoding="utf-8", newline="\n") as out):
+            merged = Path(out.name)
+            books = groupby(_stream_books(extra, builder, digest), key=lambda item: item[0])
+            pending = next(books, None)
+            # The primary poll owns an identical receipt timestamp. Never backdate or
+            # advance a quote to manufacture an extra fill opportunity.
+            for line in chain(source, [None]):
+                when = datetime.fromisoformat(json.loads(line)["time"]) if line else None
+                while pending is not None and (when is None or pending[0] <= when):
+                    received, group = pending
+                    if received != when:
+                        # Quotes for different symbols can share a receipt time. At most
+                        # one book per symbol reaches the simulator in that poll.
+                        by_symbol = {book["symbol"]: book for _, book in group}
+                        out.write(json.dumps({"time": received.isoformat(), "quotes": list(by_symbol.values()), "snapshots": [],
+                                              "bars": []}, separators=(",", ":"), allow_nan=False) + "\n")
+                        latest = received
+                        count += len(by_symbol)
+                        polls += 1
+                    pending = next(books, None)
+                if line:
+                    out.write(line)
+        if _stream_signature(raw) != signature:
+            raise ValueError("changed stream")
+        if count:
+            replace_state_file(merged, temporary)
+            meta["steps"] += polls
+            meta["quotes"] += count
+            meta["last"] = max(datetime.fromisoformat(meta["last"]), latest).isoformat()
+        meta["stream_quotes"] = count
+        meta["feature_hash"] = digest.hexdigest()
+    except (ValueError, OSError):
+        meta["drops"]["invalid_stream"] = 1
+    finally:
+        if merged is not None:
+            merged.unlink(missing_ok=True)
+
+
 @replay_calendar()
 def compact_day(raw: Path, day: date, directory: Path, reach_source: Any = None) -> dict[str, Any]:
     """Stream one completed recorder file into `directory` and describe what was kept (never loads the file whole).
@@ -593,6 +733,7 @@ def compact_day(raw: Path, day: date, directory: Path, reach_source: Any = None)
         meta["hash"] = digest.hexdigest()
         if builder.reach_counts["backfilled"]:
             meta["feature_hash"] = builder.feature_hash.hexdigest()
+        _merge_stream(Path(raw), temporary, builder, meta)
         tag = meta["hash"][:12] + meta.get("feature_hash", "")[:12]
         meta["compact"] = f"{day.isoformat()}-{tag}-c{COMPACT_VERSION}.jsonl"
         meta["compact_version"] = COMPACT_VERSION
@@ -621,7 +762,6 @@ def read_compact(path: Path, fills: dict[str, Any] | None = None) -> Iterator[di
 def decision_timeline(rows: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
     """Use the worker's roster boundaries for direct backtests of recorder output."""
     from io import StringIO
-    from itertools import groupby
 
     if all("bars" in row for row in rows):
         yield from rows
@@ -664,8 +804,9 @@ class RecordedStore:
     def _save(self) -> None:
         _write_json(self.index_path, {"version": COMPACT_VERSION, "days": self.days_index})
 
-    def _current(self, entry: dict[str, Any] | None, stat: os.stat_result) -> bool:
+    def _current(self, entry: dict[str, Any] | None, stat: os.stat_result, raw: Path) -> bool:
         return (entry is not None and entry.get("compact_version") == COMPACT_VERSION
+                and entry.get("stream_signature") == _stream_signature(raw)
                 and (entry.get("backfill_id") == self._backfill_id or not any(
                     entry.get("reach_evidence", {}).get(k) for k in ("missing", "backfilled")))
                 and entry.get("raw_size") == stat.st_size and entry.get("raw_mtime_ns") == stat.st_mtime_ns
@@ -703,7 +844,7 @@ class RecordedStore:
                 continue
             stat = raws[key].stat()
             entry = self.days_index.get(key)
-            if self._current(entry, stat):
+            if self._current(entry, stat, raws[key]):
                 continue
             if deadline is not None and clock() >= deadline:
                 pending.append(key)

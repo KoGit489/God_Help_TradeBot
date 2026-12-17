@@ -34,7 +34,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "joint-selection-execution-v30"
+EXECUTION_RULES = "joint-selection-execution-v31"
 MIN_MAIN_TRADES = 5  # one complete main logger batch per evaluation period
 MIN_SIDE_PERIODS = 2  # across the three walk-forward periods, holdout and prospective shadow
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
@@ -628,7 +628,10 @@ class ResearchPipeline:
         # The price study is report-only. No research state or promotion consumes it.
         from .historical_study import summary
         prices = summary(self.root / "webull")
-        write_json(self.root / "report.json", {**state, **({"historical_prices": prices} if prices else {})})
+        from .shadow_study import summary as shadow_summary
+        parallel = shadow_summary(self.root)
+        write_json(self.root / "report.json", {**state, **({"historical_prices": prices} if prices else {}),
+                                               **({"parallel_research": parallel} if parallel else {})})
         return state
 
     def run(self, now: datetime | None = None) -> dict[str, Any]:
@@ -1237,6 +1240,7 @@ def main() -> None:
     config = regular_session_strategy(_config_from(read_json(pipeline.root / "active-baseline.json"), load_bot_config()))
     pipeline.initialize(config)
     companion_errors = {}
+    parallel = {}
     if not (args.audit or args.export_features):
         try:
             from .historical_study import refresh
@@ -1246,6 +1250,11 @@ def main() -> None:
                       "tickers processed, promotion_eligible=False", flush=True)
         except Exception as error:
             companion_errors["historical_prices"] = type(error).__name__
+        try:
+            from .shadow_study import refresh as refresh_shadow
+            parallel = refresh_shadow(pipeline.root, pipeline.live_data, datetime.now(EASTERN))
+        except Exception as error:
+            companion_errors["parallel_research"] = type(error).__name__
         try:
             from .topmovers import run_top_mover_study
 
@@ -1284,6 +1293,8 @@ def main() -> None:
             if args.worker_summary:
                 print("[execution_research]", json.dumps({
                     "status": report["status"], "tier": report.get("tier"), "reason": report.get("reason"),
+                    "parallel_research": {key: parallel.get(key) for key in
+                                          ("status", "historical_pairs", "tape_status", "promotion_eligible")},
                     "progress": report.get("progress"), "work": report.get("work"),
                     "recorded": {**{key: recorded.get(key) for key in (
                         "completed_days", "eligible_days", "required_eligible_days", "verified_days", "baseline_trades",

@@ -294,6 +294,7 @@ class MonitorLoop:
         # The pre-open pick armed for the 9:30 open, so the log shows it once.
         self._armed_pick: tuple[date, str, str] | None = None
         self._opening_pick: tuple[datetime, ProfiledCandidate, list[MarketSnapshot]] | None = None
+        self._shadow_scan_at: datetime | None = None
         self._held_quotes: dict[str, Quote] = {}
         self._chunk_limits: dict[tuple[date, str], int] = {}
         self._reduced_entries: set[tuple[date, str, OrderSide]] = set()
@@ -2274,7 +2275,8 @@ class MonitorLoop:
                     self._scan_started_preopen = False
                     # The pre-open signal scores belong to their earlier M5 window, not this poll.
                     from .selection_signals import without_signals
-                    self._record([without_signals(snapshot) for snapshot in roster])
+                    self._record([without_signals(snapshot) for snapshot in roster],
+                                 prepared=(self._shadow_scan_at or stamp, roster))
                     summary.events.append(LoopEvent("opening_pick", symbol, "rechecking confirmed pre-open pick at CORE open"))
                     before = len(summary.entries)
                     with self._record_selection():
@@ -2395,7 +2397,8 @@ class MonitorLoop:
             ))
         return True
 
-    def _record(self, snapshots: list[MarketSnapshot]) -> None:
+    def _record(self, snapshots: list[MarketSnapshot], *,
+                prepared: tuple[datetime, list[MarketSnapshot]] | None = None) -> None:
         """Persist this cycle's decision data for later study (best effort)."""
         if self.recorder is None:
             return
@@ -2418,6 +2421,18 @@ class MonitorLoop:
                 priority.setdefault(symbol, len(priority))
             watched = sorted(snapshots, key=lambda row: priority.get(row.symbol, len(priority)))
             self._record_step(watched, quotes)
+            shadow = getattr(self.recorder, "shadow", None)
+            if shadow is not None and self._scan_started_preopen:
+                self._shadow_scan_at = self._now()
+            elif shadow is not None:
+                try:
+                    when = self._now()
+                    observed, roster = prepared or (when, snapshots)
+                    shadow.observe(when, observed, self._ranked_profiles(roster) if prepared else ranked,
+                                   roster, self.config)
+                except Exception as error:
+                    logging.getLogger("god_help_tradebot").warning(
+                        "[shadow_gap] roster unavailable (%s)", type(error).__name__)
         else:
             self._record_step(snapshots, quotes)
 

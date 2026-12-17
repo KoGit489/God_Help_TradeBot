@@ -77,6 +77,14 @@ def main_by_side(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return result
 
 
+def _evidence(trades: list[dict[str, Any]], rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Keep a diagnostic trade's exclusion when projecting it into the three logger metrics."""
+    result = {"rules": LOGGER_RULES, "rows": rows, **summarize(rows)}
+    if any(trade.get("promotion_eligible", True) is not True for trade in trades):
+        result["promotion_eligible"] = False
+    return result
+
+
 def logger_evidence(trades: list[dict[str, Any]], archive: MoverListArchive,
                     fee_per_share: Decimal = Decimal("0")) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
@@ -89,7 +97,7 @@ def logger_evidence(trades: list[dict[str, Any]], archive: MoverListArchive,
                      "main": main, "win": trade["outcome"] == "win",
                      "on_list": grade.get("on_list"), "top3": grade.get("top3"),
                      **(main_outcomes(trade, fee_per_share) if main else {})})
-    return {"rules": LOGGER_RULES, "rows": rows, **summarize(rows)}
+    return _evidence(trades, rows)
 
 
 def live_logger_evidence(trades: list[dict[str, Any]], results: dict[str, Any]) -> dict[str, Any]:
@@ -97,7 +105,7 @@ def live_logger_evidence(trades: list[dict[str, Any]], results: dict[str, Any]) 
              "main": not trade.get("fallback", False), "win": trade["outcome"] == "win",
              "on_list": results.get(trade["trade_id"], {}).get("on_list"),
              "top3": results.get(trade["trade_id"], {}).get("top3")} for trade in trades]
-    return {"rules": LOGGER_RULES, "rows": rows, **summarize(rows)}
+    return _evidence(trades, rows)
 
 
 def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -118,8 +126,9 @@ def valid_evidence(evidence: Any) -> TypeGuard[dict[str, Any]]:
         if not isinstance(raw, list):
             return False
         rows: list[dict[str, Any]] = evidence["rows"]
-        return (evidence["rules"] == LOGGER_RULES
-                and all(type(row["main"]) is bool and type(row["win"]) is bool
+        return (evidence["rules"] == LOGGER_RULES and evidence.get("promotion_eligible", True) is True
+                and all(isinstance(row, dict) and row.get("promotion_eligible", True) is True
+                        and type(row["main"]) is bool and type(row["win"]) is bool
                         and row["direction"] in ("long", "short")
                         and type(row.get("on_list")) in (bool, type(None))
                         and type(row.get("top3")) in (bool, type(None))
@@ -140,8 +149,10 @@ def logger_comparison(baseline: dict[str, Any], candidate: dict[str, Any]) -> bo
     left, right = baseline.get("logger_evidence"), candidate.get("logger_evidence")
     if not valid_evidence(left) or not logger_targets(right) or left["missing_boards"]:
         return False
-    if len(left["rows"]) != baseline["trades"] or len(right["rows"]) != candidate["trades"]:
-        return False
+    for result, evidence in ((baseline, left), (candidate, right)):
+        if (result.get("promotion_eligible", True) is not True or len(evidence["rows"]) != result["trades"]
+                or result.get("win_rate") != evidence["metrics"]["win_rate"]["rate"]):
+            return False
     for name in ("win_rate", "list", "top3"):
         before, after = left["metrics"][name], right["metrics"][name]
         if before["samples"] < 5 or after["samples"] < before["samples"] or after["rate"] < before["rate"]:
