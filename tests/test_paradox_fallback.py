@@ -62,8 +62,49 @@ def _reach_ready(snapshot: MarketSnapshot, **reach) -> MarketSnapshot:
     return replace(snapshot, **rd.reach_fields(_opening_minute().date(), **reach))
 
 
-# Timed mode: the main tier is long-only, so a bearish read can only ever be a (paradox) fallback pick.
-TIMED_TIERS = [(False, False), (True, False), (True, True)]
+# The same read direction must be handled differently by main and by inverse fallback.
+TIMED_TIERS = [(False, False), (False, True), (True, False), (True, True)]
+
+
+def test_research_watch_balances_distinct_symbols_without_reordering_live_work():
+    work = [("A", "prepop"), ("A", "momentum"), ("B", "momentum"), ("C", "prepop"), ("D", "fade")]
+    assert MonitorLoop._research_cohort(work) == [work[0], work[4], work[2]]
+    assert MonitorLoop._research_cohort(work[::-1]) == [work[4], work[3], work[2]]
+    assert MonitorLoop._research_cohort([]) == []
+
+
+@pytest.mark.parametrize("side", ["bullish", "bearish"])
+def test_neutral_or_unverifiable_confirmation_cannot_pass_main(side, tmp_path):
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.monitor import LoopSummary
+    from god_help_tradebot.state import EquityPerformanceStore
+    for report in (SimpleNamespace(score=.5, passed=True, signals_present=5), SimpleNamespace(score=.9, passed=True)):
+        loop = MonitorLoop(PaperBroker(1000), regular_session_strategy(BotConfig()), now_provider=_opening_minute,
+                           confirmation=lambda _: report, performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "paper"))
+        assert not loop._passes_confirmation("A", LoopSummary(), direction=side, fast=True)
+
+
+@pytest.mark.parametrize("short", [True, False])
+@pytest.mark.parametrize("last_check", [True, False])
+def test_main_rechecks_direction_at_submission_without_limiting_the_spread(tmp_path, short, last_check):
+    from dataclasses import replace
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.monitor import LoopSummary
+    from god_help_tradebot.state import EquityPerformanceStore
+    broker = PaperBroker(1000)
+    broker.get_buying_power = lambda: broker.cash
+    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_opening_minute,
+                       performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "paper"))
+    row = _snapshot("TEST", 10, -7 if short else 7, 8, 10 if short else 9, 11 if short else 10)
+    pick = loop._ranked_profiles([_reach_ready(replace(row, open_price=10))])[0]
+    loop._entry_quote = Quote("TEST", Decimal(8), Decimal(12), Decimal(10))
+    assert loop._direction_still_valid(pick, LoopSummary())
+    reversal = Quote("TEST", *[Decimal(11 if short else 9)] * 3)
+    quotes = iter([loop._entry_quote, reversal] if last_check else [reversal])
+    broker.get_latest_quote = lambda _: next(quotes)
+    summary = LoopSummary()
+    loop._enter((pick, False), summary)
+    assert any(event.kind == "direction_reversed" for event in summary.events) and not broker.orders
 
 
 def test_highest_score_priority_overrides_price_and_profile_priority(monkeypatch):
@@ -130,7 +171,7 @@ def test_regular_tiers_choose_by_read_then_affordability_and_refresh_balance(tmp
         broker.cash = Decimal(str(power))
         selected, is_fallback = loop._select_candidate(snapshots, LoopSummary())
         assert (selected.candidate.snapshot.symbol, is_fallback) == (expected, fallback)
-        assert selected.profile == (("fallback_loser" if bearish else "fallback") if fallback else "momentum")
+        assert selected.profile == (("fallback_loser" if bearish else "fallback") if fallback else ("loser" if bearish else "momentum"))
     for power in (Decimal("0"), Decimal("NaN"), None):
         broker.get_buying_power = lambda: power
         summary = LoopSummary()
@@ -185,7 +226,7 @@ def test_regular_entry_refreshes_funds_again_at_submission(tmp_path, monkeypatch
     assert chosen is not None and chosen[1] is fallback
     loop._enter(chosen, summary)
     (order,) = summary.entries
-    expected_short = fallback and not bearish
+    expected_short = fallback != bearish
     assert (order.side, order.quantity, order.order_type) == (
         OrderSide.SHORT if expected_short else OrderSide.BUY, 1, OrderType.MARKET)
     assert ledger.data["orders"][ledger.key(order)].get("fallback", False) == fallback
@@ -197,9 +238,12 @@ def test_regular_entry_refreshes_funds_again_at_submission(tmp_path, monkeypatch
     (False, None, False),  # no reach evidence never passes
     (False, dict(prior=24.9), False),
     (False, dict(premarket=29.9), False),
-    (True, {}, False),  # reach-ready, but a bearish read is never a main short
+    (True, {}, True),
+    (True, None, False),
+    (True, dict(prior=24.9), False),
+    (True, dict(premarket=29.9), False),
 ])
-def test_timed_main_tier_is_long_only_and_needs_reach_evidence(tmp_path, monkeypatch, bearish, reach, main):
+def test_both_main_directions_require_the_same_reach_evidence(tmp_path, monkeypatch, bearish, reach, main):
     from dataclasses import replace
     from god_help_tradebot.config import regular_session_strategy
     from god_help_tradebot.monitor import LoopSummary
@@ -216,9 +260,9 @@ def test_timed_main_tier_is_long_only_and_needs_reach_evidence(tmp_path, monkeyp
     summary = LoopSummary()
     chosen, is_fallback = loop._select_candidate([read if reach is None else _reach_ready(read, **reach)], summary)
     gate, = (event.detail for event in summary.events if event.kind == "reach_gate")
-    assert gate.startswith(f"{int(reach == {})} of 1 candidates can reach +30% (measured {int(reach is not None)};")
+    assert gate.startswith(f"{int(reach == {})} of 1 candidates pass the 30% range screen (measured {int(reach is not None)};")
     assert gate.endswith(f"{int(main)} main contenders")
-    assert (is_fallback, chosen.profile) == ((False, "momentum") if main else (True, "fallback_loser" if bearish else "fallback"))
+    assert (is_fallback, chosen.profile) == ((False, "loser" if bearish else "momentum") if main else (True, "fallback_loser" if bearish else "fallback"))
 
 
 @pytest.mark.parametrize("fallback, bearish", TIMED_TIERS)

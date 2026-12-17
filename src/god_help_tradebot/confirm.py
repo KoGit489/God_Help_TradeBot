@@ -8,6 +8,7 @@ volume, spread, and range filters pass, so only strong candidates reach entry.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from typing import Any, Callable
 
 from .broker import WebullSandboxBroker, US_STOCK_CATEGORY
@@ -37,6 +38,7 @@ class ConfirmationReport:
     threshold: float = 0.5
     base_threshold: float = 0.5
     signal_profile: int = 0
+    analyst_sell_ratio: float | None = None
 
 
 # Broad-market (SPY/QQQ) tape trading against the entry adds this to the bar; weights are unchanged.
@@ -106,28 +108,32 @@ def capital_flow_score(broker: WebullSandboxBroker, symbol: str) -> tuple[float,
     return round(min(max(large_ratio, 0.0), 1.0), 4), large_ratio, net_flow
 
 
-def analyst_rating_score(broker: WebullSandboxBroker, symbol: str) -> tuple[float, float | None]:
-    """Score analyst ratings: share of buy/strong-buy ratings, if any exist.
-
-    Returns (score 0-1, buy_ratio). Penny stocks often have no coverage;
-    absence of ratings is neutral (0.5), not a penalty.
-    """
+def _rating_shares(broker: WebullSandboxBroker, symbol: str) -> tuple[float | None, float | None]:
+    """Count explicit recommendations. A hold is neither a buy nor a sell."""
     try:
         response = broker.session.data_client.instrument.get_analyst_rating(symbol, US_STOCK_CATEGORY)
         rating = _first_record(response)
     except Exception:
-        return 0.5, None
-    if rating is None:
-        return 0.5, None
+        return None, None
+    if not rating:
+        return None, None
+    try:
+        fields = [rating.get(key, 0) for key in ("buy", "strong_buy", "hold", "sell", "strong_sell")]
+        fields.append(rating.get("under_perform", rating.get("underperform", 0)))
+        if any(isinstance(v, bool) or not isfinite(float(v)) or float(v) < 0 for v in fields):
+            return None, None
+        buy, strong_buy, hold, sell, strong_sell, under = map(float, fields)
+    except (ValueError, TypeError, OverflowError):
+        return None, None
+    total = buy + strong_buy + hold + sell + strong_sell + under
+    if not isfinite(total) or total <= 0:
+        return None, None
+    return (buy + strong_buy) / total, (sell + strong_sell + under) / total
 
-    buy = _float(rating.get("buy")) + _float(rating.get("strong_buy"))
-    hold = _float(rating.get("hold"))
-    sell = _float(rating.get("sell")) + _float(rating.get("strong_sell")) + _float(rating.get("under_perform")) + _float(rating.get("underperform"))
-    total = buy + hold + sell
-    if total <= 0:
-        return 0.5, None
-    buy_ratio = buy / total
-    return round(min(max(buy_ratio, 0.0), 1.0), 4), buy_ratio
+
+def analyst_rating_score(broker: WebullSandboxBroker, symbol: str) -> tuple[float, float | None]:
+    buy_ratio, _ = _rating_shares(broker, symbol)
+    return (0.5, None) if buy_ratio is None else (round(buy_ratio, 4), buy_ratio)
 
 
 def confirm_candidate(
@@ -240,12 +246,9 @@ def _bear_flow_score(broker: WebullSandboxBroker, symbol: str) -> tuple[float, f
     return round(1.0 - large_ratio, 4), large_ratio, net_flow
 
 
-def _bear_rating_score(broker: WebullSandboxBroker, symbol: str) -> tuple[float, float | None]:
-    """Mirror of analyst_rating_score: sell/underperform share scores bearishness."""
-    rating_score, buy_ratio = analyst_rating_score(broker, symbol)
-    if buy_ratio is None:
-        return rating_score, None
-    return round(1.0 - buy_ratio, 4), buy_ratio
+def _bear_rating_score(broker: WebullSandboxBroker, symbol: str) -> tuple[float, float | None, float | None]:
+    buy, sell = _rating_shares(broker, symbol)
+    return (0.5 if sell is None else round(sell, 4)), buy, sell
 
 
 def confirm_candidate_bearish(
@@ -269,7 +272,7 @@ def confirm_candidate_bearish(
     shorts instead of raising it; a rising broad-index tape raises it.
     """
     flow_score, large_ratio, net_flow = _bear_flow_score(broker, symbol)
-    rating_score, buy_ratio = _bear_rating_score(broker, symbol)
+    rating_score, buy_ratio, sell_ratio = _bear_rating_score(broker, symbol)
     from .orderflow import orderflow_score
     bullish_flow = orderflow_score(broker, symbol) if include_orderflow else None
     tape_flow = 1 - bullish_flow if bullish_flow is not None else None
@@ -332,6 +335,7 @@ def confirm_candidate_bearish(
         net_capital_flow=round(net_flow, 2),
         large_flow_ratio=large_ratio,
         analyst_buy_ratio=buy_ratio,
+        analyst_sell_ratio=sell_ratio,
         news_score=news_score,
         news_article_count=news_articles,
         market_score=market_score,

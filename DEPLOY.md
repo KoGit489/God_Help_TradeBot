@@ -35,7 +35,7 @@ promise that the full order will fill at the displayed price.
 ## Regular-session strategy: 09:00 scan, main tier, fallback tier
 
 The installed sandbox command, CLI replay and research worker use this strategy
-(ledger epoch `bracket-target-weakest-v1`). Direct library callers can still select legacy bracket mode.
+(ledger epoch `bracket-directional-v2`). Direct library callers can still select legacy bracket mode.
 
 ### Current exit policy: main +30% / -10% broker bracket, stop-free fallback, closing-minute market exit
 
@@ -45,17 +45,20 @@ peak logger, the peak-mode closing-minute LIMIT exit, LIMIT exit pricing and the
 record of archived policies (still used for legacy replays and tests); none of it runs in the
 installed bot.
 
-- **Main tier: long-only, behind a +30% reach gate.** Main buys only the strongest confirmed
-  bullish read whose completed Webull five-minute bars show it can travel +30% today: the
-  median high-low range of its last three to five complete regular sessions (each with at least
-  60 of 77 bars from the 09:30 bar) must be at least 25% of that session's 09:30 open, and
-  today's premarket range from 04:00 up to the decision (never past 09:30) at least 30%.
-  Evidence is measured on the scan path (up to three symbols per scan, missing first) and
-  validated against the decision time; missing, stale, future or malformed evidence never
-  passes (`reach_evidence_wait`, and `reach_gate` when no main read qualifies).
-  The in-sample bar diagnostic (`python -B scripts/audit_reach.py research/webull/bars`)
-  found 5 target-first paths, 9 stop-first and 3 neither among 17 gated observations in the
-  December 16 archive. It does not estimate profitability or reproduce executable fills.
+- **Main ranks confirmed longs and shorts together.** Momentum and pre-pop compete
+  with fades and downside momentum. The same range filters apply in either direction.
+  The median high-low range of three to five prior regular sessions must be at least
+  25% of the session open. Each needs at least 60/77 of expected prints starting at
+  the bell. The 04:00 premarket range through the decision, capped at 09:30, must
+  be at least 30% of the low. The scan prioritizes both directions and the weakest
+  fallback read. Invalid, stale, future or missing range evidence fails the main gate.
+  A main confirmation must exceed neutral, pass the signal quorum and respect the
+  configured threshold. The sell share counts explicit bearish analyst ratings.
+  A reversal across the observed open can veto a pick at ranking or submission.
+  `python -B scripts/audit_reach.py research/webull/bars --side both` reports historical
+  target-first, stop-first and unresolved paths by direction, quarter and completeness.
+  Use `--supplemental research/webull/forward-bars` to merge the rolling collection.
+  This price study cannot establish borrow, fills or profitability.
 - **Opening entries (both tiers).** Scan from 09:00 ET. A confirmed main pick no older than
   60 seconds gets a fresh execution check at 09:30 before another full scan.
   Submit the first and subsequent chunks during `[09:30:00, 09:33:00)` ET. Only a
@@ -88,10 +91,12 @@ installed bot.
   market order sized with headroom for a fill above the quote. Market orders are CORE-only.
 - **Main bracket, one per filled chunk.** For each newly priced main fill the bot submits a
   Webull CORE GTC pair for exactly that chunk's shares: a **+30% take-profit LIMIT** and a
-  **10% stop-loss STOP (stop-market)** at 130% and 90% of the chunk's average fill, rounded up
-  to the tick (`protective_bracket_submitted`). Legs are never repriced, so later chunks never
-  touch earlier orders. When any leg executes (`broker_target_fill` / `broker_stop_fill`), the
-  bot latches the exit, cancels every other working leg and sells any remaining shares at
+  **10% stop-loss STOP (stop-market)**. For longs the SELL pair uses 130% and 90%
+  of the average fill rounded up. For shorts the BUY OCO uses 70% and 110% rounded
+  down. Verify `protective_bracket_submitted` and both working legs on Webull.
+  `protection_wait` can indicate unverified or insufficient unreserved short shares.
+  The bot never reprices earlier pairs. After a fill (`broker_target_fill` or
+  `broker_stop_fill`), it cancels the other legs and exits any residual shares at
   CORE MARKET. A definitely refused pair degrades that ticker to a plain GTC stop-loss for the
   day. The bot stops adding shares and watches the +30% target itself (`bracket_degraded`). An HTTP 429 refusal
   backs off and retries; an uncertain submission blocks all new orders until reconciled
@@ -116,7 +121,7 @@ installed bot.
   protect the position overnight (a gap can fill far beyond them; the fallback has no legs)
   and the bot exits at market at the next open (`reason=missed_prior_close`), blocking new
   entries until it is flat.
-- **Logs.** Startup: `[regular_session_mode] ... main = strongest LONG read that can reach +30%
+- **Logs.** Startup: `[regular_session_mode] ... main = highest ranked confirmed LONG or SHORT with 30% range evidence
   (prior-session median range >= 25% and premarket range >= 30%) ... fallback = absolute weakest
   read (bullish or bearish) traded inverse 0 minutes after the open ... MAIN holds a broker CORE
   GTC +30% take-profit and 10% stop-loss on every filled chunk; FALLBACK has no stop and no
@@ -124,7 +129,7 @@ installed bot.
   `[fallback_policy] ... no stop and no target; closing-minute market exit; ... market_only=True ...`,
   `[entry_universe] $1-$20 inclusive; spread cap=disabled (both tiers)`,
   `[reach_gate_policy] rules=prior-rth-median-range-premarket-range-v1; ...`,
-  `[daily_reviews_ready] strategy=bracket-target-weakest-v1` and
+  `[daily_reviews_ready] strategy=bracket-directional-v2` and
   `[bracket_exit_ready] broker-bracket-30-target-10-stop-weakest-fallback-v1; ...`. Trading:
   `opening_pick`, `fallback_entry_candidate`, `protective_bracket_submitted`,
   `broker_target_fill`, `broker_stop_fill`, `bracket_degraded`, `eod_flatten`. The three review
@@ -173,7 +178,14 @@ at least five samples each, >=80% hits overall and >=4 wins in every complete
 five-trade batch. Main coverage, logger rates, target-trigger rates and whole-position gross
 +30% rates cannot regress. Training and prospective shadow each require a realized
 +30% main trade. Each contiguous evaluation period needs at least five main picks.
-Shadow waits up to 60 recorded days for enough paired and main picks. A profitable
+Shadow waits up to 60 recorded days for enough paired and main picks.
+The first sufficient prefix is binding. Pooling only the three walk-forward periods,
+holdout and shadow, both strategies need at least five main trades per direction in
+at least two periods. Each direction needs positive candidate net after modeled fees,
+at least one realized +30% trade, and no decrease in count, trigger rate or realized
+target rate. Stress tests add no samples. Inspect `main_by_side` and `directional_evidence`.
+A recorded short fill supplies at most the cumulative shares confirmed by that book's time.
+ A profitable
 fallback-only replay cannot satisfy the two main-only mover targets. Final
 Webull boards are graded with the live start-price grader (rows whose move
 started at $1-$20, plus a pick entered in that band); they
@@ -210,9 +222,18 @@ New joint windows start with the first seeded session of this strategy when avai
 Older sessions remain available for diagnostics. Every subsequent day, including sessions
 with gaps, stays in the window.
 
-Startup must include `[joint_research_ready] rules=joint-signal-blends-v1`.
+The recorder prioritizes distinct leaders from both directions for the three comparison
+slots. The pre-open shortlist persists in `research/webull/forward.json`. Starting
+20 minutes after the close, up to 20 symbols per session use shared history request
+slots. The separate `research/webull/forward-bars` store retains recent M5 pages up to
+45 calendar days or 128 MiB. Existing archives stay intact. Matching prints are
+deduplicated and conflicting prints excluded. Only historical rows without a range
+field can be enriched during compaction. An explicitly unmeasured decision stays
+unmeasured. Bars alone cannot authorize a promotion.
+
+Startup must include `[joint_research_ready] rules=joint-signal-blends-v2`.
 `research/report.json` explains the current blocker; `strategy-lab.json` includes
-logger metrics and joint-search progress. Research rules v28 and compaction version 10
+logger metrics and joint-search progress. Research rules v29 and compaction version 11
 invalidate prior results. Deployment archives application logs, resets review batches and
 preserves the account ledger and raw market data. Accepted promotions apply
 only while flat, survive restart, and roll back on live P&L/drawdown or logger
@@ -1490,7 +1511,7 @@ rotations to the release backup's `logs/` directory
 while the service is stopped; `research/worker.log` is archived too. The epoch
 comparison is read from the new release's source before the service is stopped. Use
 `TRADEBOT_ARCHIVE_LOGS=1` to force a fresh operational log set or `=0` to retain
-the current files. This release changes the epoch to `bracket-target-weakest-v1` and
+the current files. This release changes the epoch to `bracket-directional-v2` and
 archives both Webull SDK log families as well. The bot exits any open
 position at market in the closing minute, but a position can still be open after an outage,
 so check the sandbox for positions before

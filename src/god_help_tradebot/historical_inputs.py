@@ -144,9 +144,11 @@ class HistoricalInputArchive:
         ratings = self.at(symbol, "analysts", when)
         if ratings:
             row = ratings[-1]
-            values = [finite_number(row.get(name, 0)) for name in ("buy", "strong_buy", "hold", "sell", "strong_sell", "underperform", "under_perform")]
+            values = [finite_number(row.get(name, 0)) for name in ("buy", "strong_buy", "hold", "sell", "strong_sell")]
+            values.append(finite_number(row.get("under_perform", row.get("underperform", 0))))
             if all(value is not None and value >= 0 for value in values) and sum(values) > 0:
                 features["analyst_buy_ratio"] = sum(values[:2]) / sum(values)
+                features["analyst_sell_ratio"] = sum(values[3:]) / sum(values)
                 features["sources"]["analysts"] = row["source"]
         available_news = [row for row in self.at(symbol, "news", when) if datetime.fromisoformat(row["publish_time"]) >= when - timedelta(hours=72)]
         news = list({(row.get("news_id"), row["publish_time"]): row for row in available_news}.values())
@@ -274,7 +276,7 @@ class HistoricalInputArchive:
                 for direction in ("bullish", "bearish"):
                     report = step.setdefault("confirmations", {}).setdefault(symbol, {}).get(direction)
                     if report is not None:
-                        for field in ("large_flow_ratio", "analyst_buy_ratio", "pattern_score", "pattern_name"):
+                        for field in ("large_flow_ratio", "analyst_buy_ratio", "analyst_sell_ratio", "pattern_score", "pattern_name"):
                             feature_field = "bear_" + field if direction == "bearish" and field.startswith("pattern_") else field
                             if field not in report and feature_field in feature:
                                 report[field] = feature[feature_field]
@@ -282,10 +284,10 @@ class HistoricalInputArchive:
                         continue
                     bearish = direction == "bearish"
                     flow = feature.get("large_flow_ratio")
-                    rating = feature.get("analyst_buy_ratio")
+                    rating = feature.get("analyst_sell_ratio" if bearish else "analyst_buy_ratio")
                     pattern = feature.get("bear_pattern_score" if bearish else "pattern_score")
                     weighted = [(1 - flow if bearish and flow is not None else flow if flow is not None else 0.5, 0.45),
-                                (1 - rating if bearish and rating is not None else rating if rating is not None else 0.5, 0.20)]
+                                (rating if rating is not None else 0.5, 0.20)]
                     if pattern is not None:
                         weighted.append((pattern, 0.15))
                     score = sum(value * weight for value, weight in weighted) / sum(weight for _, weight in weighted)
@@ -296,7 +298,9 @@ class HistoricalInputArchive:
                     if flow is not None:
                         report["large_flow_ratio"] = flow
                     if rating is not None:
-                        report["analyst_buy_ratio"] = rating
+                        report["analyst_buy_ratio"] = feature.get("analyst_buy_ratio")
+                        if bearish:
+                            report["analyst_sell_ratio"] = rating
                     step["confirmations"][symbol][direction] = report
                     augmented += 1
                 step.setdefault("historical_features", {})[symbol] = feature

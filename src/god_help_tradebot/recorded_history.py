@@ -35,7 +35,7 @@ from .schedule import EASTERN, get_trading_session, opening_entry, order_window_
 from .selection_signals import validate
 from .state import replace_state_file
 
-COMPACT_VERSION = 10
+COMPACT_VERSION = 11
 CAPTURE_BEFORE_OPEN = timedelta(minutes=60)
 CAPTURE_AFTER_CLOSE = timedelta(minutes=5)
 MAX_LINE_BYTES = 4 * 1024 * 1024
@@ -212,12 +212,17 @@ class _DayBuilder:
             fill = row["short_fill"]
             token = fill.get("token") if isinstance(fill, dict) else None
             request = self.short_requests.get(token) if isinstance(token, str) else None
+            prior = self.short_fills.get(token) if request else None
             if (request is None or fill.get("symbol") != request[0] or type(fill.get("quantity")) is not int
-                    or not 0 < fill["quantity"] <= request[1]):
+                    or not (prior["quantity"] if prior else 0) < fill["quantity"] <= request[1]):
                 self.drop("bad_short_fill")
             else:
                 self.short_fills[token] = {"symbol": request[0], "quantity": fill["quantity"],
                                           "confirmed_at": when.isoformat()}
+                if prior:
+                    self.short_fills[token]["prior_fills"] = [
+                        *prior.get("prior_fills", []),
+                        {"quantity": prior["quantity"], "confirmed_at": prior["confirmed_at"]}]
             return
         snapshots = row.get("snapshots")
         quotes = row.get("quotes")
@@ -487,9 +492,20 @@ class _DayBuilder:
             self.extended_checks += 1
         if any(row["symbol"] in symbols for row in rows) and order_window_open(when):
             self.entry_steps += 1
-            if entry_book_symbols(rows, quotes, when, self.entry_config):
+            books = entry_book_symbols(rows, quotes, when, self.entry_config)
+            if books:
                 self.band_entry_steps += 1
                 self.band_decisions += group.selection_checks is not None
+            if opening_entry(when):
+                from .screen import rank_opening_profiles
+                profiles = rank_opening_profiles([_snapshot_from(row, when=when) for row in rows], self.entry_config)
+                for side, direction in (("long", "bullish"), ("short", "bearish")):
+                    contenders = {p.candidate.snapshot.symbol for p in profiles
+                                  if (p.profile in ("fade", "loser")) == (side == "short")}
+                    self.reach_counts[f"{side}_contenders"] += len(contenders)
+                    self.reach_counts[f"{side}_with_book"] += len(contenders & books)
+                    self.reach_counts[f"{side}_with_report"] += sum(
+                        direction in confirmations.get(symbol, {}) for symbol in contenders & books)
 
     def summary(self) -> dict[str, Any]:
         return {"day": self.day.isoformat(), "lines": self.lines, "steps": self.steps, "quotes": self.quotes,
@@ -650,9 +666,10 @@ class RecordedStore:
             if deadline is not None and clock() >= deadline:
                 pending.append(key)
                 continue
-            if self._reach_source is None and self.bars.is_dir():
+            rolling = self.bars.with_name("forward-bars")
+            if self._reach_source is None and (self.bars.is_dir() or rolling.is_dir()):
                 from .selection_signals import SelectionArchive
-                self._reach_source = SelectionArchive(self.bars)
+                self._reach_source = SelectionArchive(self.bars, supplemental=rolling)
             meta = compact_day(raws[key], day, self.directory, self._reach_source)
             meta["raw_size"], meta["raw_mtime_ns"] = stat.st_size, stat.st_mtime_ns
             if entry is not None and entry.get("compact") != meta["compact"]:

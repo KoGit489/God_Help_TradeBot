@@ -54,7 +54,7 @@ from .screen import (
     RankedCandidate,
     explosive_score,
     fallback_read_score,
-    reach_ready,
+    rank_opening_profiles,
     screen_candidates,
     screen_fade_candidates,
     screen_loser_candidates,
@@ -537,13 +537,13 @@ def day_snapshots(store: DailyStore, ordinal: int) -> tuple[list[MarketSnapshot]
 def rank_main(snapshots: list[MarketSnapshot], config: BotConfig) -> list[tuple[RankedCandidate, str]]:
     """The live roster order: highest score first, pre-pop > momentum > fade > loser on ties."""
     if config.timed_trailing_mode:
-        snapshots = [snapshot for snapshot in snapshots if reach_ready(snapshot)]
-    combined: list[tuple[RankedCandidate, str]] = [(item, "momentum") for item in screen_candidates(snapshots, config)]
-    combined += [(item, "prepop") for item in screen_prepop_candidates(snapshots, config)]
-    if not config.timed_trailing_mode:
+        combined = [(p.candidate, p.profile) for p in rank_opening_profiles(snapshots, config)]
+    else:
+        combined = [(item, "momentum") for item in screen_candidates(snapshots, config)]
+        combined += [(item, "prepop") for item in screen_prepop_candidates(snapshots, config)]
         combined += [(item, "fade") for item in screen_fade_candidates(snapshots, config)]
         combined += [(item, "loser") for item in screen_loser_candidates(snapshots, config)]
-    combined.sort(key=lambda pair: (-pair[0].score, PROFILE_PRIORITY[pair[1]], pair[0].snapshot.symbol))
+        combined.sort(key=lambda pair: (-pair[0].score, PROFILE_PRIORITY[pair[1]], pair[0].snapshot.symbol))
     seen: set[str] = set()
     ranked = []
     for item, profile in combined:

@@ -12,7 +12,7 @@ from time import monotonic
 from typing import Any, Mapping, Protocol, runtime_checkable
 
 from .paper import (STOP_LOSS_LEG, TAKE_PROFIT_LEG, WEBULL_DEPTH_BASIS, OrderSide, OrderStatus, OrderType,
-                    PaperOrder, Position, Quote)
+                    PaperOrder, Position, Quote, reserved_covers)
 
 
 @dataclass(frozen=True)
@@ -130,6 +130,10 @@ class WebullSdkSession:
     account_suffix: str | None = None
 
 
+class CoverCheckFailed(RuntimeError):
+    """The adapter could not verify unreserved short shares. No buy request was sent."""
+
+
 @runtime_checkable
 class BrokerAdapter(Protocol):
     """Common broker contract that keeps strategy code independent of the execution backend."""
@@ -201,6 +205,7 @@ class WebullSandboxBroker:
         self._resolved_account_id: str | None = None
         self._last_order_history_lookup_at = 0.0
         self._orders: dict[int, PaperOrder] = {}
+        self._short_snapshot: tuple[float, dict[str, int]] | None = None
         self._next_order_id = 1
 
     @classmethod
@@ -229,6 +234,7 @@ class WebullSandboxBroker:
         self.session = self._build_sdk_session()
         self._resolved_account_id = None
         self._orders = {}
+        self._short_snapshot = None
         self._next_order_id = 1
         return self
 
@@ -407,6 +413,8 @@ class WebullSandboxBroker:
             time_in_force=time_in_force,
             client_order_id=client_order_id,
         )
+        if self.opening_strategy and side is OrderSide.BUY and order_type is OrderType.STOP and time_in_force == "GTC":
+            self._check_cover(payload["symbol"], quantity)
         response = self.session.trade_client.order_v3.place_order(
             self._resolve_account_id(), [payload]
         )
@@ -512,6 +520,22 @@ class WebullSandboxBroker:
         self._next_order_id += 1
         return order
 
+    def _check_cover(self, symbol: str, quantity: int) -> None:
+        """An equity BUY OCO can open a long, so verify a current short and reserve each group once.
+
+        Reuse the monitor's immediately preceding positions read to respect the account API quota.
+        A new sync, a fill, a reconnect, a failed read or two seconds of age invalidate it.
+        """
+        snapshot = self._short_snapshot
+        if snapshot is None or not 0 <= monotonic() - snapshot[0] < 2:
+            try:
+                self.get_positions()
+            except Exception as error:
+                raise CoverCheckFailed("short position check unavailable; no cover submitted") from error
+            snapshot = self._short_snapshot
+        if snapshot is None or quantity + reserved_covers(self._orders.values(), symbol) > snapshot[1].get(symbol, 0):
+            raise CoverCheckFailed("cover exceeds verified unreserved short position; no cover submitted")
+
     def submit_position_bracket(
         self,
         symbol: str,
@@ -524,10 +548,11 @@ class WebullSandboxBroker:
         stop_loss_id: str | None = None,
         combo_id: str | None = None,
     ) -> tuple[PaperOrder, PaperOrder]:
-        """Close `quantity` of an open position with a GTC take-profit LIMIT and stop-loss STOP pair (Webull PSLP).
+        """Close an existing long with a SELL TP/SL pair or a verified short with a BUY OCO pair.
 
-        Webull refuses the pair without a position (OPENAPI_CANT_PLACE_PSLP_WITHOUT_POSITION) and links the legs
-        so one filling cancels the other. Returns (take-profit, stop-loss).
+        Webull documents the standalone STOP_PROFIT/STOP_LOSS combination for SELL only.
+        Equity OCO accepts LIMIT and STOP_LOSS buys. Neither pair opens a new MASTER order.
+        Returns (take-profit, stop-loss) for separate acknowledgement and fill tracking.
         """
         self._require_session()
         if self.live_mode:
@@ -560,9 +585,12 @@ class WebullSandboxBroker:
             "support_trading_session": "CORE",
             "entrust_type": QTY_ENTRUST,
         }
-        target = {**base, "client_order_id": take_profit_id, "combo_type": "STOP_PROFIT",
+        cover = side is OrderSide.BUY
+        if cover:
+            self._check_cover(ticker, quantity)
+        target = {**base, "client_order_id": take_profit_id, "combo_type": "OCO" if cover else "STOP_PROFIT",
                   "order_type": "LIMIT", "limit_price": str(take_profit)}
-        stop = {**base, "client_order_id": stop_loss_id, "combo_type": "STOP_LOSS",
+        stop = {**base, "client_order_id": stop_loss_id, "combo_type": "OCO" if cover else "STOP_LOSS",
                 "order_type": "STOP_LOSS", "stop_price": str(stop_loss)}
         response = self.session.trade_client.order_v3.place_order(
             self._resolve_account_id(), [target, stop], client_combo_order_id=combo
@@ -581,7 +609,8 @@ class WebullSandboxBroker:
         receipt = response.json()
         if (not isinstance(receipt, dict) or receipt.get("error_code")
                 or receipt.get("client_combo_order_id") not in (None, combo)
-                or not (receipt.get("client_combo_order_id") or receipt.get("combo_order_id"))):
+                or not any(isinstance(receipt.get(k), str) and receipt[k].strip()
+                           for k in ("client_combo_order_id", "combo_order_id"))):
             raise RuntimeError("Unverified Webull bracket acknowledgement; reconciliation required")
         legs = []
         for payload, order_type, leg in ((target, OrderType.LIMIT, TAKE_PROFIT_LEG), (stop, OrderType.STOP, STOP_LOSS_LEG)):
@@ -665,8 +694,10 @@ class WebullSandboxBroker:
 
     def get_positions(self) -> dict[str, Position]:
         self._require_session()
+        self._short_snapshot = None
         response = self.session.trade_client.account_v2.get_account_position(self._resolve_account_id())
         positions: dict[str, Position] = {}
+        short_equities: dict[str, int] = {}
         for record in _payload_records(response, strict=True):
             symbol = str(record.get("symbol") or record.get("ticker") or "").upper()
             quantity = _decimal_field(record, "quantity", "position", "qty")
@@ -678,6 +709,9 @@ class WebullSandboxBroker:
                     record, "average_price", "avg_price", "cost_price", "avg_cost", default=Decimal("0")
                 ),
             )
+            if quantity < 0 and record.get("instrument_type", EQUITY_INSTRUMENT) == EQUITY_INSTRUMENT:
+                short_equities[symbol] = -int(quantity)
+        self._short_snapshot = monotonic(), short_equities
         return positions
 
     def get_position(self, symbol: str) -> Position | None:
@@ -914,8 +948,8 @@ class WebullSandboxBroker:
         value = _optional_decimal_field(payload, "buying_power", "cash_balance")
         return value if value is not None and value.is_finite() else None
 
-    def get_order_status(self, client_order_id: str) -> dict[str, Any] | None:
-        """Fetch one sandbox order's live status record by client_order_id."""
+    def _order_details(self, client_order_id: str) -> dict[str, dict[str, Any]]:
+        """Read one order detail response, retaining any separately identified sibling legs."""
         self._require_session()
         response = self.session.trade_client.order_v3.get_order_detail(
             self._resolve_account_id(), client_order_id
@@ -926,17 +960,26 @@ class WebullSandboxBroker:
         orders = payload.get("orders") if isinstance(payload, dict) else None
         if not isinstance(orders, list):
             raise RuntimeError("Invalid Webull order detail; reconciliation required")
-        if not orders:
-            return None
-        matching = [item for item in orders if isinstance(item, dict) and item.get("client_order_id") == client_order_id]
-        if len(matching) != 1:
+        details: dict[str, dict[str, Any]] = {}
+        for item in orders:
+            key = item.get("client_order_id") if isinstance(item, dict) else None
+            if not isinstance(key, str) or not key.strip() or key in details:
+                raise RuntimeError("Invalid Webull detail ID; reconciliation required")
+            details[key] = item
+        if details and client_order_id not in details:
             raise RuntimeError("Webull order detail ID mismatch; reconciliation required")
-        return matching[0]
+        return details
+
+    def get_order_status(self, client_order_id: str) -> dict[str, Any] | None:
+        """Fetch one sandbox order's live status record by client_order_id."""
+        return self._order_details(client_order_id).get(client_order_id)
 
     def sync_orders(self) -> None:
         """Refresh orders and recover missing completed fill prices from history."""
+        self._short_snapshot = None
         missing_price: list[PaperOrder] = []
         working: dict[str, dict[str, Any]] = {}
+        grouped: dict[tuple[str, str], dict[str, Any]] = {}
         if getattr(self, "opening_strategy", False) and len(self.open_orders()) > 1:
             # One batch for working chunks. Disappearance is NOT a fill or a cancellation.
             response = self.session.trade_client.order_v3.get_order_open(self._resolve_account_id(), page_size=100)
@@ -954,12 +997,24 @@ class WebullSandboxBroker:
             if not order.client_order_id:
                 continue
             if order.status is OrderStatus.OPEN:
-                record = working.get(order.client_order_id)
+                record = (grouped.get((order.combo_id, order.client_order_id)) if order.combo_id else None)
+                if record is None:
+                    record = working.get(order.client_order_id)
                 if not record or not record.get("status") or (
                         order.pending_stop_price is not None and not record.get("stop_price")):
-                    record = self.get_order_status(order.client_order_id)
+                    if order.combo_id:
+                        # The detail endpoint allows only two reads per two seconds.
+                        # Reuse a sibling returned by the same detail request in this poll only.
+                        details = self._order_details(order.client_order_id)
+                        grouped.update({(order.combo_id, key): row for key, row in details.items()})
+                        record = details.get(order.client_order_id)
+                    else:
+                        record = self.get_order_status(order.client_order_id)
                 if record is not None:
                     self.apply_order_status(order, record)
+                elif order.combo_id or order.order_type is OrderType.STOP:
+                    # An earlier SUBMITTED result is not evidence that the leg still works.
+                    order.broker_status = None
             if order.status in (OrderStatus.FILLED, OrderStatus.CANCELED) and order.filled_quantity and order.fill_price is None:
                 missing_price.append(order)
         if missing_price:
@@ -1024,6 +1079,7 @@ class WebullSandboxBroker:
             if not total.is_finite() or total != int(total) or not 0 <= total <= order.quantity:
                 raise RuntimeError("Invalid broker bracket quantity; order reconciliation required")
             if (record.get("client_order_id", order.client_order_id) != order.client_order_id
+                    or record.get("client_combo_order_id") not in (None, order.combo_id)
                     or str(record.get("symbol", order.symbol)).upper() != order.symbol
                     or str(record.get("side", order.side.value)).upper() != order.side.value):
                 raise RuntimeError("Mismatched Webull bracket leg; order reconciliation required")
@@ -1033,6 +1089,8 @@ class WebullSandboxBroker:
                 or (mapped is OrderStatus.FILLED and (not filled or filled != total))
                 or (status == "PARTIAL_FILLED" and not filled)):
             raise RuntimeError("Invalid broker filled quantity; order reconciliation required")
+        if filled > order.filled_quantity:
+            self._short_snapshot = None
         order.broker_status = status
         average = record.get("filled_avg_price") or record.get("avg_price") or record.get("filled_price")
         price = Decimal(str(average)) if filled and average not in (None, "") else None
@@ -1280,4 +1338,5 @@ def _quote_from_snapshot(record: dict[str, Any], *, require_spread: bool = False
     )
 
 
-__all__ = ["BrokerAdapter", "OrderPreview", "WebullSandboxBroker", "WebullSdkSession", "WebullSessionConfig", "is_rate_limit_error", "webull_error_code"]
+__all__ = ["BrokerAdapter", "CoverCheckFailed", "OrderPreview", "WebullSandboxBroker", "WebullSdkSession",
+           "WebullSessionConfig", "is_rate_limit_error", "webull_error_code"]

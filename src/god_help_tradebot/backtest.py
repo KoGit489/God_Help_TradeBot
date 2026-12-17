@@ -529,8 +529,9 @@ class ResearchBroker(_ReplayBroker):
         super().__init__(starting_cash)
         self.stress = stress
         self.shortable: set[str] = set()
-        self.short_outcomes: dict[str, int] = {}
-        self._short_fill_caps: dict[int, int] = {}
+        self.short_outcomes: dict[str, list[tuple[datetime, int]]] = {}
+        self._short_fill_caps: dict[int, list[tuple[datetime, int]]] = {}
+        self._covers: set[int] = set()
         self.halted: set[str] = set()
         self._processed_books: dict[str, datetime] = {}
         self._remaining_depth: dict[str, dict[bool, int]] = {}
@@ -586,6 +587,8 @@ class ResearchBroker(_ReplayBroker):
             raise RuntimeError("OPENAPI_SIM_REJECTION: modeled rejection")
         order = super().submit_order(symbol, side, quantity, order_type, trading_session=trading_session, **kwargs)
         self._submitted_at[order.order_id] = self.now
+        if not entry and side is OrderSide.BUY:
+            self._covers.add(order.order_id)
         if side is OrderSide.SHORT and symbol in self.short_outcomes:
             self._short_fill_caps[order.order_id] = self.short_outcomes.pop(symbol)
         if entry and order_window_open(self.now):
@@ -689,14 +692,19 @@ class ResearchBroker(_ReplayBroker):
                 fraction *= self.stress.entry_partial_fraction
             quantity = min(remaining, max(1, int(remaining * fraction)), depth_left[buy])
             if order.order_id in self._short_fill_caps:
-                # Never extrapolate confirmed borrow quantity to a larger simulated short.
-                quantity = min(quantity, self._short_fill_caps[order.order_id] - order.filled_quantity)
+                # An actual short fill proves borrow only up to the quantity confirmed by this book.
+                fills = self._short_fill_caps[order.order_id]
+                cap = next((n for at, n in reversed(fills) if at <= quote.asof), 0)
+                quantity = min(quantity, cap - order.filled_quantity)
                 if quantity < 1:
-                    self.cancel_order(order.order_id)
+                    if cap == fills[-1][1]:
+                        self.cancel_order(order.order_id)
                     continue
             fee_per_share = Decimal(str(self.stress.fee_per_share))
             position = self.get_position(quote.symbol)
-            if order.side is OrderSide.SHORT or (order.side is OrderSide.BUY and (not position or position.quantity >= 0)):
+            cover = order.side is OrderSide.BUY and (order.leg or order.time_in_force == "GTC"
+                                                     or order.order_id in self._covers)
+            if order.side is OrderSide.SHORT or (order.side is OrderSide.BUY and not cover):
                 affordable = int(self.get_buying_power() / (price + fee_per_share))
                 quantity = min(quantity, affordable)
                 if quantity < 1:
@@ -787,13 +795,14 @@ class _RecordedMonitor(MonitorLoop):
     def _confirm(self, symbol: str, direction: str = "bullish") -> Any:
         return self.observed_confirmation(symbol, direction)
 
-    def _enter_short(self, profiled: ProfiledCandidate, summary: LoopSummary) -> None:
-        symbol = profiled.candidate.snapshot.symbol
-        if self.observed_borrow_required and symbol not in self.known_borrow and symbol not in self.broker.short_outcomes:
+    def _submit_execution_order(self, symbol: str, side: OrderSide, quantity: int, order_type: OrderType,
+                                summary: LoopSummary, *, entry: bool = False, **kwargs: Any) -> PaperOrder:
+        if (entry and side is OrderSide.SHORT and self.observed_borrow_required
+                and symbol not in self.known_borrow and symbol not in self.broker.short_outcomes):
             self.borrow_gaps += 1
             summary.events.append(LoopEvent("research_borrow_gap", symbol, "no observed historical borrow decision"))
-            return
-        return super()._enter_short(profiled, summary)
+            raise ValueError("no observed historical borrow decision")
+        return super()._submit_execution_order(symbol, side, quantity, order_type, summary, entry=entry, **kwargs)
 
     def _select_candidate(self, snapshots: list[MarketSnapshot], summary: LoopSummary) -> tuple[ProfiledCandidate, bool] | None:
         try:
@@ -935,6 +944,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     ledger = _ReplayLedger(directory / "execution.json", "isolated-research")
     if ledger.data["trades"] or ledger.data["active"] or ledger.data["orders"] or ledger.data["fallback_scan_day"]:
         raise ValueError("research replay requires a fresh isolated directory")
+    from .logger_evidence import logger_evidence, main_by_side, main_outcomes
     starting_cash *= stress.capital_multiplier
     broker = ResearchBroker(starting_cash, stress)
     broker.opening_only = config.timed_trailing_mode
@@ -955,6 +965,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                 "order_attempts": 0, "max_entry_waits": 0, "max_exit_waits": 0,
                 "by_day": {}, "flat_days": [], "entry_quote_gaps": 0, "exit_quote_gaps": 0, "truncated_exit_replay": 0,
                 "main_trades": 0, "fallback_trades": 0, "target_exits": 0, "stop_exits": 0, "target_rate": 0.0,
+                "main_by_side": main_by_side([]), "borrow_gaps": 0,
                 "realized_targets": 0, "realized_target_rate": 0.0}
     broker.now = first[0]
     archive = None
@@ -1038,6 +1049,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             broker._entry_cutoffs.clear()
             broker._submitted_at.clear()
             broker._short_fill_caps.clear()
+            broker._covers.clear()
         if archive is not None:
             from .logger_evidence import review_closed_days
             review_closed_days(ledger, archive, when)
@@ -1070,11 +1082,21 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         broker.short_outcomes = {}
         outcome = step.get("short_outcome") if recorded else None
         if isinstance(outcome, dict):
-            confirmed = source_time(outcome.get("confirmed_at"))
-            symbol, quantity = outcome.get("symbol"), outcome.get("quantity")
-            if (confirmed is not None and confirmed >= when and confirmed.astimezone(EASTERN).date() == when.date()
-                    and isinstance(symbol, str) and symbol not in loop.known_borrow and type(quantity) is int and quantity > 0):
-                broker.short_outcomes[symbol] = quantity
+            symbol = outcome.get("symbol")
+            previous = outcome.get("prior_fills", [])
+            if isinstance(symbol, str) and symbol not in loop.known_borrow and isinstance(previous, list):
+                fills: list[tuple[datetime, int]] = []
+                for fill in [*previous, outcome]:
+                    if not isinstance(fill, dict):
+                        break
+                    confirmed, quantity = source_time(fill.get("confirmed_at")), fill.get("quantity")
+                    if (confirmed is None or confirmed < (fills[-1][0] if fills else when)
+                            or confirmed.astimezone(EASTERN).date() != when.date()
+                            or type(quantity) is not int or quantity <= (fills[-1][1] if fills else 0)):
+                        break
+                    fills.append((confirmed, quantity))
+                else:
+                    broker.short_outcomes[symbol] = fills
         # Eligibility is an instrument attribute: keep it across steps that only carry held-position quotes.
         overnight_known.update({str(symbol).upper(): allowed is True for symbol, allowed in step.get("overnight", {}).items()})
         broker.overnight_symbols = {symbol for symbol, allowed in overnight_known.items() if allowed}
@@ -1260,14 +1282,15 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         by_day[day]["trades"] += 1
         by_day[day]["net_pnl"] += float(Decimal(trade["realized_pnl_usd"]) - Decimal(str(stress.fee_per_share)) * (
             trade["entry_quantity"] + trade["exit_quantity"]))
-    from .logger_evidence import logger_evidence
     main_completed = [trade for trade in completed if trade.get("fallback") is not True]
     target_exits = sum(trade.get("exit_trigger") == "take_profit_order" for trade in main_completed)
-    # A partial target fill followed by a worse market exit can realize less than +30% on the whole trade.
-    realized_targets = sum(Decimal(trade["exit_notional"]) >= Decimal(trade["entry_notional"]) * Decimal("1.30")
-                           for trade in main_completed)
-    return {**({"logger_evidence": logger_evidence(completed, archive), "review_seed_gaps": seed_gap,
-                "borrow_gaps": loop.borrow_gaps} if archive is not None else {}),
+    fee = Decimal(str(stress.fee_per_share))
+    evidence = logger_evidence(completed, archive, fee) if archive is not None else None
+    sides = main_by_side(evidence["rows"] if evidence else [
+        {"main": True, "direction": trade["direction"], **main_outcomes(trade, fee)} for trade in main_completed])
+    realized_targets = sum(group["realized_targets"] for group in sides.values())
+    return {**({"logger_evidence": evidence, "review_seed_gaps": seed_gap} if evidence is not None else {}),
+            "borrow_gaps": loop.borrow_gaps, "main_by_side": sides,
             "trades": len(completed), "net_pnl": float(gross - broker.costs + income), "drawdown": float(drawdown),
             "main_trades": len(main_completed), "fallback_trades": len(completed) - len(main_completed),
             "target_exits": target_exits,

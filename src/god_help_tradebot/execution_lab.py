@@ -23,21 +23,31 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
     previous = read_json(root / "strategy-lab.json")
     fingerprint = fixed_fingerprint(config)
     if previous is not None and previous.get("fixed_fingerprint") != fingerprint:
-        _archive_report(root, "strategy-lab-before-brackets", previous)
+        label = "before-directional" if str(previous.get("strategy_epoch", "")).startswith("bracket") else "before-brackets"
+        _archive_report(root, f"strategy-lab-{label}", previous)
     for filename in ("lab-findings.json", "strategy-lab-state.json"):
         old = read_json(root / filename)
         if old is not None and old.get("strategy_epoch") != STRATEGY_EPOCH:
             _archive_report(root, filename.replace(".json", "") + "-before-brackets", old)
     inventory = pipeline.store.refresh(moment.date(), deadline=pipeline.deadline, clock=pipeline.clock)
+    forward = read_json(root / "webull" / "forward.json", {})
+    if forward:
+        outcomes = forward.get("outcomes", {})
+        inventory["forward_bars"] = {
+            "day": forward["day"], "scheduled": len(forward.get("symbols", forward.get("shortlist", []))),
+            "attempted": len(outcomes), "current_pages": sum(o.get("status") == "recorded" for o in outcomes.values()),
+            "promotion_eligible": False,
+        }
     inventory["any_price_book_days"] = inventory["eligible_days"]
     inventory["eligible_days"] = inventory["band_eligible_days"]
     days = [item["day"] for item in seeded_window(pipeline.store.days()[-180:])]
     report: dict[str, Any] = {
-        "version": 2, "strategy_epoch": STRATEGY_EPOCH, "rules": BRACKET_RULES, "fixed_fingerprint": fingerprint,
+        "version": 3, "strategy_epoch": STRATEGY_EPOCH, "rules": BRACKET_RULES, "fixed_fingerprint": fingerprint,
         "generated_at": moment.isoformat(), "status": "waiting_for_data", "days": days,
         "inventory": inventory, "published": {}, "starting_cash": starting_cash,
         "entry_policy": entry_policy(config),
-        "exit_policy": ("main: broker-held +30% take-profit and 10% stop-loss bracket per filled chunk, never "
+        "exit_policy": ("main: broker-held +30% take-profit and 10% stop-loss bracket per filled chunk "
+                        "(long 130%/90%, short 70%/110% of entry), never "
                         "repriced; the first leg to execute liquidates the rest; fallback: no stop, no target; "
                         "closing-minute market exit for anything still open"),
         "limits": [
@@ -46,12 +56,14 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
             "when data ends; missing closing books or insufficient depth can leave an unresolved exit",
             "target_exits counts triggers; realized_targets counts whole-position gross returns of +30% or more "
             "before fees, including any residual shares liquidated at market",
+            "main_by_side separates long and short outcomes. A null rate means no observations in that direction. "
+            "Each direction must independently pass the combined out-of-sample gates for joint promotion",
             "bar archives still support entry studies, but cannot establish which bracket leg executes first",
             "dated Webull depth without a trade uses bid for long stops and ask for short stops, never a midpoint fill",
             "share-limit stresses model per-order rejections, not known historical limits; the 99,999-share stress "
             "uses 10x starting capital on the same recorded depth to exercise full-size requests",
             "shorts require dated borrow evidence or a matched sandbox short fill for that exact decision; "
-            "a submission alone never counts and simulated shorts cannot exceed confirmed filled shares",
+            "a submission alone never counts and simulated shorts cannot exceed shares confirmed by the quote time",
             "only observed decision polls are replayed; no end-of-day winner list or inferred depth; "
             "the best eligible affordable read is decided by the production monitor using simulated buying power",
             "missing held-price paths and positions still open at the data boundary are unresolved",
@@ -84,14 +96,18 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
                                  f"share-limit retries={base.get('share_limit_retries', 0)}; "
                                  f"same-session exits={base['on_time_exit_rate']:.0%}; "
                                  f"unresolved={','.join(blockers) or 'none'}; no parameters published")
+            for side, group in base.get("main_by_side", {}).items():
+                log("lab_execution", f"main {side} trades={group['trades']} target triggers={group['target_exits']} "
+                                     f"realized +30% gross={group['realized_targets']} stops={group['stop_exits']} "
+                                     f"net_pnl={group['net_pnl']:.2f}")
     except _BudgetExceeded:
         report["status"] = "time_budget_exceeded"
         log("lab_progress", "recorded replay budget reached; completed windows cached for the next run")
     report["work"] = pipeline.work
     research = read_json(root / "report.json", {})
     report["joint_research"] = {key: research[key] for key in
-                                ("status", "reason", "training_search", "progress", "significance", "shadow")
-                                if key in research}
+                                ("status", "reason", "training_search", "progress", "significance", "shadow", "directional_evidence")
+                                if key in research and research.get("fixed_fingerprint") == fingerprint}
     summary = (f"{BRACKET_RULES}: {report['status']}; fixed +30% / -10% broker bracket with closing-minute "
                "market exit, no peak-settings promotion")
     write_json(root / "strategy-lab.json", report)

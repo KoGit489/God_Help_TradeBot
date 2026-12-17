@@ -84,6 +84,27 @@ def _rating(strong_buy=0, buy=0, hold=0, sell=0, under_perform=0):
     }
 
 
+@pytest.mark.parametrize("ratings,share", [(_rating(hold=8), 0), (_rating(hold=2, sell=3, under_perform=1), 4/6)])
+def test_bearish_confirmation_distinguishes_holds_and_replays_sell_share(ratings, share):
+    from dataclasses import asdict
+    from god_help_tradebot.confirm import confirm_candidate_bearish
+    from god_help_tradebot.selection_policy import replay_confirmation
+
+    broker = _broker(_flow(500, 500), ratings)
+    def report(profile):
+        return confirm_candidate_bearish(broker, "TEST", include_news=False, include_patterns=False,
+                                         signal_profile=profile)
+    actual = report(0)
+    assert actual.analyst_sell_ratio == share
+    assert actual.passed == (share > .5)
+    record = asdict(actual)
+    assert replay_confirmation(record, "bearish", 1)["score"] == report(1).score
+    del record["analyst_sell_ratio"]
+    for profile in (0, 1):
+        with pytest.raises(ValueError, match="components"):
+            replay_confirmation(record, "bearish", profile)
+
+
 def test_capital_flow_scores_large_inflow() -> None:
     broker = _broker(_flow(600, 200), None)
     score, ratio, net = capital_flow_score(broker, "GOW")

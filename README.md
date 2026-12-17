@@ -4,24 +4,25 @@ Private workspace for a Webull trading bot; test and validate before live tradin
 
 ## Current status
 
-The sandbox strategy (`bracket-target-weakest-v1`) trades at most one ticker per day in the
+The sandbox strategy (`bracket-directional-v2`) trades at most one ticker per day in the
 **regular session** (holidays and early closes come from the exchange calendar).
 
-- **09:00 ET pre-open scan, main tier: long-only, behind a +30% reach gate.** Main buys the
-  strongest confirmed bullish read (news, patterns, analytics, order flow and more) whose
-  recent behavior says it can travel +30% today: the median high-low range of its last three
-  to five complete regular sessions must be at least **25%** of that session's 09:30 open, and
-  today's 04:00-09:30 premarket range at least **30%**, both from completed Webull five-minute
-  bars that ended by the decision (never the 09:30 bar or later). Missing or invalid evidence
-  never passes (`[reach_gate_policy]` at startup; `reach_gate` / `reach_evidence_wait` events).
-  In the December 16 VPS archive, 5 of 17 qualifying symbol-days reached +30% from the
-  open before falling 10%, compared with 50 of 2,316 in-band gainers overall. Nine of the
-  17 hit the stop first and three touched neither. These are in-sample price observations,
-  **not a forecast or a win rate for the bot**. The filter measures range, not direction.
-  Run `python -B scripts/audit_reach.py research/webull/bars` to repeat the check on the
-  current archive. It excludes the final bar, counts ties as stops and omits paths with
-  fewer than 60/77 of the expected bars. Gaps may hide earlier touches. The study includes
-  neither the full confirmation logic nor execution costs.
+- **The main scan starts at 09:00 ET and ranks longs and shorts together.** Bullish
+  momentum and pre-pop compete with bearish momentum and fades. Both directions require
+  the same evidence of movement. The median range over three to five prior regular sessions
+  must be at least **25%** of the open. Today's premarket range must be at least **30%**
+  of its low. Only completed Webull M5 bars through the decision, up to 09:30, count.
+  Invalid or missing evidence disqualifies the main pick.
+- **Historical price study.** In the December 16 archive, 5 of 17 qualifying gap-ups
+  hit +30% before a 10% stop (9 stops, 3 neither), versus 50 of 2,316 before the filter.
+  On gap-downs, 0 of 6 reached a 30% drop before a 10% rise (4 stops, 2 neither),
+  versus 16 of 2,206 before the filter. These small in-sample groups cannot establish
+  a reliable hit rate. Gap direction alone misses fades and reversals. The study omits
+  signal ranking, short availability, execution and costs.
+  Run `python -B scripts/audit_reach.py research/webull/bars` to compare both directions,
+  quarters and complete paths. Add `--supplemental research/webull/forward-bars` for newer
+  pages. A same-bar tie counts as a stop. The last candle overlaps the closing exit and
+  is excluded. Coverage below 60/77 of expected prints is excluded. Gaps can hide touches.
 - **Entries (both tiers): CORE MARKET orders from 09:30:00 to before 09:33:00 ET.** Entries use
   the account's available buying power in whole shares (never a ticker it cannot afford),
   with headroom for a market fill above the quote. No order is sent premarket.
@@ -44,9 +45,11 @@ The sandbox strategy (`bracket-target-weakest-v1`) trades at most one ticker per
   identical working orders; the leg-free fallback does not need to.
 - **Main exits: a broker-held bracket on every filled chunk.** As each main chunk fills, the
   bot places a CORE GTC **+30% take-profit LIMIT** and a **10% stop-loss STOP-MARKET** for
-  exactly that chunk's shares, priced from that chunk's average fill (130% and 90% of it,
-  rounded up to the tick) and never repriced, so Webull does the exiting. When the first leg
-  executes, the bot cancels every other working leg and sells any remaining shares at MARKET:
+  exactly that chunk's shares. Long SELL orders use 130% and 90% of average fill, rounded
+  up to the tick. Short BUY OCO orders use 70% and 110%, rounded down. Unverified short
+  holdings or shares already reserved for covers block a new pair. Orders keep their
+  original prices. The first fill starts cancellation of the other legs and the bot
+  closes any residual position at market after reconciliation. In either direction,
   one target or stop closes the whole position (`broker_target_fill` / `broker_stop_fill`).
   If Webull refuses the pair, that chunk degrades to a plain GTC stop-loss while the bot
   stops adding shares and watches that chunk's +30% target itself (`bracket_degraded`); an HTTP 429 rate-limit refusal is
@@ -85,11 +88,13 @@ The sandbox strategy (`bracket-target-weakest-v1`) trades at most one ticker per
   after 2% market-order headroom. It tries the best eligible affordable pick rather than
   the cheapest ticker; it never dips below $1 to force a trade. A market fill can slip
   outside the quoted band. The price band never blocks protective exits.
-- **Main targets continuing gainers, not just large overnight gaps.** Unusual volume,
-  position in the day's range and existing confirmation still matter. A momentum long
-  above the usual gain ceiling (default +20%) can qualify if it is above its observed
-  open and in the upper quarter of its range. This continuation gets a bounded +0.05
-  ranking preference. Pre-pop, fade, bearish momentum and inverse fallback remain.
+- **Main checks direction and volume.** Momentum beyond the usual 20% limit must
+  continue from the observed open in the top quarter of the range for a long, or the
+  bottom quarter for a short. Both receive the same 0.05 continuation preference.
+  The bot skips reads moving against the observed open and rechecks for reversals
+  on the execution book. Fades need elevated relative volume. Confirmation requires
+  a score above neutral and the configured signal quorum. Only explicit bearish
+  analyst recommendations count toward the sell share. Holds stay in the denominator.
   **Both tiers have no hard bid-ask spread ceiling.** Reviews cannot restore one.
   The spread component still rewards tighter books but saturates at 5% of midpoint;
   it does not distinguish all wider books or guarantee cheap execution. Inverse fallback
@@ -109,7 +114,7 @@ The sandbox strategy (`bracket-target-weakest-v1`) trades at most one ticker per
   archived by the deploy script, not deleted. Startup logs `[bracket_exit_ready]` and
   `[reach_gate_policy]`; each bracket is logged as `protective_bracket_submitted` and the
   executing leg as `broker_target_fill` / `broker_stop_fill`.
-- **Review epoch (`bracket-target-weakest-v1`).** Actual fills stay in the ledger and previous
+- **Review epoch (`bracket-directional-v2`).** Actual fills stay in the ledger and previous
   reviews are archived in the state file, but win-rate, mover-list and Top-3 batches, adaptive
   levels and execution refinements restart: trailing-stop results are not evidence for the
   bracket policy.
@@ -135,10 +140,9 @@ The sandbox strategy (`bracket-target-weakest-v1`) trades at most one ticker per
   target), a modeled 4,999-share order cap and thin entry books.
   One stress uses 10 times the simulated starting capital and a 99,999-share cap on the
   same observed depth so that large orders can actually encounter the sizing rule.
-  These are simulations, not actual fills. The Lab never publishes parameters: the +30%
-  target, the 10% stop, the reach gate and the closing-minute exit are fixed. Results are
-  cached and re-used; a Lab report from the trailing policy is archived as
-  `research/reports/strategy-lab-before-brackets.json`. It includes all three logger scores
+  The Lab reports simulated results and never publishes parameters. The 30% target,
+  the 10% stop, the range thresholds and closing-minute exit are fixed. Prior lab
+  reports are archived on a policy change. The report includes all three logger scores
   and the joint experiment's status, training search, significance and shadow progress.
   The replay may settle an outstanding market exit using fresh unused depth on the last
   observed book. Stale or insufficient depth can leave it unresolved. A target trigger
@@ -170,9 +174,15 @@ The sandbox strategy (`bracket-target-weakest-v1`) trades at most one ticker per
   at least five observations per logger, at least 80% hits overall and 4/5 in every complete
   five-trade batch, with no loss of main-trade coverage or logger hit rates against baseline.
   Each contiguous period expands until it includes at least five baseline main trades.
-  The prospective shadow requires five main trades on both sides and expires after 60
-  days of recordings. Every period must preserve target trigger and realized +30% rates
+  The prospective shadow requires five main trades per strategy and expires after
+  60 recorded days. Each period must preserve trigger and realized +30% rates
   and exit on time. Training and shadow each need a realized +30% main trade.
+  Across the three validation periods, holdout and prospective shadow, each direction
+  needs at least five main trades in at least two periods for both strategies.
+  Each candidate direction needs positive modeled net profit, a realized +30% trade
+  and no regression in trade count or either target rate. The shadow stops at the
+  first sufficient sample. Poor outcomes cannot extend it. See `main_by_side` and
+  `directional_evidence` in the reports. An absent side has null rates.
   Win-rate includes both tiers; mover and Top-3 grade main only, using the live start-price grader.
   Missing final boards, starting review state, confirmation inputs or historical short-borrow
   decisions veto promotion; unknown borrow is not treated as a rejection that authorizes a different pick.

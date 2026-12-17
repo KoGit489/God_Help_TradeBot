@@ -565,7 +565,7 @@ def test_daily_startup_announces_the_regular_session_policy_and_opens_the_review
             "from 09:30 ET; cutoff 09:33, extended to 09:35 only after an entry share-limit rejection "
             "(holidays and early closes come from the exchange calendar)") in caplog.text
     assert "[entry_chunk_policy] initial_cap=199999; definite share-limit reductions=6;" in caplog.text
-    assert ("main = strongest LONG read that can reach +30% (prior-session median range >= 25% and premarket range "
+    assert ("main = highest ranked confirmed LONG or SHORT with 30% range evidence (prior-session median range >= 25% and premarket range "
             ">= 30%), full available buying power; fallback = absolute weakest read (bullish or bearish) traded "
             "inverse 0 minutes after the open when main found nothing") in caplog.text
     assert ("MAIN holds a broker CORE GTC +30% take-profit and 10% stop-loss on every filled chunk; FALLBACK has no "
@@ -573,13 +573,13 @@ def test_daily_startup_announces_the_regular_session_policy_and_opens_the_review
     assert "[fallback_policy] enabled=True inverse=True starts=0m after the open; no stop and no target; closing-minute market exit;" in caplog.text
     # deploy-vps.sh refuses a deploy whose startup log lacks this exact ending.
     assert "scan_until=eligible_pick_or_cutoff; market_only=True; pages_per_poll=3; stop_chunks=distinct" in caplog.text
-    assert "[daily_reviews_ready] strategy=bracket-target-weakest-v1 " in caplog.text and "historical_carried=0" in caplog.text
+    assert "[daily_reviews_ready] strategy=bracket-directional-v2 " in caplog.text and "historical_carried=0" in caplog.text
     assert "[entry_universe] $1-$20 inclusive; spread cap=disabled (both tiers)" in caplog.text
     assert "floors volume>=50000 spread cap=disabled" in caplog.text
     assert "paused=False" in caplog.text and "[selection_signal_policy] rules=matched-m5-volume-market-strength-v1 " in caplog.text  # also deploy gates
     assert ("[reach_gate_policy] rules=prior-rth-median-range-premarket-range-v1; main needs prior-session median "
             "range >= 25% and premarket range >= 30% from completed M5 bars; missing evidence never passes; "
-            "long-only main tier; the fallback is not gated") in caplog.text
+            "two-sided main tier; the fallback is not gated") in caplog.text
     assert ("[bracket_exit_ready] broker-bracket-30-target-10-stop-weakest-fallback-v1; main: CORE GTC +30% "
             "take-profit limit and 10% stop-loss per filled chunk, priced from that chunk's fill and never repriced") in caplog.text
     assert "a refused pair degrades to a plain GTC stop-loss plus the software take-profit; fallback: no stop and no target" in caplog.text

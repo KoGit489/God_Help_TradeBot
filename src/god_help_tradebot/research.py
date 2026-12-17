@@ -16,6 +16,7 @@ from typing import Any, Callable
 from .backtest import ExecutionStress, _snapshot_from, load_timeline, merge_observations, research_strategy, run_research_backtest
 from .config import LAB_BOUNDS, LAB_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .execution_evidence import ENTRY_CHAIN_SECONDS, entry_book_symbols, entry_report_known, observed_borrow, observed_quote
+from .logger_evidence import MAIN_SIDES, main_by_side
 from .risk import MAX_SHARE_REDUCTIONS, OPENING_CHUNK_LIMIT
 from .schedule import EASTERN, ENTRY_WINDOW_DESCRIPTION, opening_entry, order_window_open
 from .screen import reach_ready
@@ -33,8 +34,9 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "joint-selection-execution-v28"
+EXECUTION_RULES = "joint-selection-execution-v29"
 MIN_MAIN_TRADES = 5  # one complete main logger batch per evaluation period
+MIN_SIDE_PERIODS = 2  # across the three walk-forward periods, holdout and prospective shadow
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
                    "rejected_stress", "rejected_shadow", "promotion_unapplied")
 # Every promotion must survive each scenario, including thin books while entries are open.
@@ -50,12 +52,15 @@ STRESS_SCENARIOS = (
     ExecutionStress(share_limit=99_999, capital_multiplier=10),
     ExecutionStress(entry_spread_multiplier=3, entry_partial_fraction=0.25, slippage_bps=10),
 )
-POLICY = {"version": 5, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
+POLICY = {"version": 6, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
           "minimum_trades": MINIMUMS, "requires_positive_net_pnl": True, "no_worse_drawdown": True,
           "execution_only": False, "requires_flat_promotion": True,
           "signal_bounds": {key: list(value) for key, value in SIGNAL_BOUNDS.items()},
           "signal_rules": SELECTION_POLICY_RULES, "logger_target": {"wins": 4, "batch": 5, "all_three": True},
           "bracket": {"min_main_trades": MIN_MAIN_TRADES, "no_target_rate_regression": True,
+                      "out_of_sample_per_side": {"min_main_trades": MIN_MAIN_TRADES, "min_periods": MIN_SIDE_PERIODS,
+                                                 "positive_net": True, "realized_30pct": True,
+                                                 "no_target_rate_or_sample_regression": True},
                       "require_realized_30pct_in_training_and_shadow": True, "require_same_session_exit": True},
           "recorded": {"minimum_trades": RECORDED_MINIMUMS, **RECORDED_GATES, "folds": 3, "borrow_required_for_shorts": True}}
 
@@ -143,7 +148,8 @@ def entry_policy(config: BotConfig) -> dict[str, Any]:
             "initial_chunk_limit": OPENING_CHUNK_LIMIT if config.timed_trailing_mode else None,
             "share_limit_reductions": MAX_SHARE_REDUCTIONS if config.timed_trailing_mode else 0,
             "main_reach_gate": {"rules": REACH_RULES, "min_prior_session_range": REACH_MIN_PRIOR_RANGE,
-                                "min_premarket_range": REACH_MIN_PREMARKET_RANGE, "main_sides": "long"}
+                                "min_premarket_range": REACH_MIN_PREMARKET_RANGE,
+                                "main_sides": list(MAIN_SIDES) if config.allow_shorts else ["long"]}
             if config.timed_trailing_mode else None,
             "spread_cap_enabled": config.spread_cap_enabled,
             "max_spread_percent": config.max_spread_percent if config.spread_cap_enabled else None,
@@ -164,7 +170,7 @@ def fixed_fingerprint(config: BotConfig) -> str:
         fixed["bracket_rules"] = BRACKET_RULES
         fixed["reach_rules"] = REACH_RULES
         from .screen import REACH_MIN_PREMARKET_RANGE, REACH_MIN_PRIOR_RANGE
-        fixed["reach_gate"] = [REACH_MIN_PRIOR_RANGE, REACH_MIN_PREMARKET_RANGE, "long-only main tier"]
+        fixed["reach_gate"] = [REACH_MIN_PRIOR_RANGE, REACH_MIN_PREMARKET_RANGE, *MAIN_SIDES]
         fixed["strategy_epoch"] = STRATEGY_EPOCH
         fixed["mover_rank_rules"] = MOVER_RANK_RULES
     return hashlib.sha256(json.dumps(fixed, sort_keys=True).encode()).hexdigest()
@@ -252,7 +258,7 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
                       else {"status": "not_requested"})
     augmented = archive.overlay_steps(steps, feature_file, overlay_actions=False)
     from .selection_signals import SelectionArchive
-    selection_archive = SelectionArchive(webull / "bars")
+    selection_archive = SelectionArchive(webull / "bars", supplemental=webull / "forward-bars")
     augmented += selection_archive.overlay(steps)
     if not steps:
         reasons.append("no historical timeline")
@@ -340,6 +346,8 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
                         or type(report.get("score")) not in (int, float) or not math.isfinite(report["score"])):
                     reasons.append("invalid historical confirmation")
                 for group, field in fields.items():
+                    if group == "analysts" and direction == "bearish":
+                        field = "analyst_sell_ratio"
                     value = report.get(field)
                     signal_counts[group] += int(entry_window and symbol in candidates and type(value) in (int, float)
                                                 and math.isfinite(value) and (field != "news_article_count" or value > 0))
@@ -373,12 +381,39 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
             "fingerprint": fingerprint.hexdigest()}, steps
 
 
+def _verified_sides(result: dict[str, Any]) -> bool:
+    """Reconcile each main outcome to a single same-session trade and rebuild the directional totals."""
+    try:
+        rows = result["logger_evidence"]["rows"]
+        days = [row["day"] for row in rows]
+        if (len(days) != len(set(days))
+                or set(days) != {day for day, info in result["by_day"].items() if info["trades"]}):
+            return False
+        for row in rows:
+            day = result["by_day"][row["day"]]
+            if day["trades"] != 1:
+                return False
+            if row["main"] and (row["direction"] not in MAIN_SIDES
+                    or any(type(row[key]) is not bool for key in ("target", "realized_target", "stopped"))
+                    or (row["target"] and row["stopped"]) or (row["realized_target"] and not row["win"])
+                    or type(row["net_pnl"]) not in (int, float) or not math.isfinite(row["net_pnl"])
+                    or row["net_pnl"] != day["net_pnl"]):
+                return False
+        sides = main_by_side(rows)
+        return (sides == result["main_by_side"]
+                and sum(group["trades"] for group in sides.values()) == result["main_trades"]
+                and all(sum(group[key] for group in sides.values()) == result[key]
+                        for key in ("target_exits", "realized_targets", "stop_exits")))
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        return False
+
+
 def target_comparison(baseline: dict[str, Any], candidate: dict[str, Any], *, improvement: bool) -> bool:
     """Both the rate of target triggers and the rate of whole-trade +30% gross returns must hold up."""
     for result in (baseline, candidate):
         main = result.get("main_trades")
         if (type(main) is not int or main < MIN_MAIN_TRADES or main != result["logger_evidence"]["metrics"]["list"]["samples"]
-                or result.get("on_time_exit_rate") != 1 or result.get("missed_exit_windows")):
+                or result.get("on_time_exit_rate") != 1 or result.get("missed_exit_windows") or not _verified_sides(result)):
             return False
         for count, rate in (("target_exits", "target_rate"), ("realized_targets", "realized_target_rate")):
             hits = result.get(count)
@@ -855,6 +890,8 @@ def valid_promotion(promotion: Any) -> bool:
         if "recorded" in (audit.get("tier"), audit.get("coverage_mode")) or audit.get("source") == "bot-recorder":
             from .recorded_research import valid_recorded_promotion
             return valid_recorded_promotion(promotion)
+        if "selection_profile" in promotion["parameters"] or "selection_profile" in promotion["previous"]:
+            return False  # joint promotions need recorded labels, paired shadow and directional evidence
         minimum_days = 90 if audit.get("coverage_mode") == "maximum_available" else 1000
         if audit["ready"] is not True or audit["trading_days"] < minimum_days or audit.get("coverage_sufficient", minimum_days == 1000) is not True:
             return False
@@ -1239,12 +1276,13 @@ def main() -> None:
                     "recorded": {**{key: recorded.get(key) for key in (
                         "completed_days", "eligible_days", "required_eligible_days", "verified_days", "baseline_trades",
                         "trades_per_day", "pending_compaction", "directions", "unverifiable_window", "entry_evidence",
-                        "baseline_main_trades", "reach_evidence")},
+                        "baseline_main_trades", "baseline_main_by_side", "reach_evidence")},
                                  "unverifiable_days": len(recorded.get("unverifiable_days") or {})} if recorded else None,
                     "history_bundle": report.get("history_bundle"),
                     "feature_export": audit.get("feature_export"), "audit_reasons": audit.get("reasons"),
                     "trading_days": audit.get("trading_days", recorded.get("completed_days")),
                     "training_search": report.get("training_search"),
+                    "directional_evidence": report.get("directional_evidence"),
                     "shadow_reason": report.get("shadow", {}).get("reason"), "companion_errors": companion_errors,
                 }, allow_nan=False))
             else:

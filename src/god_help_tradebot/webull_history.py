@@ -13,6 +13,7 @@ from .broker import US_STOCK_CATEGORY, is_rate_limit_error
 from .orderflow import market_time
 from .patterns import bars_from_response
 from .research import read_json, write_json
+from .schedule import EASTERN, get_trading_session, trading_period_day
 from .screen import explosive_score
 from .selection_signals import BENCHMARKS, history_priorities, m5_bars
 
@@ -24,6 +25,8 @@ BASE_BAR_HEADROOM = 8 * 1024 * 1024  # do not give the last shared pages to M1
 MAX_RETRIES = 4
 SEED_RANKED = 20
 SEED_RECENT_TRADES = 20
+FORWARD_BAR_BUDGET = 128 * 1024 * 1024
+FORWARD_KEEP_DAYS = 45
 _TICKER_CHARACTERS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
 
 
@@ -166,7 +169,10 @@ class WebullHistoryCollector:
             self.report(state, now)
             return {"status": "storage_budget_reached", "symbol": item["symbol"]}
         try:
-            options = {"end_time": end_time}
+            # With real_time_required=False Webull rounds the M5 request down and
+            # omits the candle starting at that boundary. Send the exact boundary
+            # while retaining the inclusive millisecond cursor for local filtering.
+            options = {"end_time": end_time + int(item["timespan"] == "M5" and end_time % 300_000 == 299_999)}
             if item["timespan"] == "M1":
                 options.update(trading_sessions=["RTH"])
             elif item["timespan"] != "D":
@@ -227,7 +233,8 @@ class WebullHistoryCollector:
         except (KeyError, TypeError, ValueError):
             return timedelta.max
 
-    def _accept_page(self, key: str, item: dict[str, Any], payload: Any, end_time: int, now: datetime, remaining: int) -> None:
+    def _accept_page(self, key: str, item: dict[str, Any], payload: Any, end_time: int, now: datetime, remaining: int,
+                     *, forward: bool = False) -> None:
         target_status = "five_year_target_reached" if item["timespan"] == "D" else "retention_limit_reached"
         if item["timespan"] == "M1":
             # This is a single-symbol request. Do not relabel another series, silently
@@ -274,6 +281,7 @@ class WebullHistoryCollector:
         for bar in bars:
             timestamp = market_time(bar.time)
             if (timestamp is None or (item["timespan"] == "M1" and (timestamp.second or timestamp.microsecond))
+                    or (forward and (timestamp.minute % 5 or timestamp.second or timestamp.microsecond))
                     or any(not math.isfinite(value) or value <= 0 for value in (bar.open, bar.high, bar.low, bar.close))
                     or not math.isfinite(bar.volume) or bar.volume < 0
                     or not bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high):
@@ -310,7 +318,7 @@ class WebullHistoryCollector:
                 drawdown = max(drawdown, (close - future_low) / close * 100)
             future_low = min(future_low, close) if future_low is not None else close
             bar_range = max(bar_range, (bar["high"] - bar["low"]) / close * 100)
-        directory = self.root / "bars" / key
+        directory = self.root / ("forward-bars" if forward else "bars") / key
         path = directory / f"{end_time}.json"
         existed = path.exists()
         payload = {"source": "Webull OpenAPI", "retrieved_at": now.isoformat(), "end_time": end_time, "bars": page,
@@ -318,12 +326,16 @@ class WebullHistoryCollector:
                    "has_historical_bid_ask": False, "has_historical_orderflow": False}
         if item["timespan"] == "M1":
             payload.update(symbol=item["symbol"], timespan="M1", trading_sessions=["RTH"])
+        if forward:
+            if directory.parent.is_symlink() or directory.is_symlink() or path.is_symlink():
+                raise ValueError("invalid forward archive destination")
+            payload.update(symbol=item["symbol"], timespan="M5", trading_sessions=["PRE", "RTH"])
         page_size = len(json.dumps(payload, separators=(",", ":"), allow_nan=False).encode()) + len(os.linesep)
         if page_size > remaining + (path.stat().st_size if existed else 0):
             item.update(status="storage_budget_reached", reason="Entire real page would exceed the raw-bar budget")
             return
         write_json(path, payload, compact=True)
-        if not existed:
+        if not existed or forward:
             item["pages"] += 1
             item["bars"] += len(page)
         item["oldest"] = page[0]["time"]
@@ -367,6 +379,8 @@ class WebullHistoryResearch:
         self.daily = WebullHistoryCollector(root, get_bars, timespan="D")
         self.m1 = WebullHistoryCollector(root, get_bars, timespan="M1")
         self.seeded_at: datetime | None = None
+        self.forward_state = self.minute.root / "forward.json"
+        self._remembered: tuple[Any, ...] | None = None
         self.input_collector = None
         if data_client is not None:
             from .historical_inputs import WebullInputCollector
@@ -386,13 +400,106 @@ class WebullHistoryResearch:
         ranked.sort()
         priority = []
         if config.timed_trailing_mode:
-            main, weak = history_priorities(loop._discovery_cache, config)
-            priority = main[:3] + weak[:3]
+            longs, shorts, weak = history_priorities(loop._discovery_cache, config)
+            for i in range(SEED_RANKED):
+                priority.extend(longs[i:i+1] + shorts[i:i+1])
+                if i < 3:
+                    priority.extend(weak[i:i+1])
         symbols = list(dict.fromkeys(priority + [symbol for _, symbol in ranked]))[:SEED_RANKED]
         if loop.performance_store is not None:
             symbols += [trade["symbol"] for trade in loop.performance_store.data["trades"][-SEED_RECENT_TRADES:]]
         # Only plain tickers go on to any collector; an odd symbol is dropped, never an error.
         return list(dict.fromkeys(ticker for ticker in map(normalize_symbol, symbols) if ticker))
+
+    def _remember_roster(self, loop: Any, now: datetime) -> None:
+        """Checkpoint the latest pre-open shortlist locally. Market data calls are deferred until after close."""
+        window = getattr(loop, "_discovery_window", None)
+        if not window or window[0] != now.date() or not loop._discovery_cache:
+            return
+        scan = (window, getattr(loop, "_discovery_at", None))
+        if scan == self._remembered:
+            return
+        session = get_trading_session(now.date())
+        if session is None or not session.market_open - timedelta(minutes=loop.config.scan_lead_minutes) <= now < session.market_open:
+            return
+        symbols = self.research_symbols(loop)
+        write_json(self.forward_state, {"day": now.date().isoformat(), "observed_at": now.isoformat(),
+                                        "shortlist": symbols[:SEED_RANKED]})
+        self._remembered = scan
+
+    def _forward_space(self, close: datetime) -> int:
+        """Bound only this collector's rolling pages. Never evict the historical archive."""
+        directory = self.minute.root / "forward-bars"
+        if directory.is_symlink():
+            raise ValueError("invalid forward archive directory")
+        cutoff = int((close - timedelta(days=FORWARD_KEEP_DAYS)).timestamp() * 1000)
+        pages = sorted((int(p.stem), p) for p in directory.glob("*-M5/*.json")
+                       if len(p.stem) == 13 and p.stem.isascii() and p.stem.isdigit()
+                       and p.is_file() and not p.is_symlink() and not p.parent.is_symlink())
+        available = FORWARD_BAR_BUDGET - sum(p.stat().st_size for _, p in pages)
+        for stamp, path in pages:
+            if stamp >= cutoff and available >= 512 * 1024:
+                break
+            available += path.stat().st_size
+            path.unlink()
+            if not any(path.parent.iterdir()):
+                path.parent.rmdir()
+        return available
+
+    def _forward_tick(self, loop: Any, now: datetime, shared: dict[str, Any]) -> dict[str, Any] | None:
+        """Fetch one current, unadjusted M5 page per selected symbol after the regular session.
+
+        The legacy cursor only travels backwards and its archive may be full. This separate queue
+        shares the same request cooldown and takes no slots from opening execution.
+        """
+        day = trading_period_day(now)
+        session = get_trading_session(day)
+        if session is None or now < session.market_close + timedelta(minutes=20):
+            return None
+        state = read_json(self.forward_state, {})
+        if state.get("day") != day.isoformat():
+            state = {"day": day.isoformat(), "shortlist": []}
+        if "symbols" not in state:
+            # The saved roster survives a midday service restart. Include the actual fill
+            # first, even if a later opening scan changed the premarket selection.
+            trades = loop.performance_store.data["trades"] if loop.performance_store is not None else []
+            traded = [t["symbol"] for t in trades[-SEED_RECENT_TRADES:]
+                      if (opened := market_time(t.get("opened_at"))) is not None and opened.date() == day]
+            window = getattr(loop, "_discovery_window", None)
+            last = self.research_symbols(loop) if window and window[0] == day else []
+            earlier = state["shortlist"]
+            symbols = traded + earlier[:9] + last[:9] + earlier[9:] + last[9:]
+            state["symbols"] = list(dict.fromkeys(s for s in map(normalize_symbol, symbols) if s))[:SEED_RANKED]
+            state["outcomes"] = {}
+            state["promotion_eligible"] = False
+            write_json(self.forward_state, state)
+        symbol = next((s for s in state["symbols"] if s not in state["outcomes"]), None)
+        if not symbol:
+            return None
+        if normalize_symbol(symbol) != symbol:
+            raise ValueError("invalid forward collector ticker")
+        end_time = int(session.market_close.timestamp() * 1000) - 1
+        item = {"symbol": symbol, "timespan": "M5", "pages": 0, "bars": 0,
+                "start_time": int((session.market_close - timedelta(days=21)).timestamp() * 1000)}
+        shared["next_attempt"] = (now + timedelta(minutes=1)).isoformat()
+        write_json(self.minute.state_path, shared)
+        try:
+            response = self.minute.get_bars([symbol], "US_ETF" if symbol in BENCHMARKS else US_STOCK_CATEGORY,
+                                            "M5", count=1200, real_time_required=False,
+                                            trading_sessions=["PRE", "RTH"], end_time=end_time + 1)
+            if response.status_code != 200:
+                raise RuntimeError(f"HTTP Status: {response.status_code}")
+            self.minute._accept_page(f"{symbol}-M5", item, response.json(), end_time, now,
+                                     self._forward_space(session.market_close), forward=True)
+            if item["bars"]:
+                item["status"] = ("recorded" if market_time(item["newest"]).date() == day else "older_bars_only")
+        except Exception as error:
+            item.update(status="rate_limited" if is_rate_limit_error(error) else "unavailable", reason=type(error).__name__)
+            shared["next_attempt"] = (now + timedelta(minutes=5)).isoformat()
+            write_json(self.minute.state_path, shared)
+        state["outcomes"][symbol] = {k: item[k] for k in ("status", "bars", "oldest", "newest", "reason") if k in item}
+        write_json(self.forward_state, state)
+        return {"source": "forward-bars", "symbol": symbol, "day": state["day"], **state["outcomes"][symbol]}
 
     def tick(self, loop: Any) -> dict[str, Any]:
         if loop.exit_plans or loop._pending_limit or loop._pending_exits or loop._rate_limit_backoff_active or loop._consecutive_errors:
@@ -400,6 +507,8 @@ class WebullHistoryResearch:
         if loop.performance_store is not None and any(loop.performance_store.data[key] for key in ("paused", "active", "orders")):
             return {"status": "deferred_for_reconciliation"}
         now = loop._now()
+        if loop.config.timed_trailing_mode:
+            self._remember_roster(loop, now.astimezone(EASTERN))
         if self.seeded_at is None or now - self.seeded_at >= timedelta(minutes=5):
             symbols = self.research_symbols(loop)
             self.minute.seed(list(BENCHMARKS), now, strict=False)
@@ -431,6 +540,10 @@ class WebullHistoryResearch:
             shared["next_attempt"] = (now + timedelta(minutes=1)).isoformat()
             write_json(self.minute.state_path, shared)
             return self.input_collector.tick(now)
+        if loop.config.timed_trailing_mode:
+            result = self._forward_tick(loop, now.astimezone(EASTERN), shared)
+            if result is not None:
+                return result
         write_json(self.minute.state_path, shared)
         return self.minute.tick(now)
 

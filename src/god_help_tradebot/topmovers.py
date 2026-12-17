@@ -507,7 +507,7 @@ def apply_mover_levels(items: list[Any], rank_of: Callable[[Any], int | None],
 
 # --- Research backtest: which persistent levels best capture final top-3 movers ---
 
-STUDY_VERSION = 10
+STUDY_VERSION = 11
 STUDY_MIN_DAYS = 10
 STUDY_MIN_COVERAGE = 0.5
 STUDY_MAX_DAYS = 60
@@ -523,6 +523,10 @@ def _study_roster(snapshots: list[Any], config: Any, shorts: bool) -> list[Any]:
     from .screen import (
         ProfiledCandidate, screen_candidates, screen_fade_candidates, screen_loser_candidates, screen_prepop_candidates,
     )
+
+    if config.timed_trailing_mode:
+        from .screen import rank_opening_profiles
+        return rank_opening_profiles(snapshots, config, allow_shorts=shorts)
 
     combined = [ProfiledCandidate(candidate, "momentum") for candidate in screen_candidates(snapshots, config)]
     combined += [ProfiledCandidate(candidate, "prepop") for candidate in screen_prepop_candidates(snapshots, config)]

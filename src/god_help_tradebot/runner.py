@@ -340,7 +340,7 @@ def run_bot(
             config.scan_lead_minutes, "MARKET" if config.timed_trailing_mode else "LIMIT",
             ENTRY_WINDOW_DESCRIPTION if config.timed_trailing_mode else
             "run from the open until the closing minute",
-            f"main = strongest LONG read that can reach +30% (prior-session median range >= {REACH_MIN_PRIOR_RANGE:g}% "
+            f"main = highest ranked confirmed LONG or SHORT with 30% range evidence (prior-session median range >= {REACH_MIN_PRIOR_RANGE:g}% "
             f"and premarket range >= {REACH_MIN_PREMARKET_RANGE:g}%), full available buying power; fallback = absolute "
             f"weakest read (bullish or bearish) traded inverse {config.fallback_after_minutes} minutes after the open "
             "when main found nothing"
@@ -359,7 +359,7 @@ def run_bot(
                     "bounded ranking only; missing data is reported; no exit authority", SELECTION_RULES)
         if config.timed_trailing_mode:
             logger.info("[reach_gate_policy] rules=%s; main needs prior-session median range >= %g%% and premarket "
-                        "range >= %g%% from completed M5 bars; missing evidence never passes; long-only main tier; "
+                        "range >= %g%% from completed M5 bars; missing evidence never passes; two-sided main tier; "
                         "the fallback is not gated", REACH_RULES, REACH_MIN_PRIOR_RANGE, REACH_MIN_PREMARKET_RANGE)
             from .risk import MAX_SHARE_REDUCTIONS, OPENING_CHUNK_LIMIT
             logger.info("[entry_chunk_policy] initial_cap=%s; definite share-limit reductions=%s; "

@@ -212,7 +212,7 @@ class SessionRecorder:
         }
 
     def record_confirmation(self, when: datetime, symbol: str, direction: str, report: Any) -> None:
-        fields = ("score", "passed", "signals_present", "large_flow_ratio", "analyst_buy_ratio", "net_capital_flow",
+        fields = ("score", "passed", "signals_present", "large_flow_ratio", "analyst_buy_ratio", "analyst_sell_ratio", "net_capital_flow",
                   "news_score", "news_article_count", "pattern_score", "pattern_name", "orderflow_score",
                   "market_score", "market_article_count", "market_tape", "threshold", "base_threshold", "signal_profile")
         observed = {name: getattr(report, name) for name in fields if hasattr(report, name)}

@@ -19,8 +19,7 @@ from .config import BotConfig
 from .orderflow import market_time
 from .patterns import Bar, bars_from_response
 from .schedule import EASTERN, get_trading_session
-from .screen import (MarketSnapshot, explosive_score, fallback_read_score, reach_ready, screen_candidates,
-                     screen_prepop_candidates)
+from .screen import MarketSnapshot, explosive_score, fallback_read_score, rank_opening_profiles, reach_ready
 
 SELECTION_RULES = "matched-m5-volume-market-strength-v1"
 REACH_RULES = "prior-rth-median-range-premarket-range-v1"
@@ -278,16 +277,17 @@ def without_reach(snapshot: MarketSnapshot) -> MarketSnapshot:
     return replace(snapshot, **NO_REACH)
 
 
-def history_priorities(snapshots: list[MarketSnapshot], config: BotConfig) -> tuple[list[str], list[str]]:
-    """Rank the two research cohorts before the budgeted live quote and confirmation checks."""
-    # Bearish momentum cannot qualify for main. Keep potential longs without
-    # reach data in the queue so we can measure them in the first place.
-    longs = screen_prepop_candidates(snapshots, config) + screen_candidates(snapshots, config)
-    longs.sort(key=lambda candidate: (not reach_ready(candidate.snapshot), -candidate.score))
+def history_priorities(snapshots: list[MarketSnapshot], config: BotConfig) -> tuple[list[str], list[str], list[str]]:
+    """Prioritize qualified longs and shorts, then unmeasured profiles and the weakest read."""
+    profiles = rank_opening_profiles(snapshots, config, require_reach=False)
+    profiles.sort(key=lambda item: not reach_ready(item.candidate.snapshot))
+    longs, shorts = {}, {}
+    for item in profiles:
+        side = shorts if item.profile in ("fade", "loser") else longs
+        side.setdefault(item.candidate.snapshot.symbol, None)
     weak = sorted((score, s.symbol) for s in snapshots
                   if (score := fallback_read_score(s, config)) is not None)
-    return (list(dict.fromkeys(item.snapshot.symbol for item in longs)),
-            list(dict.fromkeys(symbol for _, symbol in weak)))
+    return list(longs), list(shorts), list(dict.fromkeys(symbol for _, symbol in weak))
 
 
 class LiveSelectionSignals:
@@ -317,11 +317,18 @@ class LiveSelectionSignals:
         offset = self.offset % len(symbols)
         preferred = symbols[:2]
         if config is not None and config.timed_trailing_mode:
-            main, weak = history_priorities(snapshots, config)
-            preferred = main[:1] + weak[:1]
-            preferred.extend(symbol for symbol in main if symbol not in self.reach)
-            preferred.extend(main)
-            preferred.extend(weak)
+            longs, shorts, weak = history_priorities(snapshots, config)
+            # A cached leader should not cost its entire side the next scan.
+            # Refresh the strongest profiles first at each new cutoff. Then
+            # measure unseen names so coverage grows beyond repeated leaders.
+            preferred = []
+            for cohort in (longs, shorts, weak):
+                due = [s for s in cohort if s not in self.cache or self.cache[s][0] != cutoff]
+                if due:
+                    preferred.append(next((s for s in due if s not in self.reach), due[0])
+                                     if due[0] != cohort[0] else due[0])
+            preferred.extend(s for s in longs + shorts if s not in self.reach)
+            preferred.extend(longs + shorts + weak)
         else:
             preferred.extend(s.symbol for s in reversed(ordered) if s.symbol not in self.reach)
         selected: list[str] = []
@@ -339,6 +346,8 @@ class LiveSelectionSignals:
             self.cache[symbol] = (cutoff, [])
             self.cache.move_to_end(symbol)
             try:
+                # This real-time request can include the bar starting at end_time.
+                # Historical requests use a different boundary. _rows also filters locally.
                 response = broker.session.data_client.market_data.get_batch_history_bar(
                     [symbol], "US_ETF" if symbol in BENCHMARKS else US_STOCK_CATEGORY, "M5",
                     count=1200, real_time_required=True,
@@ -378,8 +387,9 @@ class LiveSelectionSignals:
 class SelectionArchive:
     """Small LRU over unadjusted M5 archives, never substituting daily/M1 bars."""
 
-    def __init__(self, root: Path, check: Callable[[], None] | None = None) -> None:
+    def __init__(self, root: Path, check: Callable[[], None] | None = None, *, supplemental: Path | None = None) -> None:
         self.root = root
+        self.supplemental = supplemental
         self.check = check
         self.cache: OrderedDict[str, tuple[array[float], array[float]]] = OrderedDict()
         self.cache_bytes = 0
@@ -392,8 +402,11 @@ class SelectionArchive:
         if self.check is not None:
             self.check()
         if symbol not in self.cache:
-            records: list[tuple[float, ...]] = []
-            for path in sorted((self.root / f"{symbol}-M5").glob("*.json")):
+            unique: dict[float, tuple[float, ...]] = {}
+            conflicts: set[float] = set()
+            paths = [path for base in (self.root, self.supplemental) if base is not None
+                     for path in (base / f"{symbol}-M5").glob("*.json")]
+            for path in sorted(paths):
                 if self.check is not None:
                     self.check()
                 if path.stat().st_size > 2 * 1024 * 1024:
@@ -406,12 +419,14 @@ class SelectionArchive:
                     stamp = market_time(row.get("time"))
                     if (stamp is not None and row.get("symbol", symbol) == symbol
                             and row.get("timespan", "M5") == "M5"):
-                        records.append((stamp.timestamp(), *(float(row[n]) for n in ("open", "high", "low", "close", "volume"))))
-                if len(records) > 100_000:
+                        instant = stamp.timestamp()
+                        record = tuple(float(row[n]) for n in ("open", "high", "low", "close", "volume"))
+                        if unique.setdefault(instant, record) != record:
+                            conflicts.add(instant)
+                if len(unique) > 100_000:
                     raise ValueError("selection archive exceeds 100000 rows per symbol")
-            records.sort()
-            times = array("d", (r[0] for r in records))
-            values = array("d", (v for r in records for v in r[1:]))
+            times = array("d", sorted(unique.keys() - conflicts))
+            values = array("d", (v for t in times for v in unique[t]))
             self.cache[symbol] = (times, values)
             self.cache_bytes += (len(times) + len(values)) * 8
             while self.cache_bytes > 32 * 1024 * 1024 or len(self.cache) > 400:

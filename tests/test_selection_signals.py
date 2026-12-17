@@ -123,6 +123,7 @@ def test_live_collection_bounded_cached_and_permission_failure_visible(caplog):
     live.enrich(broker, candidates, NOW)
     assert len(calls) == 8  # benchmarks were cached, next three candidates advanced
     assert calls[0][1]["end_time"] == int(NOW.timestamp() * 1000) - 1
+    assert calls[0][1]["real_time_required"] is True
     live.enrich(broker, candidates, NOW + INTERVAL)
     assert {c[0][0] for c in calls[8:]} >= {"SPY", "QQQ", "S0", "S6"}
 
@@ -195,7 +196,7 @@ def test_four_session_reach_uses_true_median_and_ignores_no_trade_extremes():
     assert reach(history + premarket, decision)["premarket_range"] == 0
 
 
-def test_live_prioritizes_eligible_long_reads_and_actual_weakest_direction():
+def test_live_prioritizes_both_main_directions_and_actual_weakest_at_same_cost():
     calls = []
     rows = [vars(b).copy() for b in session(1, 20) + session(2, 40) + session(3, 30) + PREMARKET]
     def get_bars(symbols, category, timespan, **kwargs):
@@ -205,15 +206,19 @@ def test_live_prioritizes_eligible_long_reads_and_actual_weakest_direction():
             {"symbol": symbol, "timespan": timespan, "result": rows}])
     broker = SimpleNamespace(session=SimpleNamespace(data_client=SimpleNamespace(
         market_data=SimpleNamespace(get_batch_history_bar=get_bars))))
-    # High-scoring shorts and an ineligible zero-volume row should not consume the three slots.
-    candidates = [snapshot(f"BEAR{i}", change_percent=-30, volume=2_000_000, day_low=10) for i in range(3)]
+    candidates = [snapshot(f"BEAR{i}", change_percent=-15, volume=2_000_000, day_low=10) for i in range(3)]
     candidates += [snapshot("COIL", change_percent=1, volume=2_000_000, day_low=10),
                    snapshot("UP", change_percent=7), snapshot("EMPTY", volume=0),
                    snapshot("WEAK", change_percent=-1, volume=50_000, day_high=10)]
-    result = LiveSelectionSignals().enrich(broker, candidates, NOW, regular_session_strategy(BotConfig()))
+    live = LiveSelectionSignals()
+    config = regular_session_strategy(BotConfig())
+    result = live.enrich(broker, candidates, NOW, config)
     assert calls[:2] == [("SPY", "US_ETF"), ("QQQ", "US_ETF")]
-    assert calls[2:] == [("COIL", "US_STOCK"), ("WEAK", "US_STOCK"), ("UP", "US_STOCK")]
-    assert {s.symbol for s in result if reach_ready(s)} == {"COIL", "WEAK", "UP"}
+    assert calls[2:] == [("COIL", "US_STOCK"), ("BEAR0", "US_STOCK"), ("WEAK", "US_STOCK")]
+    assert {s.symbol for s in result if reach_ready(s)} == {"COIL", "WEAK", "BEAR0"}
+    result = live.enrich(broker, candidates, NOW + timedelta(seconds=30), config)
+    assert len(calls) == 8 and {s for s, _ in calls[5:]} == {"UP", "BEAR1", "BEAR2"}
+    assert {s.symbol for s in result if reach_ready(s)} == {"COIL", "UP", "WEAK", "BEAR0", "BEAR1", "BEAR2"}
 
 
 @pytest.mark.parametrize("fault", ["partial", "symbol", "timespan", "bar", "missing_volume", "conflict"])
@@ -260,13 +265,13 @@ def test_historical_benchmark_uses_etf_category(tmp_path):
 def test_bounded_history_seeding_includes_both_tiers_before_other_movers():
     from god_help_tradebot.webull_history import SEED_RANKED, WebullHistoryResearch
 
-    cache = [snapshot(f"DROP{i}", change_percent=-30, volume=2_000_000, day_low=10)
+    cache = [snapshot(f"DROP{i}", change_percent=-15, volume=2_000_000, day_low=10)
              for i in range(SEED_RANKED + 5)]
     cache += [snapshot("BULL"), snapshot("WEAK", volume=50_000, change_percent=-1, day_high=10)]
     loop = SimpleNamespace(config=regular_session_strategy(BotConfig()), _discovery_cache=cache,
                            performance_store=SimpleNamespace(data={"trades": [{"symbol": "OLD"}]}))
     seeds = WebullHistoryResearch.research_symbols(loop)
-    assert seeds[:2] == ["BULL", "WEAK"]
+    assert seeds[:3] == ["BULL", "DROP0", "WEAK"]
     assert len(set(seeds)) == SEED_RANKED + 1 and seeds[-1] == "OLD"
 
 

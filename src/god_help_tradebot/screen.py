@@ -118,6 +118,42 @@ class ProfiledCandidate:
     profile: str
 
 
+def rank_opening_profiles(
+    snapshots: list[MarketSnapshot], config: BotConfig, *,
+    allow_shorts: bool | None = None, require_reach: bool = True,
+) -> list[ProfiledCandidate]:
+    """Shared opening ranks before confirmation, live depth and mover-review checks.
+
+    Only the history collector may bypass the range gate, to decide whose bars to request.
+    A ticker can have multiple profiles with different confirmation requirements.
+    """
+    if require_reach:
+        snapshots = [s for s in snapshots if reach_ready(s)]
+    screens = [("prepop", screen_prepop_candidates), ("momentum", screen_candidates)]
+    shorts_enabled = config.allow_shorts if allow_shorts is None else allow_shorts
+    if shorts_enabled:
+        screens.extend([("fade", screen_fade_candidates), ("loser", screen_loser_candidates)])
+    priority = {name: i for i, (name, _) in enumerate(screens)}
+    ranked = [ProfiledCandidate(candidate, name) for name, screen in screens
+              for candidate in screen(snapshots, config) if isfinite(candidate.score)]
+    return sorted(ranked, key=lambda item: (-item.candidate.score, priority[item.profile], item.candidate.snapshot.symbol))
+
+
+def _aligned(snapshot: MarketSnapshot, config: BotConfig, *, short: bool = False) -> bool:
+    """Do not take an opening read against an observed reversal since the open."""
+    if not config.timed_trailing_mode:
+        return True
+    if not (0 < snapshot.day_low <= snapshot.price <= snapshot.day_high
+            and (not short or snapshot.day_low < snapshot.day_high)
+            and all(map(isfinite, (snapshot.day_high, snapshot.change_percent, snapshot.bid,
+                                  snapshot.ask, snapshot.volume, snapshot.average_volume)))):
+        return False
+    opening = snapshot.open_price
+    if opening is None:
+        return True
+    return _positive_price(opening) and (snapshot.price <= opening if short else snapshot.price >= opening)
+
+
 def screen_candidates(
     snapshots: list[MarketSnapshot],
     config: BotConfig,
@@ -138,9 +174,16 @@ def _gainer_continuation(snapshot: MarketSnapshot) -> bool:
             and 0.75 <= snapshot.range_position <= 1)
 
 
+def _loser_continuation(snapshot: MarketSnapshot) -> bool:
+    """A large gap down cannot qualify on the gap alone."""
+    return (_positive_price(snapshot.open_price) and snapshot.price < snapshot.open_price
+            and snapshot.day_high > snapshot.day_low and 0 <= snapshot.range_position <= 0.25)
+
+
 def _passes_filters(snapshot: MarketSnapshot, config: BotConfig) -> bool:
     return (
         bool(snapshot.symbol.strip())
+        and _aligned(snapshot, config)
         and config.accepts_price(snapshot.price)
         and isfinite(snapshot.change_percent) and config.min_change_percent <= snapshot.change_percent
         and (snapshot.change_percent <= config.momentum_max_change_percent
@@ -232,6 +275,7 @@ def screen_prepop_candidates(
 def _passes_prepop_filters(snapshot: MarketSnapshot, config: BotConfig) -> bool:
     return (
         bool(snapshot.symbol.strip())
+        and _aligned(snapshot, config)
         and config.accepts_price(snapshot.price)
         and PREPOP_MIN_CHANGE_PERCENT <= snapshot.change_percent <= PREPOP_MAX_CHANGE_PERCENT
         and snapshot.volume >= config.min_average_volume
@@ -298,6 +342,8 @@ def screen_fade_candidates(
 def _passes_fade_filters(snapshot: MarketSnapshot, config: BotConfig) -> bool:
     return (
         bool(snapshot.symbol.strip())
+        and _aligned(snapshot, config, short=True)
+        and (not config.timed_trailing_mode or snapshot.relative_volume >= config.min_relative_volume)
         and config.accepts_price(snapshot.price)
         and snapshot.change_percent >= FADE_MIN_CHANGE_PERCENT
         and snapshot.volume >= config.min_average_volume
@@ -329,16 +375,24 @@ def screen_loser_candidates(
 ) -> list[RankedCandidate]:
     """Rank stocks sliding hard on volume near the day's low (bearish setups)."""
     candidates = [s for s in snapshots if _passes_loser_filters(s, config)]
-    ranked = [RankedCandidate(snapshot, explosive_score(snapshot, "short", config.selection_profile)) for snapshot in candidates]
+    ranked = []
+    for snapshot in candidates:
+        score = explosive_score(snapshot, "short", config.selection_profile)
+        if config.timed_trailing_mode and _loser_continuation(snapshot):
+            score = round(score + 0.05, 4)
+        ranked.append(RankedCandidate(snapshot, score))
     return sorted(ranked, key=lambda candidate: candidate.score, reverse=True)
 
 
 def _passes_loser_filters(snapshot: MarketSnapshot, config: BotConfig) -> bool:
+    maximum = config.momentum_max_change_percent if config.timed_trailing_mode else config.max_change_percent
     return (
         bool(snapshot.symbol.strip())
+        and _aligned(snapshot, config, short=True)
         and config.accepts_price(snapshot.price)
         and snapshot.change_percent <= -config.min_change_percent
-        and -config.max_change_percent <= snapshot.change_percent
+        and (-maximum <= snapshot.change_percent
+             or config.timed_trailing_mode and _loser_continuation(snapshot))
         and snapshot.volume >= config.min_average_volume
         and snapshot.relative_volume >= config.min_relative_volume
         and 0 < snapshot.bid <= snapshot.ask

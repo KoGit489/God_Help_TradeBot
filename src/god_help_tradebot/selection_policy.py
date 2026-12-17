@@ -3,7 +3,7 @@
 from math import isfinite
 from typing import Any
 
-SELECTION_POLICY_RULES = "joint-signal-blends-v1"
+SELECTION_POLICY_RULES = "joint-signal-blends-v2"
 PROFILE_NAMES = ("baseline", "volume_flow", "continuation_news")
 RANK_WEIGHTS = ((0.40, 0.30, 0.20, 0.10), (0.50, 0.20, 0.20, 0.10), (0.30, 0.40, 0.20, 0.10))
 CONFIRM_WEIGHTS = ((0.45, 0.20, 0.20, 0.15, 0.25), (0.55, 0.10, 0.15, 0.15, 0.35),
@@ -23,11 +23,17 @@ def replay_confirmation(record: dict[str, Any], direction: str, profile: int, *,
                         min_score: float | None = None) -> dict[str, Any]:
     """Reweight only observed components; never infer a missing historical threshold."""
     unchanged = profile == record.get("signal_profile", 0)
+    if direction == "bearish" and "analyst_sell_ratio" not in record and (
+            "signal_profile" in record or record.get("analyst_buy_ratio") is not None):
+        # Older blends classified every non-buy as a sell, even a unanimous hold.
+        raise ValueError("recording lacks explicit bearish analyst components")
     if unchanged and min_score is None:
         return record
     score = record["score"]
     if not unchanged:
-        required = ("large_flow_ratio", "analyst_buy_ratio", "news_score", "pattern_score",
+        short = direction == "bearish"
+        analyst_field = "analyst_sell_ratio" if short else "analyst_buy_ratio"
+        required = ("large_flow_ratio", analyst_field, "news_score", "pattern_score",
                     "orderflow_score", "threshold", "signal_profile")
         if any(key not in record for key in required):
             raise ValueError("recording lacks confirmation components or the original decision threshold")
@@ -35,9 +41,10 @@ def replay_confirmation(record: dict[str, Any], direction: str, profile: int, *,
             value = record[key]
             if value is not None and (type(value) not in (float, int) or not isfinite(value) or not 0 <= value <= 1):
                 raise ValueError("invalid recorded confirmation component")
-        short = direction == "bearish"
-        ratios = tuple(0.5 if record[key] is None else 1 - record[key] if short else record[key]
-                       for key in ("large_flow_ratio", "analyst_buy_ratio"))
+        flow = record["large_flow_ratio"]
+        rating = record[analyst_field]
+        ratios = (0.5 if flow is None else round(1 - flow if short else flow, 4),
+                  0.5 if rating is None else round(rating, 4))
         score = blend_confirmation((*ratios, record["news_score"], record["pattern_score"], record["orderflow_score"]), profile)
     threshold = record.get("threshold")
     if not isinstance(threshold, (float, int)) or isinstance(threshold, bool) or not isfinite(threshold):

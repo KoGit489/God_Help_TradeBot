@@ -3,7 +3,7 @@
 import pytest
 
 from god_help_tradebot import OrderSide, OrderStatus, OrderType, PaperBroker, Quote
-from god_help_tradebot.broker import BrokerAdapter, OrderPreview, WebullSandboxBroker, WebullSdkSession
+from god_help_tradebot.broker import BrokerAdapter, CoverCheckFailed, OrderPreview, WebullSandboxBroker, WebullSdkSession
 from god_help_tradebot.settings import load_webull_config
 
 
@@ -462,6 +462,169 @@ def _position_pair(adapter):
     )
 
 
+def _cover_pair(adapter, quantity=10, key="pair"):
+    return adapter.submit_position_bracket(
+        "test", OrderSide.BUY, quantity, take_profit=Decimal("0.70"), stop_loss=Decimal("1.10"),
+        take_profit_id=f"{key}-profit", stop_loss_id=f"{key}-risk", combo_id=key,
+    )
+
+
+def test_short_cover_is_one_buy_oco_sdk_request_for_verified_shares(monkeypatch):
+    from types import SimpleNamespace
+    from webull.trade.trade.v3.order_operation_v3 import OrderOperationV3
+
+    requests, position_reads = [], []
+
+    def respond(request):
+        requests.append(request.get_body_params())
+        return _FakeResponse({"client_combo_order_id": "pair", "combo_order_id": "remote"})
+
+    def positions(account_id):
+        position_reads.append(account_id)
+        return _FakeResponse([{"symbol": "TEST", "quantity": "-10", "cost_price": "1.00"}])
+
+    monkeypatch.setattr("god_help_tradebot.broker.monotonic", lambda: 1000.)
+    session = _sdk_session(accounts=[{"account_id": "cfg-1"}])
+    session.trade_client.account_v2.get_account_position = positions
+    session.trade_client.order_v3 = OrderOperationV3(SimpleNamespace(get_response=respond))
+    adapter = WebullSandboxBroker(session=session)
+    assert adapter.get_positions()["TEST"].quantity == -10
+    target, stop = _cover_pair(adapter)
+    assert position_reads == ["cfg-1"]  # reuse the immediately preceding monitor read
+    base = dict(symbol="TEST", market="US", instrument_type="EQUITY", quantity="10", side="BUY",
+                combo_type="OCO", time_in_force="GTC", support_trading_session="CORE", entrust_type="QTY")
+    assert requests == [{
+        "account_id": "cfg-1", "client_combo_order_id": "pair",
+        "new_orders": [
+            dict(base, order_type="LIMIT", client_order_id="pair-profit", limit_price="0.7000"),
+            dict(base, order_type="STOP_LOSS", client_order_id="pair-risk", stop_price="1.10"),
+        ],
+    }]
+    assert (target.leg, stop.leg) == ("take_profit", "stop_loss")
+    assert target.side is stop.side is OrderSide.BUY
+    assert target.broker_status is stop.broker_status is None
+
+
+@pytest.mark.parametrize("held, instrument", [(0, "EQUITY"), (10, "EQUITY"), (-9, "EQUITY"), (-10, "OPTION")])
+def test_buy_oco_cannot_exceed_or_open_position(held, instrument):
+    position = {"symbol": "TEST", "quantity": str(held), "instrument_type": instrument}
+    session = _sdk_session(accounts=[{"account_id": "cfg-1"}], positions=[position])
+    adapter = WebullSandboxBroker(session=session)
+    with pytest.raises(CoverCheckFailed):
+        _cover_pair(adapter)
+    assert not session.trade_client.order_v3.placed and not adapter.open_orders()
+
+
+def test_unavailable_position_read_revokes_cached_cover_permission():
+    position = {"symbol": "TEST", "quantity": "-10", "instrument_type": "EQUITY"}
+    session = _sdk_session(accounts=[{"account_id": "cfg-1"}], positions=[position])
+    adapter = WebullSandboxBroker(session=session)
+    assert adapter.get_position("TEST").quantity == -10
+    session.trade_client.account_v2.get_account_position = lambda account: _FakeResponse({"error_code": "throttled"})
+    with pytest.raises(RuntimeError):
+        adapter.get_positions()
+    with pytest.raises(CoverCheckFailed, match="unavailable"):
+        _cover_pair(adapter)
+    assert not session.trade_client.order_v3.placed and not adapter.open_orders()
+
+
+def test_cover_guard_reserves_each_pair_once_and_refreshes_stale_short(monkeypatch):
+    clock = [1000.]
+    monkeypatch.setattr("god_help_tradebot.broker.monotonic", lambda: clock[0])
+    position = {"symbol": "TEST", "quantity": "-17"}
+    session = _sdk_session(accounts=[{"account_id": "cfg-1"}], positions=[position])
+    adapter = WebullSandboxBroker(session=session)
+    adapter.opening_strategy = True
+    _cover_pair(adapter)
+    _cover_pair(adapter, 7, "second")
+    with pytest.raises(CoverCheckFailed):
+        _cover_pair(adapter, 1, "extra")
+    with pytest.raises(CoverCheckFailed):
+        adapter.submit_order("TEST", OrderSide.BUY, 1, OrderType.STOP, stop_price=1.10, time_in_force="GTC")
+    assert len(session.trade_client.order_v3.placed) == 2
+    position["quantity"] = "-20"
+    clock[0] += 3
+    adapter.submit_order("TEST", OrderSide.BUY, 2, OrderType.STOP, stop_price=1.10, time_in_force="GTC")
+    with pytest.raises(CoverCheckFailed):
+        _cover_pair(adapter, 2, "extra")
+    position["quantity"] = "0"
+    clock[0] += 3
+    with pytest.raises(CoverCheckFailed):
+        _cover_pair(adapter, 1, "extra")
+    assert len(session.trade_client.order_v3.placed) == 3
+
+
+def test_short_oco_missing_detail_revokes_confirmation_without_assuming_cancel():
+    session = _sdk_session(accounts=[{"account_id": "cfg-1"}], positions=[{"symbol": "TEST", "quantity": "-10"}])
+    adapter = WebullSandboxBroker(session=session)
+    adapter.opening_strategy = True
+    target, stop = _cover_pair(adapter)
+    rows = [{"client_order_id": order.client_order_id, "status": "SUBMITTED", "side": "BUY"}
+            for order in (target, stop)]
+    session.trade_client.order_v3.get_order_open = lambda *a, **kw: _FakeResponse([{"orders": rows}])
+    adapter.sync_orders()
+    assert target.broker_status == stop.broker_status == "SUBMITTED"
+    rows.pop()
+    adapter.sync_orders()
+    assert stop.broker_status is None and stop.status is OrderStatus.OPEN
+    assert target.broker_status == "SUBMITTED" and len(adapter.open_orders()) == 2
+
+
+@pytest.mark.parametrize("winning_leg, price", [("profit", "0.70"), ("risk", "1.11")])
+def test_short_oco_one_group_detail_reconciles_both_legs(winning_leg, price):
+    session = _sdk_session(accounts=[{"account_id": "cfg-1"}], positions=[{"symbol": "TEST", "quantity": "-10"}])
+    adapter = WebullSandboxBroker(session=session)
+    adapter.opening_strategy = True
+    target, stop = _cover_pair(adapter)
+    sdk = session.trade_client.order_v3
+    sdk.get_order_open = lambda *a, **kw: _FakeResponse([])
+    calls = []
+
+    def detail(account, key):
+        calls.append(key)
+        rows = []
+        for leg in ("risk", "profit"):  # order of response rows is immaterial
+            fills = (dict(status="FILLED", filled_quantity="10", filled_price=price)
+                     if leg == winning_leg else dict(status="CANCELLED", filled_quantity="0"))
+            rows.append(dict(client_order_id=f"pair-{leg}", client_combo_order_id="pair", symbol="TEST",
+                             side="BUY", total_quantity="10", **fills))
+        return _FakeResponse({"orders": rows})
+
+    sdk.get_order_detail = detail
+    adapter.sync_orders()
+    assert calls == ["pair-profit"]
+    filled, canceled = (target, stop) if winning_leg == "profit" else (stop, target)
+    assert filled.status is OrderStatus.FILLED and filled.fill_price == Decimal(price)
+    assert canceled.status is OrderStatus.CANCELED and not canceled.filled_quantity
+    assert not adapter.open_orders()
+
+
+def test_cover_rejects_details_from_a_different_combo():
+    session = _sdk_session(accounts=[{"account_id": "cfg-1"}], positions=[{"symbol": "TEST", "quantity": "-10"}])
+    adapter = WebullSandboxBroker(session=session)
+    target, stop = _cover_pair(adapter)
+    with pytest.raises(RuntimeError, match="Mismatched Webull bracket leg"):
+        adapter.apply_order_status(stop, {"status": "SUBMITTED", "client_combo_order_id": "other"})
+    assert stop.broker_status is None and adapter.open_orders() == [target, stop]
+
+
+@pytest.mark.parametrize("covered", [4, 10])
+def test_paper_oco_never_opens_long_after_another_cover(covered):
+    broker = PaperBroker(1000)
+    broker.submit_order("TEST", OrderSide.SHORT, 10, OrderType.MARKET)
+    broker.process_quote(quote(1, 1, 1))
+    target, stop = _cover_pair(broker)
+    with pytest.raises(ValueError, match="unreserved"):
+        _cover_pair(broker, 1, "extra")
+    broker.submit_order("TEST", OrderSide.BUY, covered, OrderType.MARKET)
+    broker.process_quote(quote(1, 1, 1))
+    broker.process_quote(quote(.68, .70, .69))
+    assert broker.get_position("TEST").quantity == 0
+    assert target.filled_quantity == 10 - covered
+    assert stop.status is OrderStatus.CANCELED
+    assert broker.realized_pnl == Decimal("0.30") * (10 - covered)
+
+
 def test_webull_position_pair_uses_one_sdk_request_without_a_master():
     from types import SimpleNamespace
     from webull.trade.trade.v3.order_operation_v3 import OrderOperationV3
@@ -494,6 +657,7 @@ def test_webull_position_pair_uses_one_sdk_request_without_a_master():
 
 @pytest.mark.parametrize("receipt", [
     None, {}, {"client_combo_order_id": "unexpected"}, {"client_combo_order_id": "pair", "error_code": "failed"},
+    {"combo_order_id": True}, {"combo_order_id": "   "},
 ])
 def test_webull_ambiguous_pair_acknowledgement_requires_reconciliation(receipt):
     adapter = WebullSandboxBroker(session=_sdk_session(accounts=[{"account_id": "cfg-1"}]))

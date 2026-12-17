@@ -710,7 +710,7 @@ def test_hostile_broad_tape_raises_the_entry_bar_only_against_the_trade(monkeypa
     monkeypatch.setattr(confirm, "capital_flow_score", lambda *args: (0.6, None, 0))
     monkeypatch.setattr(confirm, "analyst_rating_score", lambda *args: (0.6, None))
     monkeypatch.setattr(confirm, "_bear_flow_score", lambda *args: (0.6, None, 0))
-    monkeypatch.setattr(confirm, "_bear_rating_score", lambda *args: (0.6, None))
+    monkeypatch.setattr(confirm, "_bear_rating_score", lambda *args: (0.6, None, None))
     kwargs = dict(include_news=False, include_patterns=False)
     score = confirm.confirm_candidate(None, "TEST", **kwargs).score
     for check, hostile, friendly in ((confirm.confirm_candidate, "down", "up"),

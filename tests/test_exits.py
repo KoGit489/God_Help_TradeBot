@@ -295,6 +295,57 @@ def held(tmp_path, *, short=False, fallback=False, moment=None, broker=None, eve
     return loop, broker, ledger, now, quote
 
 
+@pytest.mark.parametrize("price,trigger", [(7, "take_profit_order"), (11, "broker_stop_exit")])
+def test_confirmed_short_beats_weaker_long_and_closes_on_paired_buy(tmp_path, price, trigger):
+    from god_help_tradebot.screen import MarketSnapshot
+    now = [datetime(2026, 12, 15, 9, 30, 2, tzinfo=EASTERN)]
+    ledger = EquityPerformanceStore(tmp_path / "ledger.json", "paper")
+    broker = PaperBroker(1000)
+    broker.get_buying_power = lambda: broker.cash
+    down = replace(MarketSnapshot(**rd.snapshot_row("DROP", 10, 1000000, now[0].date())),
+                   change_percent=-14, open_price=11, day_low=10, day_high=11)
+    up = replace(down, symbol="UP", open_price=9.9, change_percent=6, volume=250000, day_low=9.9, day_high=10)
+    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), performance_store=ledger,
+                       now_provider=lambda: now[0], allow_entries=True, snapshot_provider=lambda: [up, down],
+                       confirmation=lambda _: SimpleNamespace(score=.9, passed=True, signals_present=4))
+    assert {p.profile for p in loop._ranked_profiles([up, down])} >= {"momentum", "loser"}
+    def tick(value):
+        for symbol in ("DROP", "UP"):
+            broker.process_quote(Quote(symbol, *[Decimal(value if symbol == "DROP" else 10)] * 3,
+                                       Decimal(10000), Decimal(10000), asof=now[0]))
+        result = loop.run_once()
+        assert not any(e.kind == "error" for e in result.events)
+        now[0] += timedelta(seconds=3)
+    for _ in range(4):
+        tick(10)
+    assert broker.get_position("DROP").quantity < 0
+    assert_bracketed(loop, broker, "DROP")
+    targets, stops = legs(loop, "DROP")
+    assert all(order.side is OrderSide.BUY for order in targets + stops)
+    assert targets[0].limit_price == 7 and stops[0].stop_price == 11
+    tick(price)
+    tick(price)
+    trade, = ledger.data["trades"]
+    assert trade["direction"] == "short" and not trade.get("fallback") and trade["exit_trigger"] == trigger
+    assert not loop._protection_orders("DROP")
+
+
+def test_failed_cover_check_writes_no_phantom_order_and_retries(tmp_path):
+    from god_help_tradebot.broker import CoverCheckFailed
+    broker = PaperBroker(10000)
+    place = broker.submit_position_bracket
+    def unavailable(*args, **kwargs):
+        raise CoverCheckFailed("no verified holdings")
+    broker.submit_position_bracket = unavailable
+    events = []
+    loop, _, ledger, _, _ = held(tmp_path, short=True, broker=broker, events=events)
+    assert any(event.kind == "protection_wait" for event in events)
+    assert not ledger.data.get("submission_uncertain") and not ledger.data["orders"]
+    broker.submit_position_bracket = place
+    loop.run_once()
+    assert_bracketed(loop, broker)
+
+
 def add_chunk(loop, broker, ledger, quantity, *, short=False):
     chunk = broker.submit_order("TEST", OrderSide.SHORT if short else OrderSide.BUY, quantity, OrderType.MARKET)
     ledger.track_order(chunk, "ENTRY")

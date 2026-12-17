@@ -6,10 +6,10 @@ from .peak import THRESHOLD_BOUNDS
 
 # Ledger epoch for the regular-session main + fallback strategy. A ledger carrying any other
 # label is archived and its win-rate reviews restarted once, so those loggers start from a clean slate.
-STRATEGY_EPOCH = "bracket-target-weakest-v1"
+STRATEGY_EPOCH = "bracket-directional-v2"
 # Labels still found on recorded trades; Top Mover grading treats them like the current epoch.
 EARLIER_EPOCHS = ("regular-v1", "regular-close-v2", "regular-peak-v3", "regular-trailing-v1", "regular-band-trailing-v2",
-                  "regular-band-trailing-v3")
+                  "regular-band-trailing-v3", "bracket-target-weakest-v1")
 REGULAR_SCAN_LEAD_MINUTES = 30
 BAND_MIN_PRICE = 1.0
 BAND_MAX_PRICE = 20.0
@@ -204,7 +204,7 @@ def regular_session_strategy(config: BotConfig) -> BotConfig:
     """Pin the regular-session contract, even when upgrading an older VPS configuration.
 
     Main and inverse fallback require affordable $1-$20 entries without a hard spread cap. Entries
-    are CORE market orders for the first three minutes, five after entry size rejection. A main pick
+    are CORE market orders for the first three minutes, five after entry size rejection. A long or short main pick
     must first show the range to reach +30% (`screen.reach_ready`); each of its filled chunks gets a
     broker-held bracket, a +30% take-profit and a 10% stop-loss priced from that chunk's fills. The
     first leg to execute ends the trade. The fallback trades the day's absolute weakest read the

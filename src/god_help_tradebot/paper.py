@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Callable
+from typing import Callable, Iterable
 
 
 class OrderSide(str, Enum):
@@ -69,6 +69,21 @@ class PaperOrder:
 
 TAKE_PROFIT_LEG = "take_profit"
 STOP_LOSS_LEG = "stop_loss"
+
+
+def reserved_covers(orders: Iterable[PaperOrder], symbol: str) -> int:
+    """Shares already claimed by working buys. The two legs of each OCO share one reservation."""
+    groups: dict[str, int] = {}
+    singles = 0
+    for order in orders:
+        if order.symbol != symbol or order.side is not OrderSide.BUY or order.status is not OrderStatus.OPEN:
+            continue
+        remaining = order.quantity - order.filled_quantity
+        if order.combo_id:
+            groups[order.combo_id] = max(groups.get(order.combo_id, 0), remaining)
+        else:
+            singles += remaining
+    return singles + sum(groups.values())
 
 
 @dataclass
@@ -166,8 +181,10 @@ class PaperBroker:
         position = self.get_position(symbol)
         if position is None or position.quantity == 0 or side is not (OrderSide.SELL if position.quantity > 0 else OrderSide.BUY):
             raise RuntimeError("OPENAPI_CANT_PLACE_PSLP_WITHOUT_POSITION")
-        if quantity < 1 or quantity > abs(position.quantity):
+        if type(quantity) is not int or quantity < 1 or quantity > abs(position.quantity):
             raise ValueError("a position bracket cannot close more than the position")
+        if side is OrderSide.BUY and quantity + reserved_covers(self.orders.values(), symbol.upper()) > -position.quantity:
+            raise ValueError("a cover pair cannot exceed the unreserved short position")
         if not (take_profit.is_finite() and stop_loss.is_finite() and take_profit > 0 and stop_loss > 0):
             raise ValueError("bracket prices must be finite and positive")
         if (take_profit <= stop_loss) if side is OrderSide.SELL else (take_profit >= stop_loss):
@@ -239,6 +256,14 @@ class PaperBroker:
         for order in list(self.orders.values()):
             if order.status is not OrderStatus.OPEN or order.symbol != quote.symbol.upper():
                 continue
+            if order.leg and order.side is OrderSide.BUY:
+                # A stale protective buy must never turn a previously covered short into a long.
+                position = self.get_position(order.symbol)
+                if position is None or position.quantity >= 0:
+                    self.cancel_order(order.order_id)
+                    self._settle_combo(order)
+                    continue
+                order.quantity = min(order.quantity, -position.quantity)
             fill_price = self._fill_price(order, quote)
             if fill_price is None:
                 continue

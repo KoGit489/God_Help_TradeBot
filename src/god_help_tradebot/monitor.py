@@ -20,7 +20,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from typing import Any, Callable, Iterator
 
-from .broker import WEBULL_STATUS_MAP, BrokerAdapter, WebullSandboxBroker, is_rate_limit_error, is_service_unavailable_error, webull_error_code
+from .broker import WEBULL_STATUS_MAP, BrokerAdapter, CoverCheckFailed, WebullSandboxBroker, is_rate_limit_error, is_service_unavailable_error, webull_error_code
 from .config import BotConfig
 from .confirm import confirm_candidate, confirm_candidate_bearish
 from .paper import STOP_LOSS_LEG, TAKE_PROFIT_LEG, OrderSide, OrderStatus, OrderType, PaperOrder, Position, Quote
@@ -46,6 +46,7 @@ from .screen import (
     RankedCandidate,
     best_candidate,
     fallback_read_score,
+    rank_opening_profiles,
     reach_ready,
     screen_candidates,
     screen_fade_candidates,
@@ -298,6 +299,7 @@ class MonitorLoop:
         self._reduced_entries: set[tuple[date, str, OrderSide]] = set()
         self._decision_books: dict[str, Quote] | None = None
         self._decision_checks: dict[str, str] = {}
+        self._cohort_trends: dict[str, str | None] = {}
         self._decision_time: datetime | None = None
         self._decision_entry: PaperOrder | None = None
         self._borrow_denied: set[str] = set()
@@ -960,7 +962,8 @@ class MonitorLoop:
     def _submit_execution_order(self, symbol: str, side: OrderSide, quantity: int,
                                 order_type: OrderType, summary: LoopSummary, *,
                                 trading_session: str, limit_price: float | None = None,
-                                entry: bool = False, fallback: bool = False) -> PaperOrder:
+                                entry: bool = False, fallback: bool = False,
+                                main_pick: ProfiledCandidate | None = None) -> PaperOrder:
         """Fall back only after a definite rejection, never an uncertain write."""
         if self.performance_store is not None and self.performance_store.data.get("submission_uncertain"):
             raise ValueError("uncertain earlier submission requires broker reconciliation")
@@ -986,6 +989,8 @@ class MonitorLoop:
                 quote = self._entry_quote
                 if quote is None:
                     raise _EntryPricingUnavailable("current execution quote required")
+                if main_pick is not None and not self._direction_still_valid(main_pick, summary):
+                    raise _EntryPricingUnavailable("direction reversed before submission")
                 price = quote.ask
                 if order_type is OrderType.LIMIT:
                     price = self._buffered_limit(quote, side)
@@ -1549,10 +1554,13 @@ class MonitorLoop:
                                                            time_in_force="GTC", client_order_id=stop_id),)
                 except Exception as error:
                     throttled = is_rate_limit_error(error)
-                    if throttled or self._is_deterministic_rejection(error):
+                    if isinstance(error, CoverCheckFailed) or throttled or self._is_deterministic_rejection(error):
                         for intent in intents:
                             self.performance_store.data["orders"].pop(intent.client_order_id, None)
                         self.performance_store.save()
+                    if isinstance(error, CoverCheckFailed):
+                        summary.events.append(LoopEvent("protection_wait", symbol, str(error)))
+                        return False
                     if throttled:
                         raise  # never processed; the software guards hold until the next attempt
                     if not self._is_deterministic_rejection(error):
@@ -2400,7 +2408,10 @@ class MonitorLoop:
         # Put actual main contenders first in the bounded counterfactual watch, not alphabetical discovery rows.
         if self.config.timed_trailing_mode and hasattr(self.recorder, "watched"):
             ranked = self._ranked_profiles(snapshots)
-            priority = {item.candidate.snapshot.symbol: index for index, item in reversed(list(enumerate(ranked)))}
+            work = [(item.candidate.snapshot.symbol, item.profile) for item in ranked]
+            priority = {symbol: i for i, (symbol, _) in enumerate(self._research_cohort(work))}
+            for symbol, _ in work:
+                priority.setdefault(symbol, len(priority))
             watched = sorted(snapshots, key=lambda row: priority.get(row.symbol, len(priority)))
             self._record_step(watched, quotes)
         else:
@@ -2419,6 +2430,7 @@ class MonitorLoop:
         try:
             yield
         finally:
+            self._cohort_trends.clear()
             books, self._decision_books = self._decision_books, None
             if books is not None and self.recorder is not None and (not allocation or books or self._decision_checks):
                 try:
@@ -2512,6 +2524,7 @@ class MonitorLoop:
         self._selection_budget = None
         self._research_confirmations = {}
         self._cohort_quotes: dict[str, Quote] = {}
+        self._cohort_trends.clear()
         if self.config.account_price_priority or self.config.full_account_allocation:
             from .risk import MARKET_ORDER_HEADROOM
 
@@ -2535,7 +2548,7 @@ class MonitorLoop:
             from .screen import REACH_MIN_PREMARKET_RANGE, REACH_MIN_PRIOR_RANGE
             summary.events.append(LoopEvent(
                 "reach_gate", "scan",
-                f"{sum(map(reach_ready, snapshots))} of {len(snapshots)} candidates can reach +30% "
+                f"{sum(map(reach_ready, snapshots))} of {len(snapshots)} candidates pass the 30% range screen "
                 f"(measured {sum(s.reach_rules is not None for s in snapshots)}; prior-session median range >= "
                 f"{REACH_MIN_PRIOR_RANGE:g}% and premarket range >= {REACH_MIN_PREMARKET_RANGE:g}%); "
                 f"{len(ranked)} main contenders"))
@@ -2545,7 +2558,7 @@ class MonitorLoop:
         ))
         if (self.config.timed_trailing_mode and self.config.research_enabled and self.recorder is not None
                 and isinstance(self.broker, WebullSandboxBroker)):
-            self._prime_research_confirmations(work[:3])
+            self._prime_research_confirmations(self._research_cohort(work))
         examined = {key for key in ranked if carried.get(key)}
         pending: set[tuple[str, str]] = set()
         deferred: set[tuple[str, str]] = set()
@@ -2568,6 +2581,8 @@ class MonitorLoop:
                     if self.config.daily_peak_mode and summary.events and summary.events[-1].kind == "quote_rejected":
                         unpriced.add(symbol)
                         examined.discard(key)
+                    continue
+                if not self._direction_still_valid(profiled, summary):
                     continue
                 if not self._entry_gates_pass(symbol, direction, summary):
                     continue
@@ -2665,12 +2680,11 @@ class MonitorLoop:
     def _ranked_profiles(self, snapshots: list[MarketSnapshot]) -> list[ProfiledCandidate]:
         """Rank momentum, pre-pop, and (when enabled) fade and loser candidates.
 
-        The opening strategy screens long profiles for recent range and premarket movement.
-        The inverse fallback can still trade either direction.
+        Opening selection and offline studies share the two-sided range and direction checks.
         """
-        timed = self.config.timed_trailing_mode
-        if timed:
-            snapshots = [snapshot for snapshot in snapshots if reach_ready(snapshot)]
+        if self.config.timed_trailing_mode:
+            return self._apply_mover_levels(rank_opening_profiles(
+                snapshots, self.config, allow_shorts=self.allow_shorts))
         combined = [
             ProfiledCandidate(candidate, "momentum")
             for candidate in screen_candidates(snapshots, self.config)
@@ -2678,7 +2692,7 @@ class MonitorLoop:
             ProfiledCandidate(candidate, "prepop")
             for candidate in screen_prepop_candidates(snapshots, self.config)
         ]
-        if self.allow_shorts and not timed:
+        if self.allow_shorts:
             combined += [
                 ProfiledCandidate(candidate, "fade")
                 for candidate in screen_fade_candidates(snapshots, self.config)
@@ -3416,6 +3430,27 @@ class MonitorLoop:
         summary.entries.append(replacement)
         summary.events.append(LoopEvent("entry_chase", order.symbol, f"confirmed cancellation; replaced remaining {replacement.quantity} shares"))
 
+    def _direction_still_valid(self, profiled: ProfiledCandidate, summary: LoopSummary) -> bool:
+        """Veto a main read only when the entire book has crossed an observed direction anchor."""
+        quote = self._entry_quote
+        if not self.config.timed_trailing_mode or quote is None:
+            return True
+        snapshot = profiled.candidate.snapshot
+        short = self._profile_side(profiled.profile) == "bearish"
+        anchors = [snapshot.open_price]
+        # A fade can still be above yesterday's close while heading down from the open.
+        if profiled.profile != "fade":
+            anchors.append(snapshot.previous_close)
+        for value in anchors:
+            if value is None or not 0 < value < float("inf"):
+                continue
+            anchor = Decimal(str(value))
+            if (quote.bid > anchor if short else quote.ask < anchor):
+                summary.events.append(LoopEvent("direction_reversed", snapshot.symbol,
+                                                f"fresh book contradicts {profiled.profile} at {anchor}"))
+                return False
+        return True
+
     def _enter(
         self,
         chosen: tuple[ProfiledCandidate, bool],
@@ -3467,6 +3502,8 @@ class MonitorLoop:
             return
         if not self._spread_ok_at_entry(snapshot.symbol, summary, max_spread=self._entry_spread_cap(is_fallback)):
             return
+        if not is_fallback and not self._direction_still_valid(profiled, summary):
+            return
         session = self._exit_trading_session(snapshot.symbol)
         # Fixed-percentage bracket: works at the open before a day's range exists.
         entry = Decimal(str(snapshot.price))
@@ -3493,6 +3530,7 @@ class MonitorLoop:
                 snapshot.symbol, OrderSide.BUY, plan.quantity, order_type, summary,
                 trading_session=session,
                 entry=True, fallback=is_fallback,
+                main_pick=None if is_fallback else profiled,
                 limit_price=limit_price,
             )
         except ValueError as exc:
@@ -3555,6 +3593,8 @@ class MonitorLoop:
             return
         if not self._spread_ok_at_entry(snapshot.symbol, summary, max_spread=self._entry_spread_cap(is_fallback)):
             return
+        if not is_fallback and not self._direction_still_valid(profiled, summary):
+            return
         # Fixed-percentage bracket: stop 10% above entry, target 30% below.
         entry = Decimal(str(snapshot.price))
         if self.config.account_price_priority or self.config.full_account_allocation:
@@ -3576,7 +3616,7 @@ class MonitorLoop:
             order = self._submit_execution_order(
                 snapshot.symbol, OrderSide.SHORT, plan.quantity, order_type, summary,
                 trading_session=session, entry=True, limit_price=limit_price,
-                fallback=is_fallback,
+                fallback=is_fallback, main_pick=None if is_fallback else profiled,
             )
         except ValueError as exc:
             if not self.config.daily_peak_mode and not isinstance(exc, _EntryPricingUnavailable):
@@ -3701,7 +3741,8 @@ class MonitorLoop:
         """Accuracy gates for confirmed entries: tape alignment with the direction."""
         if not self.config.require_trend_alignment:
             return True
-        trend = self._symbol_trend(symbol)
+        # Consume a primed observation only once. Submission must still recheck the trend.
+        trend = self._cohort_trends.pop(symbol) if symbol in self._cohort_trends else self._symbol_trend(symbol)
         if trend is None:
             return True  # no bar data — don't block on missing information
         aligned = (direction == "long" and trend == "up") or (direction == "short" and trend == "down")
@@ -3744,6 +3785,11 @@ class MonitorLoop:
         if passed is None and score is not None:
             passed = score >= self.min_confirmation_score
         elif passed and score is not None and score < self.min_confirmation_score:
+            passed = False
+        if self.config.timed_trailing_mode and (
+                type(score) not in (int, float) or not 0.5 < score <= 1
+                or type(getattr(report, "signals_present", None)) is not int):
+            # Neither a neutral blend nor a missing component count establishes direction.
             passed = False
         if passed is None:
             return True
@@ -3808,6 +3854,23 @@ class MonitorLoop:
                     "[recording_gap] confirmation %s: %s", symbol, type(error).__name__)
         return report
 
+    @classmethod
+    def _research_cohort(cls, work: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        """Reserve a comparison for each available side and fill the remaining slots in rank order."""
+        if not work:
+            return []
+        symbol, profile = work[0]
+        chosen = {symbol: profile}
+        for other, candidate in work[1:]:
+            if other != symbol and cls._profile_side(candidate) != cls._profile_side(profile):
+                chosen[other] = candidate
+                break
+        for other, candidate in work:
+            chosen.setdefault(other, candidate)
+            if len(chosen) == 3:
+                break
+        return list(chosen.items())
+
     def _prime_research_confirmations(self, work: list[tuple[str, str]]) -> None:
         """Observe a bounded cohort before selection; the live check reuses this poll's same report."""
         prior = self._tape_check
@@ -3829,6 +3892,8 @@ class MonitorLoop:
                 if quote is not None:
                     quotes.append(quote)
                     self._cohort_quotes[symbol] = quote
+                    if self.config.require_trend_alignment:
+                        self._cohort_trends[symbol] = self._symbol_trend(symbol)
         except Exception as error:
             logging.getLogger("god_help_tradebot").warning(
                 "[research_capture_gap] confirmation cohort: %s; ordinary entry checks continue", type(error).__name__)

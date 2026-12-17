@@ -1128,6 +1128,7 @@ def test_webull_history_pages_backward_resumes_and_stops_at_empty_page(tmp_path)
     restored = WebullHistoryCollector(tmp_path, get_bars)
     assert restored.tick(now + timedelta(minutes=2))["bars"] == 2
     assert calls[1]["end_time"] < calls[0]["end_time"]
+    assert calls[1]["end_time"] == int((now - timedelta(days=1)).timestamp() * 1000)
     assert calls[0]["trading_sessions"] == ["PRE", "RTH", "ATH", "OVN"]
     assert calls[0]["count"] == 1200
     assert "start_time" not in calls[0]
@@ -1377,6 +1378,48 @@ def test_history_research_tick_never_fails_on_an_odd_discovered_symbol(tmp_path)
     history = WebullHistoryResearch(tmp_path, lambda symbols, *args, **kwargs: requested.append(symbols) or historical_response([]))
     assert history.tick(loop)["status"] == "exhausted"  # an empty daily page, not the ValueError the odd ticker used to cause
     assert requested == [["GOOD"]]
+
+
+def test_forward_m5_after_close_retains_roster_across_restart_without_using_legacy_space(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.screen import MarketSnapshot
+    from god_help_tradebot import webull_history as wh
+    from god_help_tradebot.research import read_json
+    from god_help_tradebot.selection_signals import SelectionArchive
+
+    now = datetime(2026, 11, 27, 9, 24, tzinfo=EASTERN)  # short session
+    row = MarketSnapshot("TEST", 10, -7, 800000, 100000, 10, 10, 10, 11)
+    loop = SimpleNamespace(exit_plans={}, _pending_limit={}, _pending_exits={}, _rate_limit_backoff_active=False,
+                           _consecutive_errors=0, performance_store=None, _now=lambda: now,
+                           config=regular_session_strategy(BotConfig()),
+                           _discovery_window=(now.date(), "PRE"), _discovery_cache=[row])
+    calls = []
+    def fetch(symbols, category, span, **kwargs):
+        calls.append((symbols, span, kwargs))
+        return historical_response([now.replace(hour=12, minute=55), now.replace(hour=13, minute=0)])
+    monkeypatch.setattr(wh, "MAX_COLLECTION_KEYS", 0)
+    wh.WebullHistoryResearch(tmp_path, fetch).tick(loop)
+    assert not calls and read_json(tmp_path / "forward.json")["shortlist"] == ["TEST"]
+    loop._discovery_window, loop._discovery_cache = None, []
+    history = wh.WebullHistoryResearch(tmp_path, fetch)
+    now = now.replace(hour=13, minute=19)
+    history.tick(loop)
+    assert not calls
+    now += timedelta(minutes=2)
+    assert history.tick(loop)["status"] == "recorded"
+    assert calls[0][:2] == (["TEST"], "M5")
+    assert calls[0][2]["real_time_required"] is False
+    assert calls[0][2]["end_time"] == int(now.replace(hour=13, minute=0).timestamp() * 1000)
+    assert calls[0][2]["trading_sessions"] == ["PRE", "RTH"]
+    times, _ = SelectionArchive(tmp_path / "bars", supplemental=tmp_path / "forward-bars")._load("TEST")
+    assert list(times) == [now.replace(hour=12, minute=55).timestamp()]
+    assert not list((tmp_path / "bars").glob("*/*.json"))
+    now += timedelta(minutes=5)
+    history.tick(loop)
+    assert len(calls) == 1
+    history._forward_space(now + timedelta(days=46))
+    assert not list((tmp_path / "forward-bars").glob("*/*.json"))
 
 
 def test_daily_history_uses_verified_end_only_paging(tmp_path):

@@ -10,7 +10,7 @@ import recorded_days as rd
 from test_exits import recorded_hold
 
 from god_help_tradebot.config import BotConfig, STRATEGY_EPOCH, regular_session_strategy
-from god_help_tradebot.logger_evidence import LOGGER_RULES, logger_targets, summarize
+from god_help_tradebot.logger_evidence import LOGGER_RULES, logger_targets, main_by_side, summarize
 from god_help_tradebot.paper import Quote
 from god_help_tradebot.recorder import SessionRecorder
 from god_help_tradebot.research import ResearchPipeline, acceptable, read_json, valid_promotion
@@ -78,7 +78,10 @@ def test_joint_replay_uses_real_logger_grading_seed_and_board_cache_invalidation
     assert result["trades"] == 1 and not result["review_seed_gaps"]
     evidence = result["logger_evidence"]
     assert evidence["rows"] == [dict(day=day.isoformat(), symbol="TEST", direction="long", main=True,
-                                     win=True, on_list=True, top3=True)]
+                                     win=True, on_list=True, top3=True, target=True, realized_target=True,
+                                     stopped=False, net_pnl=result["net_pnl"])]
+    assert result["main_by_side"]["long"]["realized_target_rate"] == 1
+    assert result["main_by_side"]["short"]["realized_target_rate"] is None
     assert not logger_targets(evidence)  # one good trade is not a 4/5 review
     assert pipeline.replay_window([day.isoformat()], config) == result
     fingerprint = pipeline.store.days()[0]["fingerprint"]
@@ -317,7 +320,7 @@ def test_candidate_watch_is_not_consumed_by_the_premarket_cohort(tmp_path):
 
 
 def test_joint_short_replay_needs_observed_borrow_and_compactor_keeps_it(tmp_path):
-    """Shorts come only from the inverse fallback: a bullish read with no +30% reach evidence is shorted."""
+    """The inverse fallback shorts a bullish read with no +30% reach evidence."""
     from god_help_tradebot.backtest import run_research_backtest
     from god_help_tradebot.recorded_history import RecordedStore
 
@@ -352,17 +355,76 @@ def test_joint_short_replay_needs_observed_borrow_and_compactor_keeps_it(tmp_pat
     assert missing["borrow_gaps"] > 0
 
 
+@pytest.mark.parametrize("end_price,targets,stops", [(6.9, 1, 0), (11.2, 0, 1)])
+def test_main_short_replay_uses_buy_to_cover_and_separate_return_metrics(tmp_path, end_price, targets, stops):
+    from god_help_tradebot.backtest import run_research_backtest
+    day = date(2026, 12, 9)
+    snapshot = {**rd.snapshot_row("DROP", 10, 900000, day), "change_percent": -8, "day_low": 10, "day_high": 11}
+    steps = []
+    for i in range(10):
+        when = rd.at(day, "09:30:00") + timedelta(seconds=5 * i)
+        price = 10 if i < 6 else end_price
+        report = dict(score=.91, passed=True, signals_present=3, asof=when.isoformat(),
+                      analyst_sell_ratio=.9, threshold=.5, base_threshold=.5, signal_profile=0)
+        steps.append({"time": when.isoformat(), "snapshots": [snapshot] if i < 4 else [],
+                      "quotes": [rd.quote_row("DROP", price, when)],
+                      "selection_checks": {"DROP": "down"}, "confirmations": {"DROP": {"bearish": report}},
+                      "borrow": {"DROP": {"shortable": True, "source": "test-only", "asof": when.isoformat()}}})
+    result = run_research_backtest(steps, regular_session_strategy(BotConfig()), tmp_path / "known",
+                                   recorded=True, logger_data=tmp_path / "data")
+    assert result["main_trades"] == result["trades"] == 1
+    assert not result["borrow_gaps"] and not result["missing_signals"] and not result["open_exposure"]
+    short = result["main_by_side"]["short"]
+    assert short["target_exits"] == short["realized_targets"] == result["realized_targets"] == targets
+    assert short["stop_exits"] == stops and (short["net_pnl"] > 0) == bool(targets)
+    assert result["main_by_side"]["long"]["target_rate"] is None
+
+
+def test_replay_cannot_use_future_or_larger_short_fill_to_borrow_earlier():
+    from god_help_tradebot.backtest import ResearchBroker, ExecutionStress
+    from god_help_tradebot.paper import OrderSide, OrderType
+    now = rd.at(date(2026, 12, 9), "09:30:00")
+    broker = ResearchBroker(1000, ExecutionStress())
+    broker.now = now
+    broker.short_outcomes = {"DROP": [(now + timedelta(seconds=5), 3), (now + timedelta(seconds=10), 7)]}
+    order = broker.submit_order("DROP", OrderSide.SHORT, 12, OrderType.MARKET)
+    for seconds, allowed in [(3, 0), (5, 3), (8, 3), (10, 7), (15, 7)]:
+        broker.now = now + timedelta(seconds=seconds)
+        broker.process_quote(Quote("DROP", *[Decimal(10)] * 3, Decimal(100), Decimal(100), asof=broker.now))
+        assert order.filled_quantity == allowed
+
+
 def metric(days, profit=1.0, symbol="BASE"):
-    rows = [dict(day=day, symbol=symbol, direction="long", main=True, win=True, on_list=True, top3=True)
-            for day in days]
+    rows = [dict(day=day, symbol=symbol, direction="short" if index % 2 else "long", main=True, win=True,
+                 on_list=True, top3=True, target=True, realized_target=True, stopped=False, net_pnl=profit)
+            for index, day in enumerate(days)]
     return dict(trades=len(days), net_pnl=profit * len(days), drawdown=0.0, loss_severity=0.0,
-                main_trades=len(days), target_rate=1.0, target_exits=len(days),
+                main_trades=len(days), target_rate=1.0, target_exits=len(days), stop_exits=0, main_by_side=main_by_side(rows),
                 realized_targets=len(days), realized_target_rate=1.0,
                 on_time_exit_rate=1.0, win_rate=1.0, errors=0, missing_signals=0, open_exposure=False,
                 closed_drawdown=0.0, traded_notional=1000 * len(days), review_seed_gaps=0, borrow_gaps=0,
                 by_day={day: {"trades": 1, "net_pnl": profit} for day in days}, flat_days=list(days),
-                trade_keys=[f"{symbol}:long:{day}T09:30:00-05:00" for day in days],
+                trade_keys=[f"{symbol}:{row['direction']}:{row['day']}T09:30:00-05:00" for row in rows],
                 logger_evidence={"rules": LOGGER_RULES, "rows": rows, **summarize(rows)})
+
+
+def test_single_direction_or_single_period_cannot_authorize_promotion():
+    from god_help_tradebot.recorded_research import directional_evidence
+    def period(start):
+        days = [str(index) for index in range(start, start + 10)]
+        return {"baseline": metric(days), "candidate": metric(days, 2)}
+    parts = [period(0), period(10)]
+    assert not directional_evidence(parts[:1])["sufficient"]
+    assert directional_evidence(parts)["passed"]
+    for part in parts:
+        for row in part["candidate"]["logger_evidence"]["rows"]:
+            if row["direction"] == "short":
+                row["net_pnl"] = -1
+    result = directional_evidence(parts)
+    assert result["sufficient"] and not result["passed"]
+    for row in parts[0]["candidate"]["logger_evidence"]["rows"]:
+        row["direction"] = "long"
+    assert not directional_evidence(parts)["sufficient"]
 
 
 def test_joint_gates_cannot_hide_bad_batches_missing_boards_or_fallback_only_coverage():
@@ -494,7 +556,15 @@ def test_joint_pipeline_selects_interaction_then_requires_new_day_paired_shadow(
     assert done["status"] == "promoted"
     promotion = read_json(root / "promotion.json")
     assert promotion["evidence"]["shadow"]["paired_trades"] == 8
+    assert promotion["evidence"]["directional_evidence"]["passed"]
+    assert promotion["evidence"]["directional_evidence"]["candidate"]["short"]["periods"] == 5
     assert valid_promotion(promotion)
+    corrupted = copy.deepcopy(promotion)
+    corrupted["evidence"]["directional_evidence"]["candidate"]["short"]["realized_targets"] += 1
+    assert not valid_promotion(corrupted)
+    corrupted = copy.deepcopy(promotion)
+    corrupted["evidence"]["holdout"]["candidate"]["logger_evidence"]["rows"][0]["direction"] = "short"
+    assert not valid_promotion(corrupted)
     # Different tickers on paired market days are intentional in selection research.
     shadow = promotion["evidence"]["shadow"]
     assert not set(shadow["baseline"]["trade_keys"]) & set(shadow["candidate"]["trade_keys"])

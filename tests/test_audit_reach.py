@@ -80,3 +80,23 @@ def test_audit_requires_sufficient_unambiguous_prints(tmp_path):
     assert report["coverage"]["insufficient_path"] == 1
     assert report["gated"]["targets"] == report["baseline"]["symbol_days"] == 1
     assert report["coverage"]["gated_complete_paths"] == 0
+
+
+def test_short_audit_deduplicates_supplemental_pages_and_counts_adverse_ties(tmp_path):
+    day = date(2026, 12, 7)
+    recent = tmp_path / "forward-bars"
+    recent.mkdir()
+    _archive(tmp_path, "UP", day)
+    for name, high in [("DROP", 10), ("TIE", 11)]:
+        _archive(tmp_path, name, day, previous_close=11)
+        path = tmp_path / f"{name}-M5" / "page.json"
+        data = json.loads(path.read_text())
+        data["bars"][-78].update(high=high, low=7)
+        path.write_text(json.dumps(data))
+        (recent / path.parent.name).mkdir()
+        (recent / path.parent.name / path.name).write_bytes(path.read_bytes())
+    result = audit(tmp_path, day, day, side="short", supplemental=recent)
+    assert result["baseline"] == result["gated"] == dict(symbol_days=2, days=1, targets=1, stops=1,
+                                                          ambiguous_stops=1, neither=0, target_rate=.5)
+    assert result["quarters"]["2026-Q4"] == result["complete_paths"]
+    assert result["complete_paths"]["gated"]["distinct_symbols"] == 2

@@ -6,6 +6,7 @@ from god_help_tradebot import BotConfig, MarketSnapshot, screen_candidates
 from god_help_tradebot.screen import (
     explosive_score,
     fallback_read_score,
+    rank_opening_profiles,
     screen_fade_candidates,
     screen_loser_candidates,
     screen_prepop_candidates,
@@ -73,6 +74,54 @@ def test_band_momentum_rewards_confirmable_continuation_not_just_a_large_gap():
         replace(runner, symbol="THIN", average_volume=runner.volume),
     ]
     assert [r.snapshot.symbol for r in screen_candidates([*alternatives, runner], config)] == ["RUN"]
+
+
+def test_bearish_continuation_has_the_same_chase_limit_and_bonus_as_a_long():
+    from god_help_tradebot.config import regular_session_strategy
+
+    config = regular_session_strategy(BotConfig())
+    runner = replace(snapshot("DOWN", -55, 8, 5), previous_close=4.44, open_price=2.25,
+                     day_low=1.875, day_high=2.5)
+    alternatives = [
+        replace(runner, symbol="BOUNCE", open_price=1.95),
+        replace(runner, symbol="NOOPEN", open_price=None),
+        replace(runner, symbol="OFFLOW", day_low=1.75),
+        replace(runner, symbol="THIN", average_volume=runner.volume),
+    ]
+    found, = screen_loser_candidates([*alternatives, runner], config)
+    assert found.snapshot == runner
+    assert found.score == pytest.approx(explosive_score(runner, "short") + 0.05)
+    ordinary = replace(runner, open_price=None, change_percent=-config.momentum_max_change_percent)
+    assert screen_loser_candidates([ordinary], config)
+    assert not screen_loser_candidates([replace(ordinary, change_percent=ordinary.change_percent - 0.01)], config)
+
+
+def test_opening_rank_uses_the_same_reach_evidence_and_observed_direction_on_all_profiles():
+    from god_help_tradebot.config import regular_session_strategy
+
+    config = regular_session_strategy(BotConfig())
+    up = replace(snapshot("UP", 12, 8, 5), open_price=1.9)
+    coil = replace(snapshot("COIL", 1, 8, 5), open_price=1.9, day_high=3)
+    down = replace(snapshot("DOWN", -12, 8, 5), open_price=2.1, day_high=3)
+    fade = replace(snapshot("FADE", 12, 8, 5), open_price=2.1, day_high=3)
+    raw = [up, coil, down, fade]
+    assert not rank_opening_profiles(raw, config)
+    profiles = rank_opening_profiles(raw, config, require_reach=False)
+    assert {p.profile for p in profiles} == {"momentum", "prepop", "loser", "fade"}
+    ready = [replace(s, prior_session_range=25, premarket_range=30) for s in raw]
+    ranked = rank_opening_profiles(ready, config)
+    assert [p.profile for p in ranked] == [p.profile for p in profiles]
+    assert [p.candidate.score for p in ranked] == sorted((p.candidate.score for p in profiles), reverse=True)
+    assert {p.profile for p in rank_opening_profiles(ready, config, allow_shorts=False)} == {"momentum", "prepop"}
+    for values in (dict(prior_session_range=24.9), dict(premarket_range=29.9)):
+        assert not rank_opening_profiles([replace(s, **values) for s in ready], config)
+    reversed_reads = [replace(s, open_price=2.1 if s.symbol in ("UP", "COIL") else 1.9) for s in ready]
+    # A +12% gainer now rising from the open can still be a long, never a fade.
+    assert [(p.candidate.snapshot.symbol, p.profile) for p in rank_opening_profiles(reversed_reads, config)] == [
+        ("FADE", "momentum")]
+    for invalid in (dict(day_low=2, day_high=2), dict(day_low=2.01), dict(average_volume=fade.volume)):
+        assert not screen_fade_candidates([replace(fade, **invalid)], config)
+        assert not screen_loser_candidates([replace(down, **invalid)], config)
 
 
 @pytest.mark.parametrize("screen,change,high", [

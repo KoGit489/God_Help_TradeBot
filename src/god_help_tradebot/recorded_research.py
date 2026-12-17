@@ -14,6 +14,7 @@ Gates (RECORDED_MINIMUMS / RECORDED_GATES in research.py, mirrored in policy.jso
   * significance: the 95% interval of a seeded paired bootstrap over the out-of-sample days (resampling whole
     days) has a lower bound above zero and more days improved than worsened;
   * a forward shadow over days after the window, decided at the first prefix with enough paired trades;
+  * long and short results each hold up across the combined out-of-sample periods, including that shadow;
   * at least `min_interval_days` recorded days since the previous promotion/rollback.
 Everything else ends as "no change". The promotion file carries the evidence, so valid_recorded_promotion can
 re-derive every gate from it.
@@ -29,11 +30,13 @@ from typing import Any
 
 from .config import BotConfig
 from .backtest import research_strategy
+from .logger_evidence import MAIN_SIDES, main_by_side
 from .recorded_history import combine_days, paired_bootstrap, plan_window, window_fingerprint
 from .research import (BOUNDS, EXECUTION_RULES, POLICY, RECORDED_GATES, RECORDED_MINIMUMS, STRESS_SCENARIOS,
                        TERMINAL_STAGES, _archive_report, _candidate_version, _config_from, acceptable,
                        fixed_fingerprint, read_json, valid_parameters, write_json)
-from .research import MIN_MAIN_TRADES, entry_policy, research_parameters, research_variants, target_comparison
+from .research import (MIN_MAIN_TRADES, MIN_SIDE_PERIODS, entry_policy, research_parameters, research_variants,
+                       target_comparison)
 from .schedule import EASTERN
 
 SOURCE = "bot-recorder"
@@ -300,6 +303,8 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
             "all three logger targets are required in training, each fold, holdout, stress and prospective shadow",
             "each period needs five main trades, no target rate regression and no missed closes; "
             "training and shadow require a whole-trade +30% gross return",
+            "each main direction requires five trades across two or more out-of-sample periods including the "
+            "prospective shadow, positive candidate net, one realized +30% and no loss of coverage or hit rates",
             "short attempts need observed historical borrow; missing borrow, confirmation or trend checks veto promotion",
             "replays model fills, not broker acknowledgments; share-limit refusals apply only at the observed decision and side",
         ]
@@ -387,6 +392,7 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
     if config.timed_trailing_mode:
         members = [item["day"] for item in days]
         base = evaluate(pipeline, members, config)
+        recorded["baseline_main_by_side"] = base.get("main_by_side")
         problems = [key for key in ("errors", "missing_signals", "open_exposure", "entry_quote_gaps", "exit_quote_gaps",
                                     "truncated_exit_replay", "borrow_gaps", "review_seed_gaps") if base.get(key)]
         if base.get("logger_evidence", {}).get("missing_boards"):
@@ -603,6 +609,25 @@ def _shadow_cutoff(last_day: str, selected_at: str) -> str:
     return max(last_day, selected.astimezone(EASTERN).date().isoformat())
 
 
+def directional_evidence(parts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Pool unique non-training periods. Stress replays of the same days never add observations."""
+    report: dict[str, Any] = {}
+    for arm in ("baseline", "candidate"):
+        periods = [part[arm].get("logger_evidence", {}).get("rows", []) for part in parts]
+        report[arm] = main_by_side([row for rows in periods for row in rows])
+        for side in MAIN_SIDES:
+            report[arm][side]["periods"] = sum(
+                any(row["main"] and row["direction"] == side for row in rows) for rows in periods)
+    report["sufficient"] = all(group["trades"] >= MIN_MAIN_TRADES and group["periods"] >= MIN_SIDE_PERIODS
+                               for arm in ("baseline", "candidate") for group in report[arm].values())
+    report["passed"] = report["sufficient"] and all(
+        after["trades"] >= before["trades"] and after["net_pnl"] > 0 and after["realized_targets"] > 0
+        and after["target_rate"] >= before["target_rate"]
+        and after["realized_target_rate"] >= before["realized_target_rate"]
+        for side in MAIN_SIDES for before, after in [(report["baseline"][side], report["candidate"][side])])
+    return report
+
+
 def _shadow(pipeline: Any, state: dict[str, Any], config: BotConfig, candidate: BotConfig) -> dict[str, Any]:
     """Replay days after the frozen window in order, stopping at the first prefix with enough paired trades."""
     window, need = state["window"], RECORDED_MINIMUMS["shadow"]
@@ -622,8 +647,11 @@ def _shadow(pipeline: Any, state: dict[str, Any], config: BotConfig, candidate: 
             days.append(item["day"])
             base_all = evaluate(pipeline, days, config)
             cand_all = evaluate(pipeline, days, candidate)
+            # Stop on sample counts alone. A failed outcome cannot buy extra shadow days.
             if (paired_count(base_all, cand_all, selection=True) >= need
-                    and min(base_all.get("main_trades", 0), cand_all.get("main_trades", 0)) >= MIN_MAIN_TRADES):
+                    and min(base_all.get("main_trades", 0), cand_all.get("main_trades", 0)) >= MIN_MAIN_TRADES
+                    and directional_evidence([*state["walk_forward"], state["holdout"],
+                                              {"baseline": base_all, "candidate": cand_all}])["sufficient"]):
                 break
         return {"baseline": base_all, "candidate": cand_all, "days": days,
                 "first_day": days[0] if days else None, "last_day": days[-1] if days else None,
@@ -659,16 +687,22 @@ def _shadow_stage(pipeline: Any, state: dict[str, Any], config: BotConfig, candi
     paired = shadow["paired_trades"]
     cutoff = _shadow_cutoff(window["last_day"], selected["selected_at"])
     after = _since(pipeline.store, cutoff)
+    if config.timed_trailing_mode:
+        state["directional_evidence"] = directional_evidence([*state["walk_forward"], state["holdout"], shadow])
     if config.timed_trailing_mode and paired >= need:
         mains = min(shadow["baseline"].get("main_trades", 0), shadow["candidate"].get("main_trades", 0))
-        if mains < MIN_MAIN_TRADES:
-            reason = f"forward shadow has {paired} paired trades and only {mains} of {MIN_MAIN_TRADES} main trades on both sides"
+        directional = state["directional_evidence"]
+        if mains < MIN_MAIN_TRADES or not directional["sufficient"]:
+            have = min(mains, *(directional[arm][side]["trades"] for arm in ("baseline", "candidate") for side in MAIN_SIDES))
+            reason = (f"forward shadow has {paired} paired trades and at least {mains} main trades per strategy; "
+                      f"needs {MIN_MAIN_TRADES} main trades in shadow and {MIN_MAIN_TRADES} per direction across "
+                      f"{MIN_SIDE_PERIODS} or more out-of-sample periods")
             if after >= gates["max_shadow_days"]:
                 _reject(pipeline, state, "rejected_shadow", reason)
                 return state
             return _finish(pipeline, state, "awaiting_forward_shadow", reason,
-                           _progress("forward_shadow", mains, MIN_MAIN_TRADES, "main trades",
-                                     _rate(mains, len(shadow["days"])), "evaluates the first complete shadow"))
+                           _progress("forward_shadow", have, MIN_MAIN_TRADES, "main trades",
+                                     _rate(have, len(shadow["days"])), "evaluates the first complete shadow"))
     if paired < need:
         if after >= gates["max_shadow_days"]:
             _reject(pipeline, state, "rejected_shadow",
@@ -685,6 +719,10 @@ def _shadow_stage(pipeline: Any, state: dict[str, Any], config: BotConfig, candi
     if not acceptable(shadow["baseline"], shadow["candidate"], need, logger_targets=config.timed_trailing_mode) or not math.isfinite(float(shadow["baseline"]["closed_drawdown"])):
         _reject(pipeline, state, "rejected_shadow",
                 "forward shadow failed: " + failed_gate(shadow["baseline"], shadow["candidate"], need))
+        return state
+    if config.timed_trailing_mode and not state["directional_evidence"]["passed"]:
+        _reject(pipeline, state, "rejected_shadow",
+                "combined out-of-sample long or short main results failed coverage, +30% hit rates or positive net")
         return state
     last_change = state.get("last_change_day")
     waited = _since(pipeline.store, last_change) if last_change else None
@@ -723,6 +761,7 @@ def _promote(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datet
                  "rollback_drawdown": max(float(result["closed_drawdown"]) for result in baselines),
                  "training": {"baseline": state["baseline_training"], "candidate": selected["training"]},
                  "evidence": {"audit": audit, "walk_forward": walk, "holdout": held, "significance": state["significance"],
+                              **({"directional_evidence": state["directional_evidence"]} if config.timed_trailing_mode else {}),
                               "stress": state["stress"],
                               "shadow": {key: shadow[key] for key in ("baseline", "candidate", "paired_trades", "days")},
                               "interval": {"days_since_last_change": waited, "required": RECORDED_GATES["min_interval_days"]}}}
@@ -790,6 +829,10 @@ def valid_recorded_promotion(promotion: Any) -> bool:
                 or set(cand["by_day"]) != set(days) or shadow["paired_trades"] != paired or paired < quotas["shadow"]
                 or not acceptable(base, cand, quotas["shadow"], logger_targets=joint) or not math.isfinite(float(base["closed_drawdown"]))):
             return False
+        if joint:
+            directional = directional_evidence([*folds, held, shadow])
+            if not directional["passed"] or directional != evidence["directional_evidence"]:
+                return False
         waited = evidence["interval"]["days_since_last_change"]
         if evidence["interval"]["required"] != gates["min_interval_days"] or (waited is not None and waited < gates["min_interval_days"]):
             return False

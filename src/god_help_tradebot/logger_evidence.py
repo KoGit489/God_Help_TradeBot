@@ -3,13 +3,15 @@
 import hashlib
 import json
 from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, TypeGuard
 
 from .schedule import EASTERN
 from .topmovers import MoverListArchive, grade_trade, trade_day
 
-LOGGER_RULES = "three-loggers-four-of-five-v2"
+LOGGER_RULES = "three-loggers-four-of-five-v3"
+MAIN_SIDES = ("long", "short")
 
 
 def board_fingerprint(data: Path, day: str) -> str:
@@ -41,7 +43,42 @@ def review_closed_days(ledger: Any, archive: MoverListArchive, when: datetime) -
             ledger.record_top_mover(trade, grade_trade(trade, lists), when)
 
 
-def logger_evidence(trades: list[dict[str, Any]], archive: MoverListArchive) -> dict[str, Any]:
+def realized_target(trade: dict[str, Any]) -> bool:
+    """Compare the entire closed position before fees, including any shares closed at market."""
+    opened, closed = Decimal(trade["entry_notional"]), Decimal(trade["exit_notional"])
+    if not (opened > 0 and closed > 0 and trade["entry_quantity"] == trade["exit_quantity"]):
+        return False
+    if trade["direction"] == "short":
+        return closed <= opened * Decimal("0.70")
+    return trade["direction"] == "long" and closed >= opened * Decimal("1.30")
+
+
+def main_outcomes(trade: dict[str, Any], fee_per_share: Decimal) -> dict[str, Any]:
+    from .monitor import FORCED_EXIT_TRIGGERS
+    fees = fee_per_share * (trade["entry_quantity"] + trade["exit_quantity"])
+    return {"target": trade.get("exit_trigger") == "take_profit_order",
+            "realized_target": realized_target(trade),
+            "stopped": trade.get("exit_trigger") in FORCED_EXIT_TRIGGERS,
+            "net_pnl": float(Decimal(trade["realized_pnl_usd"]) - fees)}
+
+
+def main_by_side(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Use null rates for missing cohorts so an unobserved side cannot look like a zero-hit trial."""
+    result = {}
+    for side in MAIN_SIDES:
+        group = [row for row in rows if row["main"] and row["direction"] == side]
+        n = len(group)
+        triggers = sum(row["target"] for row in group)
+        realized = sum(row["realized_target"] for row in group)
+        result[side] = {"trades": n, "target_exits": triggers, "target_rate": triggers / n if n else None,
+                        "realized_targets": realized, "realized_target_rate": realized / n if n else None,
+                        "stop_exits": sum(row["stopped"] for row in group),
+                        "net_pnl": sum(row["net_pnl"] for row in group)}
+    return result
+
+
+def logger_evidence(trades: list[dict[str, Any]], archive: MoverListArchive,
+                    fee_per_share: Decimal = Decimal("0")) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     for trade in trades:
         day = trade_day(trade)
@@ -50,7 +87,8 @@ def logger_evidence(trades: list[dict[str, Any]], archive: MoverListArchive) -> 
         grade = grade_trade(trade, lists) if lists is not None else {}
         rows.append({"day": day.isoformat(), "symbol": trade["symbol"], "direction": trade["direction"],
                      "main": main, "win": trade["outcome"] == "win",
-                     "on_list": grade.get("on_list"), "top3": grade.get("top3")})
+                     "on_list": grade.get("on_list"), "top3": grade.get("top3"),
+                     **(main_outcomes(trade, fee_per_share) if main else {})})
     return {"rules": LOGGER_RULES, "rows": rows, **summarize(rows)}
 
 
