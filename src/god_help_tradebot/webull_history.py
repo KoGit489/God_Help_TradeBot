@@ -544,6 +544,13 @@ class WebullHistoryResearch:
             result = self._forward_tick(loop, now.astimezone(EASTERN), shared)
             if result is not None:
                 return result
+            from .history_backfill import track_roster
+            result = track_roster(self.minute.root, now, self.minute.get_bars)
+            if result is not None:
+                pause = 5 if result["status"] in ("rate_limited", "retry") else 1
+                shared["next_attempt"] = (now + timedelta(minutes=pause)).isoformat()
+                write_json(self.minute.state_path, shared)
+                return result
         write_json(self.minute.state_path, shared)
         return self.minute.tick(now)
 

@@ -39,7 +39,7 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
             "promotion_eligible": False,
         }
     inventory["any_price_book_days"] = inventory["eligible_days"]
-    inventory["eligible_days"] = inventory["band_eligible_days"]
+    inventory["eligible_days"] = inventory["replay_window"]["eligible_days"]
     days = [item["day"] for item in seeded_window(pipeline.store.days()[-180:])]
     report: dict[str, Any] = {
         "version": 3, "strategy_epoch": STRATEGY_EPOCH, "rules": BRACKET_RULES, "fixed_fingerprint": fingerprint,
@@ -71,6 +71,11 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
             "stresses and prospective shadow; the lab audit cannot bypass those gates",
         ],
     }
+    from .historical_study import summary as price_summary
+    prices = price_summary(root / "webull")
+    if prices:
+        report["historical_prices"] = prices
+        log("historical_prices", f"{prices['status']} | historical price observations only, excluded from promotions")
     log("lab_start", f"{BRACKET_RULES}; {len(days)} recorded days; fixed policy, no peak studies")
     try:
         if inventory["pending_compaction"]:

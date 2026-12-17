@@ -158,7 +158,7 @@ installed bot.
   Eligibility requires a matching fresh in-band book from 09:30 to before 09:33 ET.
   A reduced follow-up does not count as another selection. The mover study
   (version 10) samples pre-open and opening rosters before 09:33. Recorded days are
-  recompacted (compaction version 10) so older scans gain reach evidence from the bar archive
+  recompacted (compaction version 12) so older scans gain reach evidence from the bar archive
   only where the recording predates live reach collection.
   Promotion still requires the existing training, fold, holdout, stress and prospective
   shadow gates; removing a cap is not evidence that the policy is profitable.
@@ -233,12 +233,55 @@ unmeasured. Bars alone cannot authorize a promotion.
 
 Startup must include `[joint_research_ready] rules=joint-signal-blends-v2`.
 `research/report.json` explains the current blocker; `strategy-lab.json` includes
-logger metrics and joint-search progress. Research rules v29 and compaction version 11
-invalidate prior results. Deployment archives application logs, resets review batches and
-preserves the account ledger and raw market data. Accepted promotions apply
+logger metrics and joint-search progress. Research rules v30 and compaction version 12
+invalidate prior replay results. This history release preserves the application logs,
+review batches, account ledger and raw market data. Accepted promotions apply
 only while flat, survive restart, and roll back on live P&L/drawdown or logger
 failure; probation cannot be confirmed without enough graded main picks and is
 rolled back after 30 trades if logger evidence remains insufficient.
+
+### Expanded price history
+
+From an installed checkout with Webull sandbox credentials, run the bulk collector
+once outside market hours. Resume the same queue with the same command after an
+interruption. It requires no order access beyond the existing sandbox configuration.
+
+```sh
+python -B -m god_help_tradebot.history_backfill --data data --root research/webull --names 600
+python -B -m god_help_tradebot.historical_study --root research/webull --seconds 300
+```
+
+The first run freezes up to 600 tickers from recorded scans and captured mover boards,
+alternating directions and cycling through observation dates. It requests up to
+180 calendar days of unadjusted premarket and regular M5 bars, in blocks of up to
+eight completed sessions and 20 tickers. It spaces requests by at least three seconds,
+checkpoints in `research/webull/backfill.json` and writes compressed pages under
+`backfill-bars`. Missing, rejected and empty series remain visible in the inventory.
+A rejected symbol gets no replacement. A single store is limited to 768 MiB with
+a 2 GiB free-space reserve. Check provider access, disk and the last error before
+intervening in a blocked queue. Keep the original roster and manifest together.
+
+The running bot collects the same roster in separate five-session windows under
+`tracking/` for the next 180 calendar days. Trading and the daily shortlist take
+priority. The history requests pause from one hour before open until 30 minutes
+after close. Create `research/webull/backfill.pause` to pause both bulk and
+fixed-roster requests. The ordinary daily shortlist continues.
+
+The hourly worker resumes the study from a per-ticker cache. The second command
+above also works offline on a copy of the archives. Check for `status=measured`
+in `research/webull/backfill-study.json` and compare the fingerprint in
+`research/report.json` and `research/strategy-lab.json`. Missing pages suppress
+results. The 09:25 ET continuation comparison tests a fixed top quarter for longs
+and bottom quarter for shorts. Missing final candles are reported separately.
+Read the quarter, complete-path and post-discovery counts alongside the totals.
+Only sessions strictly after the freeze can enter `fixed_roster_followup`.
+These diagnostics never enter the parameter search, logger batches or promotion tests.
+
+The recorded archive totals include older recordings. The replay window uses up
+to 180 sessions starting at the first current-strategy seed when present. Until then
+it can use an older seed. Selection evidence is checked at the recorded roster
+time for a bounded scan. Quote freshness, order deadlines and fills use the later
+decision clock. The collector cannot reconstruct depth, fills or borrow from bars.
 
 ### Selection inputs: matched volume and market-relative strength
 

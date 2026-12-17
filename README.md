@@ -13,16 +13,21 @@ The sandbox strategy (`bracket-directional-v2`) trades at most one ticker per da
   must be at least **25%** of the open. Today's premarket range must be at least **30%**
   of its low. Only completed Webull M5 bars through the decision, up to 09:30, count.
   Invalid or missing evidence disqualifies the main pick.
-- **Historical price study.** In the December 16 archive, 5 of 17 qualifying gap-ups
-  hit +30% before a 10% stop (9 stops, 3 neither), versus 50 of 2,316 before the filter.
-  On gap-downs, 0 of 6 reached a 30% drop before a 10% rise (4 stops, 2 neither),
-  versus 16 of 2,206 before the filter. These small in-sample groups cannot establish
-  a reliable hit rate. Gap direction alone misses fades and reversals. The study omits
-  signal ranking, short availability, execution and costs.
-  Run `python -B scripts/audit_reach.py research/webull/bars` to compare both directions,
-  quarters and complete paths. Add `--supplemental research/webull/forward-bars` for newer
-  pages. A same-bar tie counts as a stop. The last candle overlaps the closing exit and
+- **Historical price study.** The original 173-ticker archive had just 5 targets
+  in 17 qualifying gap-ups and 0 in 6 qualifying gap-downs. For the expanded sample,
+  see `research/webull/backfill-study.json` and the `historical_prices` section of
+  both research reports. The same movement thresholds apply to both directions.
+  The frozen sample alternates first-observed bullish and bearish names across
+  observation dates. Each qualifying opening gap sets the direction for that day.
+  Counts are symbol-days, so a ticker can appear on several days and on either side.
+  Compare complete paths, new tickers, calendar quarters, sessions after the ticker
+  first appeared and the separate follow-up after the list was frozen.
+  A same-bar tie counts as a stop. The last candle overlaps the closing exit and
   is excluded. Coverage below 60/77 of expected prints is excluded. Gaps can hide touches.
+  The sample includes dates before discovery. Gap direction misses fades and reversals.
+  A target touch from the open says nothing about signal ranking, availability of
+  shares to short, fills or costs. These percentages cannot approve a strategy.
+  See [the collection and audit commands](DEPLOY.md#expanded-price-history).
 - **Entries (both tiers): CORE MARKET orders from 09:30:00 to before 09:33:00 ET.** Entries use
   the account's available buying power in whole shares (never a ticker it cannot afford),
   with headroom for a market fill above the quote. No order is sent premarket.
@@ -208,8 +213,8 @@ The sandbox strategy (`bracket-directional-v2`) trades at most one ticker per da
   sub-minute execution and cannot bypass the joint recorded-data gates. No historical
   borrow feed is supplied automatically. A priced sandbox short fill supports only the matching
   decision up to its filled quantity. Confirmed borrow denials are retained separately. Incomplete old sessions remain diagnostics.
-  This strategy change restarts the logger batches and research experiments; recorded
-  market data (quotes, books, bars) is kept so the reach gate and the Lab have history.
+  The history update preserves the current logger batches, account ledger and raw
+  recordings. Research rebuilds affected replays when derived range evidence changes.
   The worker retains up to 365 calendar days of compacted recordings for the 180-session
   evaluation window and forward checks.
   Realized trades are never deleted.

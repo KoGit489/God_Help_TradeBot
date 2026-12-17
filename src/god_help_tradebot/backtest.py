@@ -748,6 +748,13 @@ class _ReplayLedger(EquityPerformanceStore):
         super().save()
 
 
+def _same_roster_chain(observed: datetime, decision: datetime) -> bool:
+    """A grouped comparison cannot span a session change or extend an old discovery roster."""
+    return (fresh(observed, decision, ENTRY_CHAIN_SECONDS)
+            and observed.astimezone(EASTERN).date() == decision.astimezone(EASTERN).date()
+            and equity_order_session(observed) == equity_order_session(decision))
+
+
 class _RecordedMonitor(MonitorLoop):
     observed_confirmation: Callable[[str, str], Any]
     observed_borrow_required = False
@@ -758,6 +765,10 @@ class _RecordedMonitor(MonitorLoop):
     decision_poll = True
     recorded_decisions = False
     trend_gaps = 0
+    roster_observed_at: datetime | None = None
+
+    def _snapshot_time(self) -> datetime:
+        return self.roster_observed_at or self._now()
 
     def _symbol_trend(self, symbol: str) -> str | None:
         if self.selection_checks is None:
@@ -1173,10 +1184,19 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             for symbol, quote in quote_map.items():
                 if quote.reference_price_basis == "observed_trade":
                     broker.observe_trade(symbol, when, float(quote.last), volumes.get(symbol))
+        # Discovery and execution are separate observations. Only an explicit, bounded
+        # recorded comparison can reuse the M5 window open when the roster was ranked.
+        loop.roster_observed_at = None
+        if "roster_observed_at" in step:
+            observed_at = source_time(step["roster_observed_at"])
+            if (not recorded or not step.get("snapshots") or not isinstance(step.get("selection_checks"), dict)
+                    or step.get("allocation_check") or observed_at is None or not _same_roster_chain(observed_at, when)):
+                raise ValueError("invalid recorded roster observation time")
+            loop.roster_observed_at = observed_at.astimezone(EASTERN)
         snapshots = []
         if not broker.outage:
             for raw in step.get("snapshots", []) if config.timed_trailing_mode else rows:
-                snapshot = _snapshot_from(raw, when=when)
+                snapshot = _snapshot_from(raw, when=loop._snapshot_time())
                 quote = quote_map.get(snapshot.symbol)
                 # Discovery ranks the original roster before the execution book is requested.
                 # Repricing only the checked symbols here changes which book the replay needs.

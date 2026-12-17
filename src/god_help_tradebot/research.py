@@ -34,7 +34,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "joint-selection-execution-v29"
+EXECUTION_RULES = "joint-selection-execution-v30"
 MIN_MAIN_TRADES = 5  # one complete main logger batch per evaluation period
 MIN_SIDE_PERIODS = 2  # across the three walk-forward periods, holdout and prospective shadow
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
@@ -257,8 +257,9 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
     feature_export = (_refresh_replay_features(webull, archive, steps, now) if refresh_features
                       else {"status": "not_requested"})
     augmented = archive.overlay_steps(steps, feature_file, overlay_actions=False)
-    from .selection_signals import SelectionArchive
-    selection_archive = SelectionArchive(webull / "bars", supplemental=webull / "forward-bars")
+    from .selection_signals import SelectionArchive, completed_backfill
+    selection_archive = SelectionArchive(webull / "bars", supplemental=webull / "forward-bars",
+                                         backfill=completed_backfill(webull))
     augmented += selection_archive.overlay(steps)
     if not steps:
         reasons.append("no historical timeline")
@@ -550,7 +551,7 @@ class ResearchPipeline:
                                   **({"logger_data": self.live_data} if config.timed_trailing_mode else {}))
 
     def _replay_key(self, entry: dict[str, Any], config: BotConfig, stress: ExecutionStress | None) -> str:
-        return self.cache.key(entry["hash"], entry.get("compact_version"), asdict(config), fixed_fingerprint(config),
+        return self.cache.key(entry["hash"], entry.get("feature_hash"), entry.get("compact_version"), asdict(config), fixed_fingerprint(config),
                               asdict(stress) if stress else None, "recorded")
 
     def replay_day(self, day: str, config: BotConfig, stress: ExecutionStress | None = None,
@@ -624,7 +625,10 @@ class ResearchPipeline:
                 self.work["reuse"] = "cached_replays"
         state.update(status=status, work=self.work, **details)
         write_json(self.root / "state.json", state)
-        write_json(self.root / "report.json", state)
+        # The price study is report-only. No research state or promotion consumes it.
+        from .historical_study import summary
+        prices = summary(self.root / "webull")
+        write_json(self.root / "report.json", {**state, **({"historical_prices": prices} if prices else {})})
         return state
 
     def run(self, now: datetime | None = None) -> dict[str, Any]:
@@ -1234,6 +1238,14 @@ def main() -> None:
     pipeline.initialize(config)
     companion_errors = {}
     if not (args.audit or args.export_features):
+        try:
+            from .historical_study import refresh
+            prices = refresh(pipeline.root / "webull")
+            if prices and args.worker_summary:
+                print("[historical_prices]", prices["status"], prices["covered"], "of", prices["total"],
+                      "tickers processed, promotion_eligible=False", flush=True)
+        except Exception as error:
+            companion_errors["historical_prices"] = type(error).__name__
         try:
             from .topmovers import run_top_mover_study
 

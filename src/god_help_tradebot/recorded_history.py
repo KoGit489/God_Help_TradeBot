@@ -26,16 +26,16 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping, Sequence
 
-from .backtest import MinuteTape, _snapshot_from
+from .backtest import MinuteTape, _same_roster_chain, _snapshot_from
 from .config import STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .execution_evidence import ENTRY_CHAIN_SECONDS, entry_book_symbols, fresh, observed_quote, source_time
 from .paper import WEBULL_DEPTH_BASIS
 from .peakstudies import STUDY_RULES, clean_peak_input
 from .schedule import EASTERN, get_trading_session, opening_entry, order_window_open, replay_calendar
-from .selection_signals import validate
+from .selection_signals import completed_backfill, validate
 from .state import replace_state_file
 
-COMPACT_VERSION = 11
+COMPACT_VERSION = 12
 CAPTURE_BEFORE_OPEN = timedelta(minutes=60)
 CAPTURE_AFTER_CLOSE = timedelta(minutes=5)
 MAX_LINE_BYTES = 4 * 1024 * 1024
@@ -136,6 +136,7 @@ class _DayBuilder:
         self.out = out
         self.reach_source = reach_source
         self.reach_memo: dict[tuple[str, datetime], dict[str, Any]] = {}
+        self.feature_hash = hashlib.sha256()
         self.reach_counts: Counter[str] = Counter()
         self.low = None if session is None else session.market_open - CAPTURE_BEFORE_OPEN
         self.high = None if session is None else session.market_close + CAPTURE_AFTER_CLOSE
@@ -397,6 +398,7 @@ class _DayBuilder:
             self.reach_counts["missing"] += 1
             return
         row.update(found)
+        self.feature_hash.update(json.dumps([key[0], cutoff.isoformat(), found], sort_keys=True).encode())
         self.reach_counts["backfilled"] += 1
 
     def _emit(self, group: _Group) -> None:
@@ -410,10 +412,15 @@ class _DayBuilder:
         symbols = {quote["symbol"] for quote in quotes}
         rows: list[dict[str, Any]] = []
         invalid = 0
+        # Only explicitly grouped scans have a reliable, distinct roster clock.
+        # Keep the later time for book freshness, confirmation ages, fills and deadlines.
+        grouped = group.selection_checks is not None and bool(group.snapshots)
+        valid_chain = not grouped or _same_roster_chain(group.start, when)
+        roster_time = group.start if grouped else when
         for raw in group.snapshots:
             symbol = raw.get("symbol") if isinstance(raw, dict) else None
             if isinstance(symbol, str) and all(row["symbol"] != symbol for row in rows):
-                row = _clean_snapshot(raw, group.start, when)
+                row = _clean_snapshot(raw, group.start, roster_time) if valid_chain else None
                 if row is None:
                     self.drop("bad_snapshot")
                     invalid += 1
@@ -434,6 +441,8 @@ class _DayBuilder:
         _merge(confirmations, group.confirmations)
         step: dict[str, Any] = {"time": when.isoformat(), "snapshots": rows, "quotes": quotes, "bars": bars}
         if group.selection_checks is not None:
+            if rows and group.start != when:
+                step["roster_observed_at"] = group.start.isoformat()
             step["selection_checks"] = group.selection_checks
             step["rejected_sizes"] = group.rejected_sizes
             if group.short_token:
@@ -498,7 +507,7 @@ class _DayBuilder:
                 self.band_decisions += group.selection_checks is not None
             if opening_entry(when):
                 from .screen import rank_opening_profiles
-                profiles = rank_opening_profiles([_snapshot_from(row, when=when) for row in rows], self.entry_config)
+                profiles = rank_opening_profiles([_snapshot_from(row, when=roster_time) for row in rows], self.entry_config)
                 for side, direction in (("long", "bullish"), ("short", "bearish")):
                     contenders = {p.candidate.snapshot.symbol for p in profiles
                                   if (p.profile in ("fade", "loser")) == (side == "short")}
@@ -531,6 +540,22 @@ def seeded_window(days: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if first is None:
         first = next((index for index, item in enumerate(days) if item.get("seeded_start")), 0)
     return days[first:]
+
+
+def _coverage(days: list[dict[str, Any]]) -> dict[str, Any]:
+    """Count actual books and decision inputs for the specified sessions, independently of bar studies."""
+    reach: Counter[str] = Counter()
+    for item in days:
+        reach.update(item.get("reach_evidence") or {})
+    return {"first_day": days[0]["day"] if days else None, "last_day": days[-1]["day"] if days else None,
+            "completed_days": len(days), "eligible_days": sum(item["band_entry_steps"] > 0 for item in days),
+            "reach_evidence": dict(reach),
+            "entry_evidence": {
+                "confirmed_short_orders": sum(len(item.get("short_fills", {})) for item in days),
+                "seeded_decision_days": sum(bool(item["seeded_start"] and item["band_decisions"]) for item in days),
+                "share_refusal_steps": sum(item["share_refusal_steps"] for item in days),
+                "extended_allocation_checks": sum(item["extended_allocation_checks"] for item in days),
+            }}
 
 
 def _lines(handle: BinaryIO, digest: Any) -> Iterator[bytes | None]:
@@ -566,7 +591,10 @@ def compact_day(raw: Path, day: date, directory: Path, reach_source: Any = None)
             builder.finish()
         meta = builder.summary()
         meta["hash"] = digest.hexdigest()
-        meta["compact"] = f"{day.isoformat()}-{meta['hash'][:12]}-c{COMPACT_VERSION}.jsonl"
+        if builder.reach_counts["backfilled"]:
+            meta["feature_hash"] = builder.feature_hash.hexdigest()
+        tag = meta["hash"][:12] + meta.get("feature_hash", "")[:12]
+        meta["compact"] = f"{day.isoformat()}-{tag}-c{COMPACT_VERSION}.jsonl"
         meta["compact_version"] = COMPACT_VERSION
         replace_state_file(temporary, directory / meta["compact"])
     except BaseException:
@@ -625,6 +653,7 @@ class RecordedStore:
         self.live_data = Path(live_data)
         self.bars = Path(root) / "webull" / "bars"
         self._reach_source: Any = None
+        self._backfill_id: str | None = None
         self.index_path = self.directory / "index.json"
         loaded = _read_json(self.index_path)
         days = loaded.get("days") if isinstance(loaded, dict) else None
@@ -637,6 +666,8 @@ class RecordedStore:
 
     def _current(self, entry: dict[str, Any] | None, stat: os.stat_result) -> bool:
         return (entry is not None and entry.get("compact_version") == COMPACT_VERSION
+                and (entry.get("backfill_id") == self._backfill_id or not any(
+                    entry.get("reach_evidence", {}).get(k) for k in ("missing", "backfilled")))
                 and entry.get("raw_size") == stat.st_size and entry.get("raw_mtime_ns") == stat.st_mtime_ns
                 and (self.directory / str(entry["compact"])).is_file())
 
@@ -644,6 +675,17 @@ class RecordedStore:
                 protect: Iterable[str] = ()) -> dict[str, Any]:
         """Compact every completed trading day not yet compacted (oldest first) until the deadline."""
         self.today = today
+        # Only pre-range recordings can be enriched. A recorded "unmeasured"
+        # observation stays unmeasured, even if the later download has bars.
+        extra = completed_backfill(self.bars.parent)
+        self._backfill_id = None
+        self._reach_source = None
+        if extra is not None:
+            pages = hashlib.sha256()
+            for path in sorted(extra.glob("*-M5/*.json.gz")):
+                stat = path.stat()
+                pages.update(f"{path.parent.name}/{path.name}:{stat.st_size}:{stat.st_mtime_ns};".encode())
+            self._backfill_id = pages.hexdigest()
         raws: dict[str, Path] = {}
         if self.live_data.is_dir():
             for path in self.live_data.glob("*.jsonl"):
@@ -667,10 +709,11 @@ class RecordedStore:
                 pending.append(key)
                 continue
             rolling = self.bars.with_name("forward-bars")
-            if self._reach_source is None and (self.bars.is_dir() or rolling.is_dir()):
+            if self._reach_source is None and (self.bars.is_dir() or rolling.is_dir() or extra is not None):
                 from .selection_signals import SelectionArchive
-                self._reach_source = SelectionArchive(self.bars, supplemental=rolling)
+                self._reach_source = SelectionArchive(self.bars, supplemental=rolling, backfill=extra)
             meta = compact_day(raws[key], day, self.directory, self._reach_source)
+            meta["backfill_id"] = self._backfill_id
             meta["raw_size"], meta["raw_mtime_ns"] = stat.st_size, stat.st_mtime_ns
             if entry is not None and entry.get("compact") != meta["compact"]:
                 (self.directory / str(entry["compact"])).unlink(missing_ok=True)
@@ -679,20 +722,13 @@ class RecordedStore:
             compacted += 1
         self._prune(today, set(protect))
         completed = self.days()
-        reach: Counter[str] = Counter()
-        for item in completed:
-            reach.update(item.get("reach_evidence") or {})
+        archive = _coverage(completed)
         return {"raw_days": len(raws), "completed_days": len(completed), "compacted_now": compacted,
                 "pending_compaction": pending, "partial_days": sorted(partial),
                 "eligible_days": sum(bool(item["eligible"]) for item in completed),
-                "band_eligible_days": sum(item["band_entry_steps"] > 0 for item in completed),
-                "reach_evidence": dict(reach),
-                "entry_evidence": {
-                    "confirmed_short_orders": sum(len(item.get("short_fills", {})) for item in completed),
-                    "seeded_decision_days": sum(bool(item["seeded_start"] and item["band_decisions"]) for item in completed),
-                    "share_refusal_steps": sum(item["share_refusal_steps"] for item in completed),
-                    "extended_allocation_checks": sum(item["extended_allocation_checks"] for item in completed),
-                }}
+                "band_eligible_days": archive["eligible_days"],
+                "reach_evidence": archive["reach_evidence"], "entry_evidence": archive["entry_evidence"],
+                "replay_window": _coverage(seeded_window(completed[-180:]))}
 
     def _prune(self, today: date, protect: set[str]) -> None:
         cutoff = today - timedelta(days=KEEP_CALENDAR_DAYS)
@@ -720,6 +756,8 @@ class RecordedStore:
                 from .logger_evidence import board_fingerprint
                 board = board_fingerprint(self.live_data, key)
                 fingerprint = str(entry.get("hash", ""))[:16]
+                if entry.get("feature_hash"):
+                    fingerprint = hashlib.sha256((fingerprint + entry["feature_hash"]).encode()).hexdigest()[:16]
                 if board != "missing":
                     fingerprint = hashlib.sha256((fingerprint + board).encode()).hexdigest()[:16]
                 found.append({**entry, "fingerprint": fingerprint, "board_fingerprint": board})

@@ -287,9 +287,14 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
     state.update(tier="recorded", history_bundle=history)
     recorded = state["recorded"] = describe(store, summary, gates["min_eligible_days"])
     if config.timed_trailing_mode:
-        recorded["eligible_days"] = summary["band_eligible_days"]
-        recorded["entry_evidence"] = summary["entry_evidence"]
-        recorded["reach_evidence"] = summary["reach_evidence"]
+        # The release seed and the 180-session ceiling restrict the baseline replay.
+        # Older in-band books and borrow decisions are archive coverage only.
+        recorded["archive_coverage"] = {
+            "completed_days": summary["completed_days"], "eligible_days": summary["band_eligible_days"],
+            "first_day": recorded["first_day"], "last_day": recorded["last_day"],
+            "entry_evidence": summary["entry_evidence"], "reach_evidence": summary["reach_evidence"],
+        }
+        recorded.update(summary["replay_window"])
         recorded["entry_policy"] = entry_policy(config)
         recorded["notes"] = [
             "eligible days have a 09:30 to before 09:33 ET in-band candidate and a matching fresh in-band book; "
@@ -328,7 +333,11 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
         if stopped is not None:
             return stopped
     eligible, required = recorded["eligible_days"], gates["min_eligible_days"]
-    if eligible < required:
+    # A mature archive can still diagnose gaps in a new release's initial sessions.
+    # Its old days cannot satisfy the actual window's search requirement in start().
+    diagnostic = (config.timed_trailing_mode and recorded["completed_days"]
+                  and recorded["archive_coverage"]["eligible_days"] >= required)
+    if eligible < required and not diagnostic:
         completed = recorded["completed_days"]
         rate = _rate(eligible, completed, 1.0) if completed else 1.0
         return _finish(pipeline, state, "blocked_data",
@@ -404,6 +413,14 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
         verified = [(day, int(base["by_day"].get(day, {}).get("trades", 0))) for day in members]
         main_days = {row["day"] for row in base.get("logger_evidence", {}).get("rows", []) if row["main"]}
         recorded["baseline_main_trades"] = len(main_days)
+        if recorded["eligible_days"] < gates["min_eligible_days"]:
+            recorded["baseline_trades"] = base["trades"]
+            have, required = recorded["eligible_days"], gates["min_eligible_days"]
+            return _finish(pipeline, state, "blocked_trades",
+                           f"{have} of {required} eligible days in the current replay window, "
+                           f"{base['trades']} baseline trades. Earlier recordings count only toward archive coverage.",
+                           _progress("collecting_days", have, required, "eligible days",
+                                     _rate(have, len(members)), "checks baseline coverage before searching"))
         plan = plan_window(verified, quotas, folds=FOLDS, after=prior, max_training_days=gates["max_training_days"],
                            main_days=main_days, min_main=MIN_MAIN_TRADES)
         if plan["ok"]:

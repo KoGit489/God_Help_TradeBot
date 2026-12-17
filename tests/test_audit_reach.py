@@ -100,3 +100,68 @@ def test_short_audit_deduplicates_supplemental_pages_and_counts_adverse_ties(tmp
                                                           ambiguous_stops=1, neither=0, target_rate=.5)
     assert result["quarters"]["2026-Q4"] == result["complete_paths"]
     assert result["complete_paths"]["gated"]["distinct_symbols"] == 2
+
+
+def test_dual_study_reads_each_ticker_once_and_excludes_same_day_discoveries(tmp_path, monkeypatch):
+    from god_help_tradebot.reach_study import audit_both
+
+    day = date(2026, 12, 7)
+    for symbol in ("NEW", "OLD", "UNKNOWN"):
+        _archive(tmp_path, symbol, day)
+    _archive(tmp_path, "DROP", day, previous_close=11)
+    read = []
+    original = SelectionArchive._load
+
+    def record(archive, symbol):
+        if symbol not in archive.cache:
+            read.append(symbol)
+        return original(archive, symbol)
+
+    monkeypatch.setattr(SelectionArchive, "_load", record)
+    result = audit_both(tmp_path, day, day, first_seen={"NEW": day.isoformat(), "OLD": "2026-12-04",
+                                                       "DROP": "2026-12-08"})
+    assert len(read) == len(set(read)) == 4
+    assert result["long"]["baseline"]["symbol_days"] == 3
+    assert result["long"]["after_first_seen"]["gated"]["symbol_days"] == 1
+    assert result["long"]["after_first_seen"]["quarters"]["2026-Q4"]["gated"]["targets"] == 1
+    assert result["short"]["baseline"]["symbol_days"] == 1
+    assert result["short"]["after_first_seen"]["baseline"]["target_rate"] is None
+    assert not any(side["promotion_eligible"] for side in result.values())
+
+
+def test_merge_symbol_batches_counts_days_once_without_rereading_any_pages(tmp_path, monkeypatch):
+    from god_help_tradebot.reach_study import audit_both, merge_reports
+
+    day = date(2026, 12, 7)
+    _archive(tmp_path, "WIN", day)
+    _archive(tmp_path, "BOTH", day, outcome="both", count=60)
+    _archive(tmp_path, "PRE", day, pre_high=11)
+    _archive(tmp_path, "DOWN", day, previous_close=11)
+    seen = {"WIN": "2026-12-04", "BOTH": day.isoformat(), "DOWN": "2026-12-01"}
+    reference = audit_both(tmp_path, day, day, first_seen=seen)
+    batches = [audit_both(tmp_path, day, day, symbols=symbols, first_seen=seen)
+               for symbols in (["BOTH"], ["DOWN", "PRE"], ["WIN", "WIN"])]
+    mismatch = audit_both(tmp_path, day, day + timedelta(days=1), symbols=["PRE"])
+    monkeypatch.setattr(SelectionArchive, "_load", lambda *args: pytest.fail("Re-read bars while merging"))
+    loaded = json.loads(json.dumps(batches, allow_nan=False))
+    assert merge_reports(iter(loaded)) == reference
+    assert merge_reports([merge_reports(loaded[:2], keep_partial=True), loaded[2]]) == reference
+    assert reference["long"]["gated"]["target_rate"] == .5
+    assert reference["long"]["complete_paths"]["gated"]["target_rate"] == 1
+    assert reference["long"]["gated"]["days"] == 1
+    with pytest.raises(ValueError, match="Overlapping"):
+        merge_reports([loaded[0], loaded[0]])
+    with pytest.raises(ValueError, match="mismatched"):
+        merge_reports([loaded[0], mismatch])
+    with pytest.raises(ValueError, match="explicit"):
+        merge_reports([reference])
+
+
+def test_discovery_file_accepts_roster_or_mapping(tmp_path):
+    dates = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" / "audit_reach.py"))["_discovery_dates"]
+    path = tmp_path / "seen.json"
+    path.write_text(json.dumps({"TEST": "2026-12-04"}))
+    assert dates(path) == {"TEST": "2026-12-04"}
+    path.write_text(json.dumps({"roster": [{"symbol": "TEST", "first_seen": "2026-12-07"},
+                                           {"symbol": "TEST", "first_seen": "2026-12-04"}]}))
+    assert dates(path) == {"TEST": "2026-12-04"}

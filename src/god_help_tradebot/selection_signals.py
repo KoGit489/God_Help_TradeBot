@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 from array import array
@@ -384,12 +385,28 @@ class LiveSelectionSignals:
         return result
 
 
+def completed_backfill(webull: Path) -> Path | None:
+    """Do not change past replay inputs as each day of a rolling download arrives."""
+    path = webull / "backfill.json"
+    try:
+        state = json.loads(path.read_bytes())
+        if (state.get("version") == 1 and state.get("status") in ("finished", "finished_with_gaps")
+                and state.get("jobs") == [] and state.get("promotion_eligible") is False):
+            return webull / "backfill-bars"
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
 class SelectionArchive:
     """Small LRU over unadjusted M5 archives, never substituting daily/M1 bars."""
 
-    def __init__(self, root: Path, check: Callable[[], None] | None = None, *, supplemental: Path | None = None) -> None:
+    def __init__(self, root: Path, check: Callable[[], None] | None = None, *, supplemental: Path | None = None,
+                 backfill: Path | None = None, tracking: Path | None = None) -> None:
         self.root = root
         self.supplemental = supplemental
+        self.backfill = backfill
+        self.tracking = tracking
         self.check = check
         self.cache: OrderedDict[str, tuple[array[float], array[float]]] = OrderedDict()
         self.cache_bytes = 0
@@ -406,6 +423,36 @@ class SelectionArchive:
             conflicts: set[float] = set()
             paths = [path for base in (self.root, self.supplemental) if base is not None
                      for path in (base / f"{symbol}-M5").glob("*.json")]
+            for compressed in (self.backfill, self.tracking):
+                if compressed is None:
+                    continue
+                for path in sorted((compressed / f"{symbol}-M5").glob("*.json.gz")):
+                    if self.check is not None:
+                        self.check()
+                    if path.is_symlink() or path.parent.is_symlink() or path.stat().st_size > 102400:
+                        raise ValueError("invalid compressed page")
+                    with gzip.open(path, "rb") as stream:
+                        raw = stream.read(256 * 1024 + 1)
+                    if len(raw) > 256 * 1024:
+                        raise ValueError("inflated page exceeds limit")
+                    page = json.loads(raw)
+                    rows = page.get("ohlcv")
+                    if (page.get("version") != 1 or page.get("source") != "Webull OpenAPI"
+                            or page.get("adjustment") != "unadjusted" or page.get("symbol") != symbol
+                            or page.get("timespan") != "M5" or page.get("sessions") != ["PRE", "RTH"]
+                            or not isinstance(rows, list) or len(rows) > 1200):
+                        raise ValueError("incompatible compressed page")
+                    for row in rows:
+                        if (not isinstance(row, list) or len(row) != 6 or type(row[0]) is not int
+                                or not page["start"] <= row[0] < page["end"] or row[0] % 300
+                                or not all(type(v) in (float, int) and isfinite(v) for v in row[1:])
+                                or not 0 < row[3] <= row[1] <= row[2] or not row[3] <= row[4] <= row[2] or row[5] < 0):
+                            raise ValueError("invalid compressed M5 print")
+                        instant, record = row[0], tuple(row[1:])
+                        if unique.setdefault(instant, record) != record:
+                            conflicts.add(instant)
+                    if len(unique) > 100_000:
+                        raise ValueError("selection archive exceeds 100000 rows per symbol")
             for path in sorted(paths):
                 if self.check is not None:
                     self.check()

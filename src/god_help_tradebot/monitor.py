@@ -2239,6 +2239,10 @@ class MonitorLoop:
         summary.entries.append(order)
         self._allocation_event(allocation, summary, "allocation_chunk", f"submitted {order.quantity}; awaiting priced fills")
 
+    def _snapshot_time(self) -> datetime:
+        """Clock used to validate discovery inputs, distinct from the later order check in replay."""
+        return self._now()
+
     def _maybe_enter(self, summary: LoopSummary) -> None:
         if self.performance_store is not None and self.performance_store.data.get("allocation") is not None:
             return
@@ -2318,12 +2322,12 @@ class MonitorLoop:
             checked = []
             for snapshot in snapshots:
                 try:
-                    snapshot = validate(snapshot, self._now())
+                    snapshot = validate(snapshot, self._snapshot_time())
                 except ValueError as error:
                     summary.events.append(LoopEvent("selection_signal_wait", snapshot.symbol, str(error)))
                     snapshot = without_signals(snapshot)
                 try:
-                    checked.append(validate_reach(snapshot, self._now()))
+                    checked.append(validate_reach(snapshot, self._snapshot_time()))
                 except ValueError as error:
                     summary.events.append(LoopEvent("reach_evidence_wait", snapshot.symbol, str(error)))
                     checked.append(without_reach(snapshot))
@@ -2343,7 +2347,7 @@ class MonitorLoop:
                     if self.config.timed_trailing_mode:
                         if not self._scan_started_preopen or chosen[1]:
                             return
-                        self._opening_pick = (now, chosen[0], snapshots)
+                        self._opening_pick = (min(now, self._snapshot_time()), chosen[0], snapshots)
                     self._arm_prepop(chosen, today, summary)
                     return
                 blocked, entries, events = len(self._entry_blocked), len(summary.entries), len(summary.events)
