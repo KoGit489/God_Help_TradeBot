@@ -127,7 +127,7 @@ def _optional_number(value: Any) -> float | None:
 
 
 def research_strategy(config: BotConfig) -> BotConfig:
-    """Keep explicitly requested archived peak studies; always pin current regular trailing runs."""
+    """Keep explicitly requested archived peak studies; pin the current opening bracket policy."""
     return config if config.daily_peak_mode and not config.timed_trailing_mode else regular_session_strategy(config)
 
 
@@ -1156,7 +1156,9 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             for raw in step.get("snapshots", []) if config.timed_trailing_mode else rows:
                 snapshot = _snapshot_from(raw, when=when)
                 quote = quote_map.get(snapshot.symbol)
-                if quote is not None:
+                # Discovery ranks the original roster before the execution book is requested.
+                # Repricing only the checked symbols here changes which book the replay needs.
+                if quote is not None and not (config.timed_trailing_mode and "selection_checks" in step):
                     snapshot = replace(snapshot, bid=float(quote.bid), ask=float(quote.ask))
                 snapshots.append(snapshot)
         if loop.recorded_decisions:

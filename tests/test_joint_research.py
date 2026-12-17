@@ -528,3 +528,22 @@ def test_joint_pipeline_selects_interaction_then_requires_new_day_paired_shadow(
     controller.tick(loop, LoopSummary())
     assert loop._base_config.selection_profile == 0
     assert ledger.data["execution_refinements"]["history"][-1]["logger_failure"]
+
+
+def test_recorded_selection_keeps_discovery_spreads_separate_from_execution(tmp_path):
+    from god_help_tradebot.backtest import run_research_backtest
+    day = date(2026, 12, 9)
+    stamp = rd.at(day, "09:30:05")
+    # Ranking sees a weak bearish read with a wide discovery spread. The later
+    # tight execution book must not move it behind the unquoted alternative.
+    chosen = {**rd.snapshot_row("WEAK", 10, 300000), "change_percent": -3, "bid": 9.6, "ask": 10.4}
+    other = {**rd.snapshot_row("OTHER", 10, 300000), "change_percent": -3, "bid": 9.9, "ask": 10.1}
+    timeline = [{"time": stamp.isoformat(), "snapshots": [other, chosen], "selection_checks": {"WEAK": "down"},
+                 "quotes": [rd.quote_row("WEAK", 10, stamp)]}]
+    for clock in ("09:30:15", "15:59:05", "15:59:15"):
+        when = rd.at(day, clock)
+        timeline.append({"time": when.isoformat(), "quotes": [rd.quote_row("WEAK", 10, when)]})
+    result = run_research_backtest(timeline, regular_session_strategy(BotConfig()), tmp_path, recorded=True)
+    assert result["entry_quote_gaps"] == 0
+    assert result["fallback_trades"] == 1
+    assert read_json(tmp_path / "execution.json")["trades"][0]["symbol"] == "WEAK"

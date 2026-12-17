@@ -212,7 +212,7 @@ with gaps, stays in the window.
 
 Startup must include `[joint_research_ready] rules=joint-signal-blends-v1`.
 `research/report.json` explains the current blocker; `strategy-lab.json` includes
-logger metrics and joint-search progress. Research rules v27 and compaction version 10
+logger metrics and joint-search progress. Research rules v28 and compaction version 10
 invalidate prior results. Deployment archives application logs, resets review batches and
 preserves the account ledger and raw market data. Accepted promotions apply
 only while flat, survive restart, and roll back on live P&L/drawdown or logger

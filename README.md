@@ -151,7 +151,9 @@ The sandbox strategy (`bracket-target-weakest-v1`) trades at most one ticker per
   alternatives emphasize volume/flow or follow-through/news. Screening, inverse fallback,
   signal quorum, double confirmation, sizing, stops and fills run through the production
   monitor, not an end-of-day winner picker. Books, confirmations, trend checks and observed
-  entry size refusals are grouped by decision. A missing trend check is not a neutral tape.
+  entry size refusals are grouped by decision. Ranking uses the original discovery spread.
+  Later execution books determine eligibility and modeled fills without changing that ranking.
+  A missing trend check is not a neutral tape.
   Completed historical observations seed the
   actual starting logger/adaptive state. Final lists grade outcomes, and influence later
   reviews only after their recorded capture time, never the earlier selection.
