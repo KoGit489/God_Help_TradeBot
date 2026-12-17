@@ -6,9 +6,10 @@ from .peak import THRESHOLD_BOUNDS
 
 # Ledger epoch for the regular-session main + fallback strategy. A ledger carrying any other
 # label is archived and its win-rate reviews restarted once, so those loggers start from a clean slate.
-STRATEGY_EPOCH = "regular-band-trailing-v3"
+STRATEGY_EPOCH = "bracket-target-weakest-v1"
 # Labels still found on recorded trades; Top Mover grading treats them like the current epoch.
-EARLIER_EPOCHS = ("regular-v1", "regular-close-v2", "regular-peak-v3", "regular-trailing-v1", "regular-band-trailing-v2")
+EARLIER_EPOCHS = ("regular-v1", "regular-close-v2", "regular-peak-v3", "regular-trailing-v1", "regular-band-trailing-v2",
+                  "regular-band-trailing-v3")
 REGULAR_SCAN_LEAD_MINUTES = 30
 BAND_MIN_PRICE = 1.0
 BAND_MAX_PRICE = 20.0
@@ -91,7 +92,7 @@ class BotConfig:
     study_auto_improve: bool = True
     trade_review_enabled: bool = True
     daily_peak_mode: bool = False  # Compatibility name for the regular-session strategy.
-    timed_trailing_mode: bool = False
+    timed_trailing_mode: bool = False  # Persisted compatibility key for the opening bracket strategy.
     native_stop_orders: bool = False
     # Regular-session cap per Eastern market day, main and fallback combined; 0 disables the cap.
     max_trades_per_day: int = 1
@@ -196,23 +197,26 @@ class BotConfig:
         if self.study_target_winning_days < 1:
             raise ValueError("study_target_winning_days must be at least 1")
         if self.timed_trailing_mode and not self.daily_peak_mode:
-            raise ValueError("timed trailing requires the regular-session strategy")
+            raise ValueError("opening bracket mode requires the regular-session strategy")
 
 
 def regular_session_strategy(config: BotConfig) -> BotConfig:
     """Pin the regular-session contract, even when upgrading an older VPS configuration.
 
     Main and inverse fallback require affordable $1-$20 entries without a hard spread cap. Entries
-    are CORE market orders for the first three minutes, five after entry size rejection. The initial 10% broker
-    stop becomes a fixed 1% trailing stop at 10:00 Eastern. The bot
-    tightens a GTC stop-market order. A position the trail has not closed is
-    sold or covered at market in the session's closing minute (15:59, or the
-    minute before an early close); there is no peak exit and no overnight carry.
+    are CORE market orders for the first three minutes, five after entry size rejection. A main pick
+    must first show the range to reach +30% (`screen.reach_ready`); each of its filled chunks gets a
+    broker-held bracket, a +30% take-profit and a 10% stop-loss priced from that chunk's fills. The
+    first leg to execute ends the trade. The fallback trades the day's absolute weakest read the
+    opposite way with no stop and no target. Anything still open is sold or covered at market in
+    the session's closing minute (15:59, or the minute before an early close); there is no peak
+    exit, no trailing stop and no overnight carry.
     """
     return replace(config, daily_peak_mode=True, timed_trailing_mode=True,
                    scan_lead_minutes=REGULAR_SCAN_LEAD_MINUTES, fallback_after_minutes=0, account_price_priority=False,
                    min_symbol_price=BAND_MIN_PRICE, max_symbol_price=BAND_MAX_PRICE,
                    max_spread_percent=5.0, fallback_max_spread_percent=5.0, spread_cap_enabled=False,
                    highest_score_priority=True, full_account_allocation=True,
-                   allow_shorts=True, allow_fallback=True, paradox_fallback=True, stop_pct=0.10, native_stop_orders=True,
+                   allow_shorts=True, allow_fallback=True, paradox_fallback=True, stop_pct=0.10, target_pct=0.30,
+                   native_stop_orders=True,
                    trade_review_enabled=True, research_enabled=True, max_trades_per_day=1)

@@ -11,15 +11,22 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from math import isfinite
 from pathlib import Path
+from statistics import median
 from typing import Any, Callable, TypeGuard, TypedDict, cast
 
 from .broker import US_STOCK_CATEGORY, is_rate_limit_error
+from .config import BotConfig
 from .orderflow import market_time
 from .patterns import Bar, bars_from_response
 from .schedule import EASTERN, get_trading_session
-from .screen import MarketSnapshot, explosive_score
+from .screen import (MarketSnapshot, explosive_score, fallback_read_score, reach_ready, screen_candidates,
+                     screen_prepop_candidates)
 
 SELECTION_RULES = "matched-m5-volume-market-strength-v1"
+REACH_RULES = "prior-rth-median-range-premarket-range-v1"
+# A prior regular session counts toward the reach evidence only when at least 60 of its 77 completed
+# M5 bars (09:30-15:55) were printed, starting with the 09:30 bar, as in the study that set the gate.
+REACH_MIN_SESSION_FRACTION = 60 / 77
 INTERVAL = timedelta(minutes=5)
 LOOKBACK = timedelta(days=21)
 MIN_HISTORY = 3
@@ -36,12 +43,57 @@ class SignalValues(TypedDict):
     selection_rules: str
 
 
+class ReachValues(TypedDict):
+    prior_session_range: float | None
+    premarket_range: float | None
+    reach_asof: str | None
+    reach_rules: str | None
+
+
+NO_REACH: ReachValues = {"prior_session_range": None, "premarket_range": None, "reach_asof": None, "reach_rules": None}
+
+
 def _object(value: Any) -> TypeGuard[dict[str, Any]]:
     return isinstance(value, dict)
 
 
 def _series(value: Any) -> TypeGuard[list[dict[str, Any]]]:
     return isinstance(value, list) and all(map(_object, cast(list[object], value)))
+
+
+def m5_bars(payload: Any, symbol: str) -> list[Bar]:
+    """Validate one requested M5 series before assigning its evidence to a ticker."""
+    def matches(row: dict[str, Any]) -> bool:
+        return (str(row.get("symbol", symbol)).upper() == symbol
+                and str(row.get("timespan", "M5")).upper() == "M5"
+                and not row.get("partial") and row.get("complete") is not False)
+
+    if _object(payload):
+        if not matches(payload):
+            raise ValueError("incomplete or mismatched M5 response")
+        payload = payload.get("result", payload.get("data"))
+    if not _series(payload) or len(payload) > 1:
+        raise ValueError("invalid M5 series")
+    if not payload:
+        return []
+    group = payload[0]
+    rows = group.get("result", group.get("data"))
+    if (not matches(group) or not _series(rows) or len(rows) > 1200
+            or any(not matches(row) for row in rows)):
+        raise ValueError("incomplete or mismatched M5 series")
+    # The generic parser substitutes zero for missing values. Never count these
+    # as observed volume, or a boolean as a price, in either live or archived data.
+    valid = []
+    for row in rows:
+        try:
+            if all(not isinstance(row[k], bool) and isfinite(float(row[k]))
+                   for k in ("open", "high", "low", "close", "volume")):
+                valid.append(row)
+        except (KeyError, ValueError, TypeError, OverflowError):
+            continue
+    if rows and not valid:
+        raise ValueError("no usable M5 prices or volumes")
+    return bars_from_response([{"result": valid}])
 
 
 def window(when: datetime) -> tuple[datetime, datetime] | None:
@@ -157,18 +209,104 @@ def without_signals(snapshot: MarketSnapshot) -> MarketSnapshot:
                    selection_history_days=0, selection_asof=None, selection_rules=None)
 
 
+def reach_cutoff(when: datetime) -> datetime | None:
+    """Reach evidence uses completed M5 bars through the open at the latest: the premarket is over by then."""
+    if when.tzinfo is None:
+        raise ValueError("reach evidence requires an aware decision time")
+    when = when.astimezone(EASTERN)
+    session = get_trading_session(when.date())
+    if session is None or when >= session.market_close:
+        return None
+    end = min(when.replace(minute=when.minute // 5 * 5, second=0, microsecond=0), session.market_open)
+    return end if end > end.replace(hour=4, minute=0) else None
+
+
+def reach(bars: list[Bar], when: datetime) -> ReachValues:
+    """How far the stock has been moving: can it plausibly travel +30% today?
+
+    `prior_session_range` is the median, over the up-to-five most recent earlier days with bars (at least three
+    complete regular sessions), of (session high - session low) / 09:30 open, in percent. `premarket_range` is
+    today's 04:00-09:30 high / low - 1, in percent. Bars after the cutoff never contribute.
+    """
+    end = reach_cutoff(when)
+    if end is None:
+        return dict(NO_REACH)  # type: ignore[return-value]
+    # No-trade placeholders are not prints, even if their prices differ.
+    rows = {stamp: bar for stamp, bar in _rows(bars, end).items() if bar.volume > 0}
+    if not rows:
+        return dict(NO_REACH)  # type: ignore[return-value]
+    today = end.date()
+    premarket = [bar for stamp, bar in rows.items() if stamp.date() == today and stamp >= end.replace(hour=4, minute=0)]
+    ranges: list[float] = []
+    for day in sorted({stamp.date() for stamp in rows if stamp.date() < today}, reverse=True)[:MAX_HISTORY]:
+        session = get_trading_session(day)
+        if session is None:
+            continue
+        last = session.market_close - INTERVAL
+        regular = sorted((stamp, bar) for stamp, bar in rows.items() if session.market_open <= stamp < last)
+        expected = (last - session.market_open) / INTERVAL
+        if not regular or regular[0][0] != session.market_open or len(regular) < expected * REACH_MIN_SESSION_FRACTION:
+            continue
+        ranges.append((max(bar.high for _, bar in regular) - min(bar.low for _, bar in regular))
+                      / regular[0][1].open * 100)
+    return {
+        "prior_session_range": median(ranges) if len(ranges) >= MIN_HISTORY else None,
+        "premarket_range": (max(bar.high for bar in premarket) / min(bar.low for bar in premarket) - 1) * 100
+        if premarket else None,
+        "reach_asof": end.isoformat(), "reach_rules": REACH_RULES,
+    }
+
+
+def validate_reach(snapshot: MarketSnapshot, when: datetime | None = None) -> MarketSnapshot:
+    """Reach evidence must come from this trading day's completed bars, never after the decision."""
+    values = (snapshot.prior_session_range, snapshot.premarket_range)
+    if snapshot.reach_rules is None and snapshot.reach_asof is None and values == (None, None):
+        return snapshot
+    stamp = market_time(snapshot.reach_asof)
+    if (snapshot.reach_rules != REACH_RULES or stamp is None or stamp.minute % 5 or stamp.second or stamp.microsecond
+            or any(value is not None and (type(value) not in (int, float) or not isfinite(value) or value < 0)
+                   for value in values)):
+        raise ValueError("invalid reach evidence")
+    if when is not None:
+        cutoff = reach_cutoff(when)
+        if cutoff is None or stamp.date() != cutoff.date() or stamp > cutoff or stamp <= cutoff.replace(hour=4, minute=0):
+            raise ValueError("reach evidence does not belong to this decision")
+    return snapshot
+
+
+def without_reach(snapshot: MarketSnapshot) -> MarketSnapshot:
+    return replace(snapshot, **NO_REACH)
+
+
+def history_priorities(snapshots: list[MarketSnapshot], config: BotConfig) -> tuple[list[str], list[str]]:
+    """Rank the two research cohorts before the budgeted live quote and confirmation checks."""
+    # Bearish momentum cannot qualify for main. Keep potential longs without
+    # reach data in the queue so we can measure them in the first place.
+    longs = screen_prepop_candidates(snapshots, config) + screen_candidates(snapshots, config)
+    longs.sort(key=lambda candidate: (not reach_ready(candidate.snapshot), -candidate.score))
+    weak = sorted((score, s.symbol) for s in snapshots
+                  if (score := fallback_read_score(s, config)) is not None)
+    return (list(dict.fromkeys(item.snapshot.symbol for item in longs)),
+            list(dict.fromkeys(symbol for _, symbol in weak)))
+
+
 class LiveSelectionSignals:
     """Bounded read-only collection: shared benchmarks and three rotating symbols per scan."""
 
     def __init__(self) -> None:
         self.cache: OrderedDict[str, tuple[datetime, list[Bar]]] = OrderedDict()
+        self.reach: dict[str, ReachValues] = {}
+        self.reach_day: Any = None
         self.offset = 0
 
-    def enrich(self, broker: Any, snapshots: list[MarketSnapshot], when: datetime) -> list[MarketSnapshot]:
+    def enrich(self, broker: Any, snapshots: list[MarketSnapshot], when: datetime,
+               config: BotConfig | None = None) -> list[MarketSnapshot]:
         bounds = window(when)
         if bounds is None or not snapshots:
             return snapshots
         cutoff = bounds[1]
+        if self.reach_day != cutoff.date():
+            self.reach, self.reach_day = {}, cutoff.date()
         ordered = sorted(snapshots, key=lambda s: (max(explosive_score(s), explosive_score(s, "short")), s.symbol))
         # Cover both the strongest main reads and weakest fallback reads before
         # moving inward, rather than favoring alphabetically early tickers.
@@ -177,8 +315,17 @@ class LiveSelectionSignals:
             priority.extend((ordered[-1 - index].symbol, ordered[index].symbol))
         symbols = list(dict.fromkeys(priority))
         offset = self.offset % len(symbols)
+        preferred = symbols[:2]
+        if config is not None and config.timed_trailing_mode:
+            main, weak = history_priorities(snapshots, config)
+            preferred = main[:1] + weak[:1]
+            preferred.extend(symbol for symbol in main if symbol not in self.reach)
+            preferred.extend(main)
+            preferred.extend(weak)
+        else:
+            preferred.extend(s.symbol for s in reversed(ordered) if s.symbol not in self.reach)
         selected: list[str] = []
-        for symbol in dict.fromkeys(symbols[:2] + symbols[offset:] + symbols[:offset]):
+        for symbol in dict.fromkeys(preferred + symbols[offset:] + symbols[:offset]):
             cached = self.cache.get(symbol)
             if cached is None or cached[0] != cutoff:
                 selected.append(symbol)
@@ -193,33 +340,38 @@ class LiveSelectionSignals:
             self.cache.move_to_end(symbol)
             try:
                 response = broker.session.data_client.market_data.get_batch_history_bar(
-                    [symbol], US_STOCK_CATEGORY, "M5", count=1200, real_time_required=True,
+                    [symbol], "US_ETF" if symbol in BENCHMARKS else US_STOCK_CATEGORY, "M5",
+                    count=1200, real_time_required=True,
                     trading_sessions=["PRE", "RTH"], end_time=int(cutoff.timestamp() * 1000) - 1,
                 )
                 if response.status_code != 200:
                     raise RuntimeError(f"HTTP Status: {response.status_code}")
-                payload = response.json()
-                if not _object(payload) or payload.get("partial") or payload.get("complete") is False:
-                    raise ValueError("incomplete bar response")
-                series = payload.get("result", [])
-                if not _series(series) or any(str(row.get("symbol", symbol)).upper() != symbol for row in series):
-                    raise ValueError("mismatched bar response")
-                self.cache[symbol] = (cutoff, bars_from_response(payload))
+                self.cache[symbol] = (cutoff, m5_bars(response.json(), symbol))
+                if symbol not in BENCHMARKS:
+                    found = reach(self.cache[symbol][1], when)
+                    if found["reach_rules"] is not None:
+                        self.reach[symbol] = found
             except Exception as error:
                 if is_rate_limit_error(error):
                     raise
                 LOG.warning("[selection_signal_wait] %s %s; no new signal evidence", symbol, type(error).__name__)
         while len(self.cache) > 402:
             self.cache.popitem(last=False)
+        while len(self.reach) > 400:
+            self.reach.pop(next(iter(self.reach)))
         benchmarks = {s: self.cache[s][1] for s in BENCHMARKS if s in self.cache and self.cache[s][0] == cutoff}
         result: list[MarketSnapshot] = []
         for snapshot in snapshots:
             cached = self.cache.get(snapshot.symbol)
             bars = cached[1] if cached is not None and cached[0] == cutoff else []
-            result.append(replace(snapshot, **calculate(bars, benchmarks, when)))
+            result.append(replace(snapshot, **calculate(bars, benchmarks, when),
+                                  **self.reach.get(snapshot.symbol, NO_REACH)))
         LOG.info("[selection_signals] rules=%s candidates=%s matched_volume=%s market_strength=%s; missing inputs leave ranking unchanged",
                  SELECTION_RULES, len(result), sum(s.same_time_relative_volume is not None for s in result),
                  sum(s.market_relative_strength is not None for s in result))
+        LOG.info("[reach_evidence] rules=%s candidates=%s measured=%s ready=%s",
+                 REACH_RULES, len(result), sum(s.reach_rules is not None for s in result),
+                 sum(reach_ready(s) for s in result))
         return result
 
 
@@ -233,7 +385,7 @@ class SelectionArchive:
         self.cache_bytes = 0
         self.coverage = {"snapshots": 0, "matched_volume": 0, "market_strength": 0}
 
-    def bars(self, symbol: str, when: datetime) -> list[Bar]:
+    def _load(self, symbol: str) -> tuple[array[float], array[float]]:
         from .historical_inputs import valid_symbol
         if not valid_symbol(symbol):
             raise ValueError("invalid selection archive symbol")
@@ -266,7 +418,17 @@ class SelectionArchive:
                 _, (old_times, old_values) = self.cache.popitem(last=False)
                 self.cache_bytes -= (len(old_times) + len(old_values)) * 8
         self.cache.move_to_end(symbol)
-        times, values = self.cache[symbol]
+        return self.cache[symbol]
+
+    @staticmethod
+    def _between(times: array[float], values: array[float], start: datetime, last: datetime) -> list[Bar]:
+        left = bisect_left(times, start.timestamp())
+        right = bisect_right(times, last.timestamp())
+        return [Bar(datetime.fromtimestamp(times[i], EASTERN).isoformat(), *values[i * 5:i * 5 + 5])
+                for i in range(left, right)]
+
+    def bars(self, symbol: str, when: datetime) -> list[Bar]:
+        times, values = self._load(symbol)
         bounds = window(when)
         if bounds is None:
             return []
@@ -275,10 +437,18 @@ class SelectionArchive:
         first = bisect_left(times, bounds[0].timestamp())
         if first == len(times) or times[first] != bounds[0].timestamp():
             return []
-        left = bisect_left(times, (when - LOOKBACK).timestamp())
-        right = bisect_right(times, (when - INTERVAL).timestamp())
-        return [Bar(datetime.fromtimestamp(times[i], EASTERN).isoformat(), *values[i * 5:i * 5 + 5])
-                for i in range(left, right)]
+        return self._between(times, values, when - LOOKBACK, when - INTERVAL)
+
+    def reach(self, symbol: str, when: datetime) -> ReachValues:
+        """The live reach evidence recomputed from archived bars that had completed by `when`."""
+        cutoff = reach_cutoff(when)
+        if cutoff is None:
+            return dict(NO_REACH)  # type: ignore[return-value]
+        times, values = self._load(symbol)
+        found = reach(self._between(times, values, cutoff - LOOKBACK, cutoff - INTERVAL), cutoff)
+        if found["prior_session_range"] is None and found["premarket_range"] is None:
+            return dict(NO_REACH)  # type: ignore[return-value]
+        return found
 
     def features(self, symbol: str, when: datetime) -> SignalValues:
         bars = self.bars(symbol, when)
@@ -297,6 +467,8 @@ class SelectionArchive:
         for step in steps:
             when = datetime.fromisoformat(step["time"])
             for row in step.get("snapshots", []):
+                if "reach_rules" not in row:
+                    row.update(self.reach(row["symbol"], when))
                 if row.get("selection_rules") is not None:
                     continue
                 features = self.features(row["symbol"], when)

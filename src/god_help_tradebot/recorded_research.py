@@ -33,7 +33,7 @@ from .recorded_history import combine_days, paired_bootstrap, plan_window, windo
 from .research import (BOUNDS, EXECUTION_RULES, POLICY, RECORDED_GATES, RECORDED_MINIMUMS, STRESS_SCENARIOS,
                        TERMINAL_STAGES, _archive_report, _candidate_version, _config_from, acceptable,
                        fixed_fingerprint, read_json, valid_parameters, write_json)
-from .research import entry_policy, research_parameters, research_variants
+from .research import MIN_MAIN_TRADES, entry_policy, research_parameters, research_variants, target_comparison
 from .schedule import EASTERN
 
 SOURCE = "bot-recorder"
@@ -187,8 +187,8 @@ def failed_gate(baseline: dict[str, Any], candidate: dict[str, Any], minimum: in
             return f"the {name} replay lacks recorded peak inputs"
         if result.get("truncated_peak_replay"):
             return f"the {name} replay needed a later price path than the recorder captured"
-        if result.get("trailing_quote_gaps") or result.get("truncated_trailing_replay"):
-            return f"the {name} trailing replay has missing price-path evidence or an unobserved exit"
+        if result.get("exit_quote_gaps") or result.get("truncated_exit_replay"):
+            return f"the {name} replay has missing price-path evidence or an unobserved exit"
         if result.get("borrow_gaps") or result.get("review_seed_gaps"):
             return f"the {name} lacks observed borrow decisions or the starting logger review state"
         if result.get("trades", 0) < minimum:
@@ -209,6 +209,8 @@ def failed_gate(baseline: dict[str, Any], candidate: dict[str, Any], minimum: in
         from .logger_evidence import logger_comparison
         if not logger_comparison(baseline, candidate):
             return "all three logger targets need complete boards, >=5 samples each, >=4/5 in every full batch, and no coverage/rate regression"
+        if not target_comparison(baseline, candidate, improvement=improvement):
+            return "main target triggers and realized +30% rates must not fall; same-session exits and realized targets in training and shadow are required"
     return "a metric is not finite"
 
 
@@ -284,17 +286,20 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
     if config.timed_trailing_mode:
         recorded["eligible_days"] = summary["band_eligible_days"]
         recorded["entry_evidence"] = summary["entry_evidence"]
+        recorded["reach_evidence"] = summary["reach_evidence"]
         recorded["entry_policy"] = entry_policy(config)
         recorded["notes"] = [
             "eligible days have a 09:30 to before 09:33 ET in-band candidate and a matching fresh in-band book; "
             "the rejection-only extension is not a new selection opportunity; "
             "actual selection also requires affordability against simulated buying power",
             "ranked full-market ordinals in older recordings are not band ranks; unknown ranks stay unknown",
-            "continuous quote replay keeps GTC stops across polls; positions exit at the closing minute, and a "
+            "continuous replay keeps main GTC brackets across polls; fallback has no legs; a closing-minute "
             "market exit whose recorded path ends fills once against the last observed book",
             "missing regular-hours price paths, unresolved exits and overnight carries veto promotion",
             "joint signal blends and exit retry cadence are searched; price band, stops and closing exit are fixed",
             "all three logger targets are required in training, each fold, holdout, stress and prospective shadow",
+            "each period needs five main trades, no target rate regression and no missed closes; "
+            "training and shadow require a whole-trade +30% gross return",
             "short attempts need observed historical borrow; missing borrow, confirmation or trend checks veto promotion",
             "replays model fills, not broker acknowledgments; share-limit refusals apply only at the observed decision and side",
         ]
@@ -382,8 +387,8 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
     if config.timed_trailing_mode:
         members = [item["day"] for item in days]
         base = evaluate(pipeline, members, config)
-        problems = [key for key in ("errors", "missing_signals", "open_exposure", "entry_quote_gaps", "trailing_quote_gaps",
-                                    "truncated_trailing_replay", "borrow_gaps", "review_seed_gaps") if base.get(key)]
+        problems = [key for key in ("errors", "missing_signals", "open_exposure", "entry_quote_gaps", "exit_quote_gaps",
+                                    "truncated_exit_replay", "borrow_gaps", "review_seed_gaps") if base.get(key)]
         if base.get("logger_evidence", {}).get("missing_boards"):
             problems.append("missing_final_boards")
         if problems:
@@ -391,7 +396,10 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
             return _finish(pipeline, state, "blocked_price_path",
                            "continuous baseline cannot validate this window: " + ", ".join(problems))
         verified = [(day, int(base["by_day"].get(day, {}).get("trades", 0))) for day in members]
-        plan = plan_window(verified, quotas, folds=FOLDS, after=prior, max_training_days=gates["max_training_days"])
+        main_days = {row["day"] for row in base.get("logger_evidence", {}).get("rows", []) if row["main"]}
+        recorded["baseline_main_trades"] = len(main_days)
+        plan = plan_window(verified, quotas, folds=FOLDS, after=prior, max_training_days=gates["max_training_days"],
+                           main_days=main_days, min_main=MIN_MAIN_TRADES)
         if plan["ok"]:
             boundaries = [plan["training"][-1], *(fold[-1] for fold in plan["folds"]), plan["holdout"][-1]]
             if any(day not in base["flat_days"] for day in boundaries):
@@ -417,6 +425,12 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
                        f"none of the {len(eligible)} eligible recorded days replayed cleanly (see unverifiable_days)",
                        _progress("baseline_replay", 0, needed, "baseline trades", rate, "waits for clean recorded days"))
     if not plan["ok"]:
+        if plan.get("missing_main"):
+            have = MIN_MAIN_TRADES - plan["missing_main"]
+            return _finish(pipeline, state, "blocked_trades",
+                           f"{plan['reason']}; waiting for complete main logger batches in all five periods",
+                           _progress("collecting_main", have, MIN_MAIN_TRADES, "main trades",
+                                     _rate(len(main_days), len(verified)), "rechecks all contiguous periods"))
         if prior and not plan["holdout"]:
             have = plan["trades"]["holdout"]
             state["prior_holdout_end"] = prior
@@ -467,7 +481,8 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
                        f"searched {search['tested']} bounded variants on {len(training)} training days "
                        f"({base_train['trades']} trades): none beat the baseline on every training gate; the next search needs "
                        f"{gates['search_every_days']} more verified days", None)
-    _, parameters, training_result = max(candidates, key=lambda item: item[0])
+    _, parameters, training_result = max(candidates, key=lambda item: (
+        item[2].get("realized_target_rate", 0) if config.timed_trailing_mode else 0, item[0]))
     members = [*training, *(day for fold in plan["folds"] for day in fold), *plan["holdout"]]
     if config.timed_trailing_mode:
         members = [day for day in fingerprints if min(members) <= day <= max(members)]
@@ -607,7 +622,8 @@ def _shadow(pipeline: Any, state: dict[str, Any], config: BotConfig, candidate: 
             days.append(item["day"])
             base_all = evaluate(pipeline, days, config)
             cand_all = evaluate(pipeline, days, candidate)
-            if paired_count(base_all, cand_all, selection=True) >= need:
+            if (paired_count(base_all, cand_all, selection=True) >= need
+                    and min(base_all.get("main_trades", 0), cand_all.get("main_trades", 0)) >= MIN_MAIN_TRADES):
                 break
         return {"baseline": base_all, "candidate": cand_all, "days": days,
                 "first_day": days[0] if days else None, "last_day": days[-1] if days else None,
@@ -643,6 +659,16 @@ def _shadow_stage(pipeline: Any, state: dict[str, Any], config: BotConfig, candi
     paired = shadow["paired_trades"]
     cutoff = _shadow_cutoff(window["last_day"], selected["selected_at"])
     after = _since(pipeline.store, cutoff)
+    if config.timed_trailing_mode and paired >= need:
+        mains = min(shadow["baseline"].get("main_trades", 0), shadow["candidate"].get("main_trades", 0))
+        if mains < MIN_MAIN_TRADES:
+            reason = f"forward shadow has {paired} paired trades and only {mains} of {MIN_MAIN_TRADES} main trades on both sides"
+            if after >= gates["max_shadow_days"]:
+                _reject(pipeline, state, "rejected_shadow", reason)
+                return state
+            return _finish(pipeline, state, "awaiting_forward_shadow", reason,
+                           _progress("forward_shadow", mains, MIN_MAIN_TRADES, "main trades",
+                                     _rate(mains, len(shadow["days"])), "evaluates the first complete shadow"))
     if paired < need:
         if after >= gates["max_shadow_days"]:
             _reject(pipeline, state, "rejected_shadow",

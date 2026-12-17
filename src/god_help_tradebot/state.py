@@ -148,6 +148,18 @@ def _epoch_trades(trades: list[dict[str, Any]], section: dict[str, Any]) -> list
     return [trade for trade in trades[:offset] if trade["trade_id"] in carried] + trades[offset:]
 
 
+def _valid_protection_price(order: dict[str, Any]) -> bool:
+    """A protective record is a stop (plain or a bracket's stop-loss leg) or a bracket's take-profit limit."""
+    take_profit = order.get("leg") == "take_profit"
+    if order.get("order_type") != ("LIMIT" if take_profit else "STOP"):
+        return False
+    try:
+        price = Decimal(str(order.get("limit_price" if take_profit else "stop_price")))
+    except ArithmeticError:
+        return False
+    return price.is_finite() and price > 0
+
+
 def _validate_carried_trades(section: dict[str, Any], trades: list[dict[str, Any]]) -> None:
     carried = section.get("carried_trade_ids", [])
     if (not isinstance(carried, list) or any(not isinstance(key, str) for key in carried)
@@ -295,9 +307,11 @@ class EquityPerformanceStore:
                     if not isinstance(order, dict) or order["role"] not in ("ENTRY", "EXIT", "PROTECTION") or order["side"] not in ("BUY", "SELL", "SHORT") or not isinstance(order["quantity"], int) or order["quantity"] <= 0 or not order["symbol"]:
                         raise ValueError("invalid tracked order")
                     if order["role"] == "PROTECTION" and (
-                        order.get("order_type") != "STOP" or order["side"] == "SHORT"
+                        order["side"] == "SHORT"
                         or order.get("trading_session") != "CORE" or order.get("time_in_force") != "GTC"
-                        or not Decimal(str(order.get("stop_price"))).is_finite() or Decimal(order["stop_price"]) <= 0
+                        or not _valid_protection_price(order)
+                        or order.get("leg") not in (None, "take_profit", "stop_loss")
+                        or (order.get("leg") is not None and not isinstance(order.get("combo_id"), str))
                     ):
                         raise ValueError("invalid protective stop")
                 for trade in list(loaded["active"].values()) + loaded["trades"]:
@@ -428,7 +442,8 @@ class EquityPerformanceStore:
         return frozenset(self.data["orders"])
 
     def track_order(self, order: PaperOrder, role: str, *, fallback: bool = False,
-                    chase_anchor: Decimal | None = None, overnight_hold: bool = False) -> None:
+                    chase_anchor: Decimal | None = None, overnight_hold: bool = False,
+                    basis: Decimal | None = None) -> None:
         key = self.key(order)
         if key not in self.data["orders"]:
             self.data["orders"][key] = {
@@ -440,6 +455,10 @@ class EquityPerformanceStore:
                 "trading_session": order.trading_session, "time_in_force": order.time_in_force,
                 "chase_anchor": str(chase_anchor or order.limit_price) if (chase_anchor or order.limit_price) is not None else None,
             }
+            if getattr(order, "leg", None) is not None:
+                self.data["orders"][key].update(leg=order.leg, combo_id=order.combo_id)
+            if basis is not None:
+                self.data["orders"][key]["basis"] = str(basis)
             if role == "ENTRY" and fallback:
                 self.data["orders"][key]["fallback"] = True
             if role == "ENTRY" and overnight_hold and order.side.value == "BUY":

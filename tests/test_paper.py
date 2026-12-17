@@ -207,6 +207,8 @@ class _FakeOrderV3:
 
     def place_order(self, account_id, new_orders, client_combo_order_id=None):
         self.placed.append((account_id, new_orders))
+        if client_combo_order_id:
+            return _FakeResponse({"client_combo_order_id": client_combo_order_id, "combo_order_id": "remote"})
         return _FakeResponse({"client_order_id": new_orders[0]["client_order_id"]})
 
     def cancel_order(self, account_id, client_order_id):
@@ -451,6 +453,93 @@ def test_webull_submit_order_maps_stop_to_stop_loss() -> None:
     with pytest.raises(ValueError, match="CORE"):
         adapter.submit_order("NIVF", OrderSide.SELL, 5, OrderType.STOP, stop_price=0.09, trading_session="ALL")
     assert len(order_v3.placed) == 1
+
+
+def _position_pair(adapter):
+    return adapter.submit_position_bracket(
+        "test", OrderSide.SELL, 10, take_profit=Decimal("1.30"), stop_loss=Decimal("0.90"),
+        take_profit_id="profit", stop_loss_id="risk", combo_id="pair",
+    )
+
+
+def test_webull_position_pair_uses_one_sdk_request_without_a_master():
+    from types import SimpleNamespace
+    from webull.trade.trade.v3.order_operation_v3 import OrderOperationV3
+
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return _FakeResponse({"client_combo_order_id": "pair", "combo_order_id": "remote"})
+
+    session = _sdk_session(accounts=[{"account_id": "cfg-1"}])
+    session.trade_client.order_v3 = OrderOperationV3(SimpleNamespace(get_response=respond))
+    adapter = WebullSandboxBroker(session=session)
+    target, stop = _position_pair(adapter)
+    request, = requests
+    base = dict(symbol="TEST", market="US", instrument_type="EQUITY", quantity="10", side="SELL",
+                time_in_force="GTC", support_trading_session="CORE", entrust_type="QTY")
+    assert request.get_body_params() == {
+        "account_id": "cfg-1", "client_combo_order_id": "pair",
+        "new_orders": [
+            dict(base, combo_type="STOP_PROFIT", order_type="LIMIT", client_order_id="profit", limit_price="1.30"),
+            dict(base, combo_type="STOP_LOSS", order_type="STOP_LOSS", client_order_id="risk", stop_price="0.9000"),
+        ],
+    }
+    assert target.combo_id == stop.combo_id == "pair"
+    assert (target.leg, stop.leg) == ("take_profit", "stop_loss")
+    assert not target.broker_status and not stop.broker_status
+    assert adapter.open_orders() == [target, stop]
+
+
+@pytest.mark.parametrize("receipt", [
+    None, {}, {"client_combo_order_id": "unexpected"}, {"client_combo_order_id": "pair", "error_code": "failed"},
+])
+def test_webull_ambiguous_pair_acknowledgement_requires_reconciliation(receipt):
+    adapter = WebullSandboxBroker(session=_sdk_session(accounts=[{"account_id": "cfg-1"}]))
+    adapter.session.trade_client.order_v3.place_order = lambda *a, **kw: _FakeResponse(receipt)
+    with pytest.raises(RuntimeError, match="reconciliation"):
+        _position_pair(adapter)
+    assert not adapter.open_orders()
+
+
+def test_webull_grouped_bracket_tracks_each_leg_and_reconciles_reduced_fill():
+    adapter = WebullSandboxBroker(session=_sdk_session(accounts=[{"account_id": "cfg-1"}]))
+    adapter.opening_strategy = True
+    api = adapter.session.trade_client.order_v3
+    target, stop = _position_pair(adapter)
+    group = {"combo_order_id": "remote", "orders": [
+        {"client_order_id": "risk", "status": "SUBMITTED", "stop_price": "0.9000"},
+        {"client_order_id": "profit", "status": "PARTIAL_FILLED", "filled_quantity": "3", "filled_price": "1.31"},
+    ]}
+    api.get_order_open = lambda *a, **kw: _FakeResponse([group])
+    adapter.sync_orders()
+    assert target.filled_quantity == 3 and target.fill_price == Decimal("1.31")
+    assert stop.broker_status == "SUBMITTED" and not stop.filled_quantity
+    api.get_order_open = lambda *a, **kw: _FakeResponse([])
+    api.details["profit"] = {"status": "CANCELLED", "filled_quantity": "3"}
+    api.details["risk"] = {"status": "FILLED", "total_quantity": "7", "filled_quantity": "7", "filled_price": "0.89"}
+    adapter.sync_orders()
+    assert target.status is OrderStatus.CANCELED and stop.status is OrderStatus.FILLED
+    assert target.filled_quantity + stop.filled_quantity == 10
+    assert not adapter.open_orders()
+
+
+def test_webull_nested_orders_cannot_hide_an_untracked_leg_on_restart():
+    adapter = WebullSandboxBroker(session=_sdk_session(accounts=[{"account_id": "cfg-1"}]))
+    api = adapter.session.trade_client.order_v3
+    group = {"client_order_id": "profit", "orders": [{"client_order_id": "profit"}, {"client_order_id": "risk"}]}
+    cursors = []
+
+    def page(account, page_size, last_client_order_id=None):
+        cursors.append(last_client_order_id)
+        return _FakeResponse([group] if last_client_order_id is None else [])
+
+    api.get_order_open = page
+    with pytest.raises(RuntimeError, match="startup blocked"):
+        adapter.assert_no_remote_open_orders(allowed_client_order_ids=frozenset({"profit"}))
+    adapter.assert_no_remote_open_orders(allowed_client_order_ids=frozenset({"profit", "risk"}))
+    assert cursors == [None, None, "risk"]
 
 
 @pytest.mark.parametrize("side, old, target, tighter", [

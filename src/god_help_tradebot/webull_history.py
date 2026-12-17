@@ -14,6 +14,7 @@ from .orderflow import market_time
 from .patterns import bars_from_response
 from .research import read_json, write_json
 from .screen import explosive_score
+from .selection_signals import BENCHMARKS, history_priorities, m5_bars
 
 MAX_COLLECTION_KEYS = 400  # all symbol/timespan pairs, including M1
 MAX_M1_KEYS = 12
@@ -170,7 +171,8 @@ class WebullHistoryCollector:
                 options.update(trading_sessions=["RTH"])
             elif item["timespan"] != "D":
                 options.update(trading_sessions=["PRE", "RTH", "ATH", "OVN"])
-            response = self.get_bars([item["symbol"]], US_STOCK_CATEGORY, item["timespan"], count=1200,
+            category = "US_ETF" if item["symbol"] in BENCHMARKS else US_STOCK_CATEGORY
+            response = self.get_bars([item["symbol"]], category, item["timespan"], count=1200,
                                      real_time_required=False, **options)
             status = response.status_code
             if status in (401, 403):
@@ -262,7 +264,7 @@ class WebullHistoryCollector:
                 item.update(status="no_progress", reason="No usable M1 provider rows")
                 return
             payload = [{"result": valid}]
-        bars = bars_from_response(payload)
+        bars = m5_bars(payload, item["symbol"]) if item["timespan"] == "M5" else bars_from_response(payload)
         if not bars:
             item["status"] = "exhausted"
             item["reason"] = "API returned no older bars; this is observed availability, not a promised retention limit"
@@ -282,8 +284,8 @@ class WebullHistoryCollector:
             if item["start_time"] <= milliseconds <= end_time and timestamp <= now:
                 row = {"symbol": item["symbol"], "timespan": item["timespan"], "time": timestamp.isoformat(),
                        "open": bar.open, "high": bar.high, "low": bar.low, "close": bar.close, "volume": bar.volume}
-                if item["timespan"] == "M1" and milliseconds in unique and row != unique[milliseconds]:
-                    item.update(status="retry", reason="Conflicting OHLCV at the same M1 provider timestamp")
+                if item["timespan"] in ("M1", "M5") and milliseconds in unique and row != unique[milliseconds]:
+                    item.update(status="retry", reason=f"Conflicting OHLCV at the same {item['timespan']} provider timestamp")
                     return
                 unique[milliseconds] = row
         if skipped:
@@ -372,7 +374,7 @@ class WebullHistoryResearch:
 
     @staticmethod
     def research_symbols(loop: Any) -> list[str]:
-        """The most explosive discovered movers (the bot's likely picks), then its recent trades."""
+        """Seed both selection tiers, other strong movers, and recent trades within the existing budget."""
         config = loop.config
         ranked = []
         for snapshot in loop._discovery_cache:
@@ -382,7 +384,11 @@ class WebullHistoryResearch:
             if math.isfinite(score):
                 ranked.append((-score, snapshot.symbol))
         ranked.sort()
-        symbols = [symbol for _, symbol in ranked[:SEED_RANKED]]
+        priority = []
+        if config.timed_trailing_mode:
+            main, weak = history_priorities(loop._discovery_cache, config)
+            priority = main[:3] + weak[:3]
+        symbols = list(dict.fromkeys(priority + [symbol for _, symbol in ranked]))[:SEED_RANKED]
         if loop.performance_store is not None:
             symbols += [trade["symbol"] for trade in loop.performance_store.data["trades"][-SEED_RECENT_TRADES:]]
         # Only plain tickers go on to any collector; an odd symbol is dropped, never an error.
@@ -396,7 +402,7 @@ class WebullHistoryResearch:
         now = loop._now()
         if self.seeded_at is None or now - self.seeded_at >= timedelta(minutes=5):
             symbols = self.research_symbols(loop)
-            self.minute.seed(["SPY", "QQQ"], now, strict=False)
+            self.minute.seed(list(BENCHMARKS), now, strict=False)
             known = read_json(self.daily.state_path, {"symbols": {}})["symbols"]
             slots = MAX_COLLECTION_KEYS - MAX_M1_KEYS - sum(v["timespan"] != "M1" for v in known.values())
             paired = []

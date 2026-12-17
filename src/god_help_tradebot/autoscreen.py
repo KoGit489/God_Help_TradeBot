@@ -42,35 +42,45 @@ class DiscoveryResult:
 
 
 def _decimal_or_zero(value: Any) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
+    if value in (None, ""):
         return 0.0
+    number = float(value)
+    if isinstance(value, bool) or not isfinite(number):
+        raise ValueError("invalid screener number")
+    return number
 
 
 def screener_row_to_snapshot(row: dict[str, Any]) -> MarketSnapshot | None:
     """Convert one raw screener row into a MarketSnapshot, or None if unusable."""
     symbol = str(row.get("symbol") or "").strip().upper()
-    price = _decimal_or_zero(row.get("price") or row.get("close"))
-    if not symbol or price <= 0:
+    try:
+        price = _decimal_or_zero(row.get("price") or row.get("close"))
+        volume = int(_decimal_or_zero(row.get("volume")))
+        rel_volume = _decimal_or_zero(row.get("relative_volume_10d"))
+        average_volume = int(volume / rel_volume) if rel_volume > 0 else volume or 1
+        open_price = _decimal_or_zero(row.get("open"))
+        previous_close = _decimal_or_zero(row.get("pre_close"))
+        low = _decimal_or_zero(row.get("low")) or price
+        high = _decimal_or_zero(row.get("high")) or price
+        change = _change_percent(row)
+    except (TypeError, ValueError, OverflowError):
+        # Reject a malformed row without losing the rest of the scan or
+        # turning a missing read into the weakest possible signal.
         return None
-
-    volume = int(_decimal_or_zero(row.get("volume")))
-    rel_volume = _decimal_or_zero(row.get("relative_volume_10d"))
-    average_volume = int(volume / rel_volume) if rel_volume > 0 else volume or 1
-    open_price = _decimal_or_zero(row.get("open"))
-    previous_close = _decimal_or_zero(row.get("pre_close"))
+    if (not symbol or price <= 0 or volume < 0 or rel_volume < 0
+            or not isfinite(change) or not 0 < low <= high):
+        return None
 
     return MarketSnapshot(
         symbol=symbol,
         price=price,
-        change_percent=_change_percent(row),
+        change_percent=change,
         volume=volume,
         average_volume=max(average_volume, 1),
         bid=price,  # placeholder; enriched later when a quote is available
         ask=price,
-        day_low=_decimal_or_zero(row.get("low")) or price,
-        day_high=_decimal_or_zero(row.get("high")) or price,
+        day_low=low,
+        day_high=high,
         live_quote_available=False,
         open_price=open_price if isfinite(open_price) and open_price > 0 else None,
         previous_close=previous_close if isfinite(previous_close) and previous_close > 0 else None,

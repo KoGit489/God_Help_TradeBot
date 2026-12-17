@@ -1,8 +1,10 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import json
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from zoneinfo import ZoneInfo
 
 from .config import REGULAR_SCAN_LEAD_MINUTES
@@ -258,7 +260,29 @@ def apply_verified_closure_update(closed_dates: set[date] | None = None, early_c
     return new_entries
 
 
+_replay_days: ContextVar[dict[date, TradingSession | None] | None] = ContextVar("replay_days", default=None)
+
+
+@contextmanager
+def replay_calendar() -> Iterator[None]:
+    """Memoize repeated past session lookups only within one isolated offline run."""
+    token = _replay_days.set({})
+    try:
+        yield
+    finally:
+        _replay_days.reset(token)
+
+
 def get_trading_session(session_date: date) -> TradingSession | None:
+    cache = _replay_days.get()
+    if cache is None:
+        return _trading_session(session_date)
+    if session_date not in cache:
+        cache[session_date] = _trading_session(session_date)
+    return cache[session_date]
+
+
+def _trading_session(session_date: date) -> TradingSession | None:
     if session_date.weekday() >= 5 or session_date in _holidays(session_date.year):
         return None
     if session_date.isoformat() in _load_override_calendar().get("early_close_dates", {}):

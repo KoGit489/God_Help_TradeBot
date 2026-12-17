@@ -55,6 +55,17 @@ def _bearish_fallback() -> MarketSnapshot:
     return _snapshot("BUMR", 4.00, change_percent=-6.0, relative_volume=1.5, day_low=3.90, day_high=4.30)
 
 
+def _reach_ready(snapshot: MarketSnapshot, **reach) -> MarketSnapshot:
+    """Same-day evidence that `snapshot` already moves like a +30% stock: the timed main tier's entry gate."""
+    from dataclasses import replace
+    import recorded_days as rd
+    return replace(snapshot, **rd.reach_fields(_opening_minute().date(), **reach))
+
+
+# Timed mode: the main tier is long-only, so a bearish read can only ever be a (paradox) fallback pick.
+TIMED_TIERS = [(False, False), (True, False), (True, True)]
+
+
 def test_highest_score_priority_overrides_price_and_profile_priority(monkeypatch):
     import god_help_tradebot.monitor as monitor
     from god_help_tradebot.screen import RankedCandidate
@@ -86,8 +97,7 @@ def test_price_priority_selects_highest_affordable_qualified_stock(monkeypatch):
     assert loop._select_candidate(snapshots, LoopSummary()) is None
 
 
-@pytest.mark.parametrize("fallback", [False, True])
-@pytest.mark.parametrize("bearish", [False, True])
+@pytest.mark.parametrize("fallback, bearish", TIMED_TIERS)
 def test_regular_tiers_choose_by_read_then_affordability_and_refresh_balance(tmp_path, monkeypatch, fallback, bearish):
     from dataclasses import replace
     from god_help_tradebot.config import regular_session_strategy
@@ -112,15 +122,15 @@ def test_regular_tiers_choose_by_read_then_affordability_and_refresh_balance(tmp
         change = (1 if fallback else 6) * (-1 if bearish else 1)
         read = _snapshot(symbol, value, change, volume, value if bearish else value * 0.94,
                          value * 1.06 if bearish else value)
-        snapshots.append(replace(read, bid=value, ask=value))
+        read = replace(read, bid=value, ask=value)
+        snapshots.append(read if fallback else _reach_ready(read))
         broker.last_quotes[symbol] = Quote(symbol, Decimal(str(value)), Decimal(str(value)), Decimal(str(value)))
 
     for power, expected in ((1000, "BEST"), (price * 1.5, "NEXT"), (price * 0.6, "CHEAPER")):
         broker.cash = Decimal(str(power))
         selected, is_fallback = loop._select_candidate(snapshots, LoopSummary())
         assert (selected.candidate.snapshot.symbol, is_fallback) == (expected, fallback)
-        assert selected.profile == (("fallback_loser" if bearish else "fallback") if fallback
-                                    else ("loser" if bearish else "momentum"))
+        assert selected.profile == (("fallback_loser" if bearish else "fallback") if fallback else "momentum")
     for power in (Decimal("0"), Decimal("NaN"), None):
         broker.get_buying_power = lambda: power
         summary = LoopSummary()
@@ -144,14 +154,15 @@ def test_regular_tiers_skip_a_pick_whose_live_quote_became_unaffordable(tmp_path
         replace(_snapshot("BEST", 9, 6, 0.5 if fallback else 8, 8.4, 9), bid=9, ask=9),
         replace(_snapshot("NEXT", 8, 6, 1 if fallback else 4, 7.5, 8), bid=8, ask=8),
     ]
+    if not fallback:
+        snapshots = [_reach_ready(snapshot) for snapshot in snapshots]
     broker.last_quotes["BEST"] = Quote("BEST", Decimal("10.1"), Decimal("10.1"), Decimal("10.1"))
     broker.last_quotes["NEXT"] = Quote("NEXT", Decimal("8"), Decimal("8"), Decimal("8"))
     chosen, is_fallback = loop._select_candidate(snapshots, LoopSummary())
     assert (chosen.candidate.snapshot.symbol, is_fallback) == ("NEXT", fallback)
 
 
-@pytest.mark.parametrize("fallback", [False, True])
-@pytest.mark.parametrize("bearish", [False, True])
+@pytest.mark.parametrize("fallback, bearish", TIMED_TIERS)
 def test_regular_entry_refreshes_funds_again_at_submission(tmp_path, monkeypatch, fallback, bearish):
     from dataclasses import replace
     from god_help_tradebot.config import regular_session_strategy
@@ -170,19 +181,47 @@ def test_regular_entry_refreshes_funds_again_at_submission(tmp_path, monkeypatch
     snapshot = replace(_snapshot("PICK", 10, -6 if bearish else 6, 1 if fallback else 5,
                                  10 if bearish else 9, 11 if bearish else 10), bid=10, ask=10)
     summary = LoopSummary()
-    chosen = loop._select_candidate([snapshot], summary)
-    assert chosen is not None
+    chosen = loop._select_candidate([snapshot if fallback else _reach_ready(snapshot)], summary)
+    assert chosen is not None and chosen[1] is fallback
     loop._enter(chosen, summary)
     (order,) = summary.entries
-    expected_short = not bearish if fallback else bearish
+    expected_short = fallback and not bearish
     assert (order.side, order.quantity, order.order_type) == (
         OrderSide.SHORT if expected_short else OrderSide.BUY, 1, OrderType.MARKET)
     assert ledger.data["orders"][ledger.key(order)].get("fallback", False) == fallback
     assert next(funds, None) is None
 
 
-@pytest.mark.parametrize("fallback", [False, True])
-@pytest.mark.parametrize("bearish", [False, True])
+@pytest.mark.parametrize("bearish, reach, main", [
+    (False, {}, True),  # positive control: a reach-ready gainer is a main pick
+    (False, None, False),  # no reach evidence never passes
+    (False, dict(prior=24.9), False),
+    (False, dict(premarket=29.9), False),
+    (True, {}, False),  # reach-ready, but a bearish read is never a main short
+])
+def test_timed_main_tier_is_long_only_and_needs_reach_evidence(tmp_path, monkeypatch, bearish, reach, main):
+    from dataclasses import replace
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.monitor import LoopSummary
+    from god_help_tradebot.state import EquityPerformanceStore
+
+    broker = PaperBroker(1000)
+    broker.get_buying_power = lambda: broker.cash
+    broker.last_quotes["PICK"] = Quote("PICK", *(Decimal("6"),) * 3)
+    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_opening_minute,
+                       performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "test"))
+    monkeypatch.setattr(loop, "_passes_confirmation", lambda *args, **kwargs: True)
+    read = replace(_snapshot("PICK", 6, -6 if bearish else 6, 8, 6 if bearish else 5.64, 6.36 if bearish else 6),
+                   bid=6, ask=6)
+    summary = LoopSummary()
+    chosen, is_fallback = loop._select_candidate([read if reach is None else _reach_ready(read, **reach)], summary)
+    gate, = (event.detail for event in summary.events if event.kind == "reach_gate")
+    assert gate.startswith(f"{int(reach == {})} of 1 candidates can reach +30% (measured {int(reach is not None)};")
+    assert gate.endswith(f"{int(main)} main contenders")
+    assert (is_fallback, chosen.profile) == ((False, "momentum") if main else (True, "fallback_loser" if bearish else "fallback"))
+
+
+@pytest.mark.parametrize("fallback, bearish", TIMED_TIERS)
 def test_only_rejected_entry_gets_extra_time_and_restart_keeps_remaining_budget(tmp_path, monkeypatch, fallback, bearish):
     from dataclasses import replace
     from god_help_tradebot.config import regular_session_strategy
@@ -217,7 +256,7 @@ def test_only_rejected_entry_gets_extra_time_and_restart_keeps_remaining_budget(
     snapshot = replace(_snapshot("PICK", 2, -6 if bearish else 6, 1 if fallback else 5,
                                  2 if bearish else 1.9, 2.1 if bearish else 2), bid=2, ask=2)
     summary = LoopSummary()
-    chosen = loop._select_candidate([snapshot], summary)
+    chosen = loop._select_candidate([snapshot if fallback else _reach_ready(snapshot)], summary)
     assert chosen is not None and chosen[1] is fallback
     loop._enter(chosen, summary)
     first, = summary.entries
@@ -229,7 +268,8 @@ def test_only_rejected_entry_gets_extra_time_and_restart_keeps_remaining_budget(
     loop = MonitorLoop(broker, config, now_provider=lambda: now, allow_entries=True, performance_store=ledger)
     assert _poll_interval(loop, config, 30) == 2.5
     assert not loop.run_once().entries and first.status is OrderStatus.OPEN
-    for second, expected in ((50, 99998), (59, 5013)):
+    # A main chunk steps one share below each working bracket leg size; the leg-free fallback does not need to.
+    for second, expected in ((50, 99999 if fallback else 99998), (59, 5012 if fallback else 5013)):
         now = now.replace(minute=34, second=second)
         broker.process_quote(replace(quote, asof=now))
         follow, = loop.run_once().entries
@@ -239,7 +279,7 @@ def test_only_rejected_entry_gets_extra_time_and_restart_keeps_remaining_budget(
     now = now.replace(minute=35, second=0)
     assert not loop.run_once().entries and follow.status is OrderStatus.CANCELED
     assert ledger.data["allocation"] is None
-    assert sum(stop.quantity for stop in loop._protection_orders("PICK")) == 199997
+    assert sum(stop.quantity for stop in loop._protection_orders("PICK")) == (0 if fallback else 2 * 199997)
 
 
 @pytest.mark.parametrize("bearish", [False, True])
@@ -558,12 +598,21 @@ def test_live_and_lab_fallback_allow_wide_spread_without_a_hidden_cap(tmp_path):
     assert not rank_fallback([wide], replace(config, spread_cap_enabled=True))
 
 
-@pytest.mark.parametrize("trends, expected", [
-    ({"WEAK1": "down", "WEAK2": "up"}, "WEAK1"),  # the weakest read's tape runs against the short: take the one that agrees
-    ({"WEAK1": "up", "WEAK2": "up"}, "WEAK2"),  # every tape disagrees: the weakest read is still traded
-    ({"WEAK1": None, "WEAK2": None}, "WEAK2"),  # no tape data at all
+def _tied_bullish_survivors() -> list[MarketSnapshot]:
+    # One read under two symbols: equally weak, so only the tiebreaks (quality rung, tape, symbol) can separate them.
+    from dataclasses import replace
+    read = _two_bullish_survivors()[0]
+    return [replace(read, symbol="TIE1"), replace(read, symbol="TIE2")]
+
+
+@pytest.mark.parametrize("rows, trends, expected", [
+    (_two_bullish_survivors, {"WEAK1": "down", "WEAK2": "up"}, "WEAK2"),  # a friendlier tape never displaces the weaker read
+    (_two_bullish_survivors, {"WEAK1": None, "WEAK2": None}, "WEAK2"),
+    (_tied_bullish_survivors, {"TIE1": "up", "TIE2": "down"}, "TIE2"),  # equally weak: the tape that agrees with the short decides
+    (_tied_bullish_survivors, {"TIE1": "up", "TIE2": "up"}, "TIE1"),  # every tape disagrees: symbol order
+    (_tied_bullish_survivors, {"TIE1": None, "TIE2": None}, "TIE1"),  # no tape data at all
 ])
-def test_loose_fallback_uses_the_tape_only_as_a_tiebreak(tmp_path, monkeypatch, trends, expected):
+def test_loose_fallback_uses_the_tape_only_as_a_tiebreak(tmp_path, monkeypatch, rows, trends, expected):
     import god_help_tradebot.patterns as patterns
     from god_help_tradebot.config import regular_session_strategy
     from god_help_tradebot.monitor import LoopSummary
@@ -578,7 +627,7 @@ def test_loose_fallback_uses_the_tape_only_as_a_tiebreak(tmp_path, monkeypatch, 
     loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_opening_minute,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"))
 
-    chosen, is_fallback = loop._loose_fallback(_two_bullish_survivors(), LoopSummary())
+    chosen, is_fallback = loop._loose_fallback(rows(), LoopSummary())
 
     assert is_fallback and chosen.profile == "fallback"
     assert chosen.candidate.snapshot.symbol == expected
@@ -601,7 +650,7 @@ def test_fallback_keeps_searching_after_a_page_of_missing_quotes(tmp_path):
     assert chosen.candidate.snapshot.symbol == last
 
 
-def _tightened_fallback_loop(tmp_path, monkeypatch, level, quotes):
+def _tightened_fallback_loop(tmp_path, monkeypatch, level, quotes, rows=_two_bullish_survivors):
     from god_help_tradebot.config import regular_session_strategy
     from god_help_tradebot.state import EquityPerformanceStore
 
@@ -612,16 +661,24 @@ def _tightened_fallback_loop(tmp_path, monkeypatch, level, quotes):
         broker.last_quotes[symbol] = Quote(symbol, Decimal(bid), Decimal(ask), Decimal("4"))
     return MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_opening_minute, allow_entries=True,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"),
-                       snapshot_provider=_two_bullish_survivors)
+                       snapshot_provider=rows)
 
 
-@pytest.mark.parametrize("level, expected", [(0, "WEAK2"), (2, "WEAK2"), (4, "WEAK1")])
-def test_learned_fallback_tightening_prefers_the_higher_quality_rung(tmp_path, monkeypatch, level, expected):
-    # WEAK2 (the weaker read) clears rungs 1-2; WEAK1 clears all four.
+@pytest.mark.parametrize("rows, level, expected", [
+    (_two_bullish_survivors, 0, "WEAK2"),
+    (_two_bullish_survivors, 4, "WEAK2"),  # WEAK1 clears all four rungs, WEAK2 only two: the weaker read still wins
+    (_tied_bullish_survivors, 0, "TIE1"),  # equally weak, no learned preference: symbol order
+    (_tied_bullish_survivors, 1, "TIE1"),  # both clear rung 1
+    (_tied_bullish_survivors, 4, "TIE2"),  # TIE2's tight book clears rung 4; TIE1's 4% spread only rung 1
+])
+def test_learned_fallback_tightening_only_breaks_ties_between_equally_weak_reads(tmp_path, monkeypatch, rows, level, expected):
     loop = _tightened_fallback_loop(tmp_path, monkeypatch, level,
-                                    {"WEAK1": ("3.99", "4.01"), "WEAK2": ("3.99", "4.01")})
-    order, = loop.run_once().entries
+                                    {"WEAK1": ("3.99", "4.01"), "WEAK2": ("3.99", "4.01"),
+                                     "TIE1": ("3.92", "4.08"), "TIE2": ("3.99", "4.01")}, rows)
+    summary = loop.run_once()
+    order, = summary.entries
     assert (order.symbol, order.side, order.order_type) == (expected, OrderSide.SHORT, OrderType.MARKET)
+    assert not any(e.kind == "protective_bracket_submitted" for e in summary.events)
 
 
 def test_learned_fallback_tightening_never_vetoes_a_base_eligible_pick(tmp_path, monkeypatch):
@@ -667,3 +724,21 @@ def test_with_grain_fallback_keeps_the_strongest_conviction() -> None:
 
     assert summary.entries[0].symbol == "WEAK1"
     assert summary.entries[0].side is OrderSide.BUY
+
+@pytest.mark.parametrize("weak_sign, expected", [(1, OrderSide.SHORT), (-1, OrderSide.BUY)])
+def test_weakest_across_both_directions_survives_roster_change(tmp_path, monkeypatch, weak_sign, expected):
+    from dataclasses import replace
+    from god_help_tradebot.monitor import FALLBACK_EXAMINE_LIMIT, LoopSummary
+
+    rows = [_snapshot("BULL", 4, 6, 2, 3.9, 4.1), _snapshot("BEAR", 4, -6, 2, 3.9, 4.1),
+            _snapshot("WEAK", 4, weak_sign, 0.6, 3.9, 4.1),
+            _snapshot("RIVAL", 4, -2 * weak_sign, 1.3, 3.9, 4.1)]
+    loop = _tightened_fallback_loop(tmp_path, monkeypatch, 4,
+                                    {s.symbol: ("3.99", "4.01") for s in rows}, lambda: rows)
+    old = [replace(rows[0], symbol=f"OLD{i}") for i in range(FALLBACK_EXAMINE_LIMIT + 1)]
+    assert loop._loose_fallback(old, LoopSummary()) is None
+    assert loop._fallback_quote_offset == FALLBACK_EXAMINE_LIMIT
+    rows.extend(old)
+    summary = loop.run_once()
+    order, = summary.entries
+    assert (order.symbol, order.side) == ("WEAK", expected)

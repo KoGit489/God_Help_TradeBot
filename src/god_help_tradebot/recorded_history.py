@@ -27,26 +27,26 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping, Sequence
 
 from .backtest import MinuteTape, _snapshot_from
-from .config import BotConfig, regular_session_strategy
+from .config import STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .execution_evidence import ENTRY_CHAIN_SECONDS, entry_book_symbols, fresh, observed_quote, source_time
 from .paper import WEBULL_DEPTH_BASIS
 from .peakstudies import STUDY_RULES, clean_peak_input
-from .schedule import EASTERN, get_trading_session, opening_entry, order_window_open
+from .schedule import EASTERN, get_trading_session, opening_entry, order_window_open, replay_calendar
 from .selection_signals import validate
 from .state import replace_state_file
 
-COMPACT_VERSION = 9
+COMPACT_VERSION = 10
 CAPTURE_BEFORE_OPEN = timedelta(minutes=60)
 CAPTURE_AFTER_CLOSE = timedelta(minutes=5)
 MAX_LINE_BYTES = 4 * 1024 * 1024
-KEEP_CALENDAR_DAYS = 200
+KEEP_CALENDAR_DAYS = 365  # allow 180 trading sessions plus the prospective shadow
 MICROSECOND = timedelta(microseconds=1)
 SNAPSHOT_FIELDS = (
     "symbol", "price", "change_percent", "volume", "average_volume", "bid", "ask", "day_low", "day_high",
     "live_quote_available", "overnight_price", "overnight_change_ratio", "overnight_volume", "extended_price",
     "extended_change_ratio", "extended_volume", "open_price", "previous_close", "gainer_rank", "loser_rank",
     "same_time_relative_volume", "market_relative_strength", "selection_history_days", "selection_asof",
-    "selection_rules", "mover_rank_rules",
+    "selection_rules", "mover_rank_rules", "prior_session_range", "premarket_range", "reach_asof", "reach_rules",
 )
 QUOTE_FIELDS = ("symbol", "bid", "ask", "last", "bid_volume", "ask_volume", "asof", "reference_price_basis")
 
@@ -116,7 +116,8 @@ def _merge(target: dict[str, dict[str, Any]], more: Mapping[str, Mapping[str, An
 class _Group:
     """One replay step in the making: the lines of a single entry attempt, or a single hold-poll quote."""
 
-    __slots__ = ("start", "time", "snapshots", "quotes", "confirmations", "selection_checks", "rejected_sizes")
+    __slots__ = ("start", "time", "snapshots", "quotes", "confirmations", "selection_checks", "rejected_sizes",
+                 "short_token")
 
     def __init__(self, when: datetime, snapshots: list[Any], quotes: list[dict[str, Any]]) -> None:
         self.start = self.time = when
@@ -125,13 +126,17 @@ class _Group:
         self.confirmations: dict[str, dict[str, Any]] = {}
         self.selection_checks: dict[str, str] | None = None
         self.rejected_sizes: dict[str, int] = {}
+        self.short_token: str | None = None
 
 
 class _DayBuilder:
-    def __init__(self, day: date, out: Any) -> None:
+    def __init__(self, day: date, out: Any, reach_source: Any = None) -> None:
         session = get_trading_session(day)
         self.day = day
         self.out = out
+        self.reach_source = reach_source
+        self.reach_memo: dict[tuple[str, datetime], dict[str, Any]] = {}
+        self.reach_counts: Counter[str] = Counter()
         self.low = None if session is None else session.market_open - CAPTURE_BEFORE_OPEN
         self.high = None if session is None else session.market_close + CAPTURE_AFTER_CLOSE
         self.drops: Counter[str] = Counter()
@@ -155,8 +160,11 @@ class _DayBuilder:
         self.peak_sources: Counter[str] = Counter()
         self.review_seed: dict[str, Any] | None = None
         self.seeded_start = False
+        self.seed_epoch: str | None = None
         self.selection_recorded = False
         self.borrow: dict[str, Any] = {}
+        self.short_requests: dict[str, tuple[str, int]] = {}
+        self.short_fills: dict[str, dict[str, Any]] = {}
 
     def drop(self, reason: str) -> None:
         self.drops[reason] += 1
@@ -200,6 +208,17 @@ class _DayBuilder:
             self.drop("out_of_order")
             return
         self.previous = when
+        if "short_fill" in row:
+            fill = row["short_fill"]
+            token = fill.get("token") if isinstance(fill, dict) else None
+            request = self.short_requests.get(token) if isinstance(token, str) else None
+            if (request is None or fill.get("symbol") != request[0] or type(fill.get("quantity")) is not int
+                    or not 0 < fill["quantity"] <= request[1]):
+                self.drop("bad_short_fill")
+            else:
+                self.short_fills[token] = {"symbol": request[0], "quantity": fill["quantity"],
+                                          "confirmed_at": when.isoformat()}
+            return
         snapshots = row.get("snapshots")
         quotes = row.get("quotes")
         confirmations = row.get("confirmations")
@@ -241,6 +260,15 @@ class _DayBuilder:
                 self.drop("bad_selection_checks")
                 return
             group.selection_checks = checks
+            request = row.get("short_request")
+            if isinstance(request, dict):
+                token, symbol, quantity = request.get("token"), request.get("symbol"), request.get("quantity")
+                if (isinstance(token, str) and token and token not in self.short_requests and isinstance(symbol, str)
+                        and symbol and type(quantity) is int and quantity > 0):
+                    self.short_requests[token] = symbol, quantity
+                    group.short_token = token
+                else:
+                    self.drop("bad_short_request")
             group.rejected_sizes = sizes
             group.time = when
             group.quotes.extend(quotes)
@@ -342,6 +370,30 @@ class _DayBuilder:
             return None
         return {name: raw[name] for name in QUOTE_FIELDS if name in raw}
 
+    def _reach(self, row: dict[str, Any], observed: datetime) -> None:
+        """Recordings made before reach evidence existed get it from the archived bars that had completed by then."""
+        if "reach_rules" in row:
+            self.reach_counts["recorded" if row["reach_rules"] is not None else "unmeasured"] += 1
+            return
+        if self.reach_source is None:
+            self.reach_counts["missing"] += 1
+            return
+        from .selection_signals import NO_REACH, reach_cutoff
+        cutoff = reach_cutoff(observed)
+        key = (str(row["symbol"]), cutoff or observed)
+        found = self.reach_memo.get(key)
+        if found is None:
+            try:
+                found = dict(self.reach_source.reach(key[0], observed)) if cutoff is not None else dict(NO_REACH)
+            except Exception:
+                found = dict(NO_REACH)
+            self.reach_memo[key] = found
+        if found["reach_rules"] is None:
+            self.reach_counts["missing"] += 1
+            return
+        row.update(found)
+        self.reach_counts["backfilled"] += 1
+
     def _emit(self, group: _Group) -> None:
         when = group.time
         if self.last_step is not None and when <= self.last_step:
@@ -361,6 +413,7 @@ class _DayBuilder:
                     self.drop("bad_snapshot")
                     invalid += 1
                 else:
+                    self._reach(row, group.start)
                     rows.append(row)
         minute = int(when.timestamp() // 60)
         bars: list[list[Any]] = []
@@ -378,6 +431,8 @@ class _DayBuilder:
         if group.selection_checks is not None:
             step["selection_checks"] = group.selection_checks
             step["rejected_sizes"] = group.rejected_sizes
+            if group.short_token:
+                step["short_token"] = group.short_token
             if not group.snapshots:
                 step["allocation_check"] = True
         if self.review_seed is not None:
@@ -409,6 +464,10 @@ class _DayBuilder:
         self.out.write(text + "\n")
         if self.steps == 0:
             self.seeded_start = self.review_seed is not None
+            seed = (self.review_seed or {}).get("ledger")
+            reviews = seed.get("daily_reviews") if isinstance(seed, dict) else None
+            if isinstance(reviews, dict):
+                self.seed_epoch = reviews.get("strategy")
         self.review_seed = None
         current = [item for item in peak_inputs.values() if item["rules"] == STUDY_RULES]
         if current:
@@ -438,15 +497,19 @@ class _DayBuilder:
                 "band_entry_steps": self.band_entry_steps, "seeded_start": self.seeded_start,
                 "band_decisions": self.band_decisions, "share_refusal_steps": self.share_refusals,
                 "extended_allocation_checks": self.extended_checks,
-                "selection_recorded": self.selection_recorded,
+                "selection_recorded": self.selection_recorded, "seed_epoch": self.seed_epoch,
                 "symbols": sorted(self.symbols)[:40], "placeholders": self.placeholders,
                 "first": self.first.isoformat() if self.first else None,
                 "last": self.last.isoformat() if self.last else None, "drops": dict(self.drops),
-                "peak_steps": self.peak_steps, "peak_source_polls": dict(self.peak_sources)}
+                "peak_steps": self.peak_steps, "peak_source_polls": dict(self.peak_sources),
+                "short_fills": self.short_fills, "reach_evidence": dict(self.reach_counts)}
 
 
 def seeded_window(days: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Start with the first seeded decision recording; never drop subsequent gaps."""
+    """Start with the first recording of this strategy when available. Keep every later gap."""
+    current = next((index for index, item in enumerate(days) if item.get("seed_epoch") == STRATEGY_EPOCH), None)
+    if current is not None:
+        return days[current:]
     first = next((index for index, item in enumerate(days) if item.get("seeded_start")
                   and item.get("selection_recorded")), None)
     if first is None:
@@ -470,14 +533,18 @@ def _lines(handle: BinaryIO, digest: Any) -> Iterator[bytes | None]:
             yield chunk
 
 
-def compact_day(raw: Path, day: date, directory: Path) -> dict[str, Any]:
-    """Stream one completed recorder file into `directory` and describe what was kept (never loads the file whole)."""
+@replay_calendar()
+def compact_day(raw: Path, day: date, directory: Path, reach_source: Any = None) -> dict[str, Any]:
+    """Stream one completed recorder file into `directory` and describe what was kept (never loads the file whole).
+
+    `reach_source` (a `SelectionArchive`) backfills +30% reach evidence into rows recorded before it existed.
+    """
     directory.mkdir(parents=True, exist_ok=True)
     temporary = directory / f"{day.isoformat()}.compacting"
     digest = hashlib.sha256()
     try:
         with Path(raw).open("rb") as source, temporary.open("w", encoding="utf-8", newline="\n") as out:
-            builder = _DayBuilder(day, out)
+            builder = _DayBuilder(day, out, reach_source)
             for chunk in _lines(source, digest):
                 builder.feed(chunk)
             builder.finish()
@@ -492,11 +559,19 @@ def compact_day(raw: Path, day: date, directory: Path) -> dict[str, Any]:
     return meta
 
 
-def read_compact(path: Path) -> Iterator[dict[str, Any]]:
+def _with_short_outcome(row: dict[str, Any], fills: dict[str, Any]) -> dict[str, Any]:
+    # An execution label specific to this submission, never an input to signal ranking or a general borrow flag.
+    token = row.pop("short_token", None)
+    if token and token in fills:
+        row["short_outcome"] = fills[token]
+    return row
+
+
+def read_compact(path: Path, fills: dict[str, Any] | None = None) -> Iterator[dict[str, Any]]:
     with Path(path).open("r", encoding="utf-8") as handle:
         for line in handle:
             if line.strip():
-                yield json.loads(line)
+                yield _with_short_outcome(json.loads(line), fills or {})
 
 
 def decision_timeline(rows: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
@@ -523,7 +598,7 @@ def decision_timeline(rows: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
                 raise ValueError(f"invalid recorded selection boundary for {day}")
             output.seek(0)
             for line in output:
-                yield json.loads(line)
+                yield _with_short_outcome(json.loads(line), builder.short_fills)
 
 
 class RecordedStore:
@@ -532,6 +607,8 @@ class RecordedStore:
     def __init__(self, root: Path, live_data: Path) -> None:
         self.directory = Path(root) / "recorded"
         self.live_data = Path(live_data)
+        self.bars = Path(root) / "webull" / "bars"
+        self._reach_source: Any = None
         self.index_path = self.directory / "index.json"
         loaded = _read_json(self.index_path)
         days = loaded.get("days") if isinstance(loaded, dict) else None
@@ -563,7 +640,8 @@ class RecordedStore:
         partial = [key for key in raws if date.fromisoformat(key) >= today]
         for key in sorted(raws):
             day = date.fromisoformat(key)
-            if day >= today or get_trading_session(day) is None:
+            if (day >= today or get_trading_session(day) is None
+                    or (day < today - timedelta(days=KEEP_CALENDAR_DAYS) and key not in protect)):
                 continue
             stat = raws[key].stat()
             entry = self.days_index.get(key)
@@ -572,7 +650,10 @@ class RecordedStore:
             if deadline is not None and clock() >= deadline:
                 pending.append(key)
                 continue
-            meta = compact_day(raws[key], day, self.directory)
+            if self._reach_source is None and self.bars.is_dir():
+                from .selection_signals import SelectionArchive
+                self._reach_source = SelectionArchive(self.bars)
+            meta = compact_day(raws[key], day, self.directory, self._reach_source)
             meta["raw_size"], meta["raw_mtime_ns"] = stat.st_size, stat.st_mtime_ns
             if entry is not None and entry.get("compact") != meta["compact"]:
                 (self.directory / str(entry["compact"])).unlink(missing_ok=True)
@@ -581,11 +662,16 @@ class RecordedStore:
             compacted += 1
         self._prune(today, set(protect))
         completed = self.days()
+        reach: Counter[str] = Counter()
+        for item in completed:
+            reach.update(item.get("reach_evidence") or {})
         return {"raw_days": len(raws), "completed_days": len(completed), "compacted_now": compacted,
                 "pending_compaction": pending, "partial_days": sorted(partial),
                 "eligible_days": sum(bool(item["eligible"]) for item in completed),
                 "band_eligible_days": sum(item["band_entry_steps"] > 0 for item in completed),
+                "reach_evidence": dict(reach),
                 "entry_evidence": {
+                    "confirmed_short_orders": sum(len(item.get("short_fills", {})) for item in completed),
                     "seeded_decision_days": sum(bool(item["seeded_start"] and item["band_decisions"]) for item in completed),
                     "share_refusal_steps": sum(item["share_refusal_steps"] for item in completed),
                     "extended_allocation_checks": sum(item["extended_allocation_checks"] for item in completed),
@@ -623,7 +709,8 @@ class RecordedStore:
         return found
 
     def steps(self, day: str) -> Iterator[dict[str, Any]]:
-        return read_compact(self.directory / str(self.days_index[day]["compact"]))
+        entry = self.days_index[day]
+        return read_compact(self.directory / str(entry["compact"]), entry.get("short_fills"))
 
 
 class ReplayCache:
@@ -736,12 +823,15 @@ def window_fingerprint(hashes: Mapping[str, str]) -> str:
 
 
 def plan_window(days: Sequence[tuple[str, int]], quotas: Mapping[str, int], *, folds: int = 3,
-                after: str | None = None, max_training_days: int = 60) -> dict[str, Any]:
+                after: str | None = None, max_training_days: int = 60,
+                main_days: set[str] | None = None, min_main: int = 0) -> dict[str, Any]:
     """Split verified days (oldest first, as (day, baseline trades)) newest-first into holdout, folds and training.
 
     The holdout is the newest days holding `quotas["holdout"]` baseline trades and must lie strictly after `after`
     (the previous experiment's holdout end), each fold takes the next older days holding `quotas["validation"]`
     trades, and training takes up to `max_training_days` older days that must hold `quotas["training"]` trades.
+    When the main tier is rare, extend each contiguous segment until its baseline also has a complete
+    logger batch. Only counts matter here, never outcomes or candidate results.
     """
     ordered = list(days)
     cursor = len(ordered)
@@ -753,21 +843,27 @@ def plan_window(days: Sequence[tuple[str, int]], quotas: Mapping[str, int], *, f
                             "trades": {"holdout": 0, "folds": [], "training": 0}, "reason": "",
                             "missing_trades": max(0, needed - available)}
 
-    def take(need: int, floor: str | None) -> tuple[list[str], int]:
+    def take(need: int, floor: str | None) -> tuple[list[str], int, int]:
         nonlocal cursor
         picked: list[str] = []
         trades = 0
-        while cursor > 0 and trades < need:
+        mains = 0
+        while cursor > 0 and (trades < need or mains < min_main):
             day, count = ordered[cursor - 1]
             if floor is not None and day <= floor:
                 break
             cursor -= 1
             picked.insert(0, day)
             trades += count
-        return picked, trades
+            mains += int(main_days is not None and day in main_days)
+        return picked, trades, mains
 
-    holdout, trades = take(quotas["holdout"], after)
+    holdout, trades, mains = take(quotas["holdout"], after)
     plan["trades"]["holdout"] = trades
+    if mains < min_main:
+        plan["reason"] = f"holdout has {mains} of {min_main} required main trades"
+        plan["missing_main"] = min_main - mains
+        return plan
     if trades < quotas["holdout"]:
         plan["missing_trades"] = max(plan["missing_trades"], quotas["holdout"] - trades)
         plan["reason"] = (f"the holdout needs {quotas['holdout']} baseline trades on days after the previous holdout"
@@ -775,9 +871,13 @@ def plan_window(days: Sequence[tuple[str, int]], quotas: Mapping[str, int], *, f
         return plan
     plan["holdout"] = holdout
     for index in range(folds):
-        picked, trades = take(quotas["validation"], None)
+        picked, trades, mains = take(quotas["validation"], None)
         plan["folds"].insert(0, picked)
         plan["trades"]["folds"].insert(0, trades)
+        if mains < min_main:
+            plan["reason"] = f"walk-forward fold {folds - index} has {mains} of {min_main} required main trades"
+            plan["missing_main"] = min_main - mains
+            return plan
         if trades < quotas["validation"]:
             plan["reason"] = (f"walk-forward fold {folds - index} needs {quotas['validation']} baseline trades; "
                               f"{trades} available")
@@ -787,6 +887,11 @@ def plan_window(days: Sequence[tuple[str, int]], quotas: Mapping[str, int], *, f
     training = [day for day, _ in older]
     trades = sum(count for _, count in older)
     plan["trades"]["training"] = trades
+    mains = len(set(training) & (main_days or set()))
+    if mains < min_main:
+        plan["reason"] = f"training has {mains} of {min_main} required main trades"
+        plan["missing_main"] = min_main - mains
+        return plan
     if trades < quotas["training"]:
         plan["reason"] = f"training needs {quotas['training']} baseline trades; {trades} available"
         return plan

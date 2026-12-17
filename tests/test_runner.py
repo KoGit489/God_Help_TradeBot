@@ -565,18 +565,28 @@ def test_daily_startup_announces_the_regular_session_policy_and_opens_the_review
             "from 09:30 ET; cutoff 09:33, extended to 09:35 only after an entry share-limit rejection "
             "(holidays and early closes come from the exchange calendar)") in caplog.text
     assert "[entry_chunk_policy] initial_cap=199999; definite share-limit reductions=6;" in caplog.text
-    assert "BOTH tiers have a 10% initial stop, then a 1% bot-managed GTC stop-market trail from 10:00 ET" in caplog.text
-    assert "[fallback_policy] enabled=True inverse=True starts=0m after the open; 10% initial stop; 1% trail from 10:00 ET; closing-minute market exit;" in caplog.text
+    assert ("main = strongest LONG read that can reach +30% (prior-session median range >= 25% and premarket range "
+            ">= 30%), full available buying power; fallback = absolute weakest read (bullish or bearish) traded "
+            "inverse 0 minutes after the open when main found nothing") in caplog.text
+    assert ("MAIN holds a broker CORE GTC +30% take-profit and 10% stop-loss on every filled chunk; FALLBACK has no "
+            "stop and no target; anything still open exits at MARKET in the closing minute (15:59 ET)") in caplog.text
+    assert "[fallback_policy] enabled=True inverse=True starts=0m after the open; no stop and no target; closing-minute market exit;" in caplog.text
     # deploy-vps.sh refuses a deploy whose startup log lacks this exact ending.
     assert "scan_until=eligible_pick_or_cutoff; market_only=True; pages_per_poll=3; stop_chunks=distinct" in caplog.text
-    assert "[daily_reviews_ready] strategy=regular-band-trailing-v3 " in caplog.text and "historical_carried=0" in caplog.text
+    assert "[daily_reviews_ready] strategy=bracket-target-weakest-v1 " in caplog.text and "historical_carried=0" in caplog.text
     assert "[entry_universe] $1-$20 inclusive; spread cap=disabled (both tiers)" in caplog.text
     assert "floors volume>=50000 spread cap=disabled" in caplog.text
     assert "paused=False" in caplog.text and "[selection_signal_policy] rules=matched-m5-volume-market-strength-v1 " in caplog.text  # also deploy gates
-    assert "[trailing_stop_ready] adaptive-open-ten-am-one-percent-v4;" in caplog.text
+    assert ("[reach_gate_policy] rules=prior-rth-median-range-premarket-range-v1; main needs prior-session median "
+            "range >= 25% and premarket range >= 30% from completed M5 bars; missing evidence never passes; "
+            "long-only main tier; the fallback is not gated") in caplog.text
+    assert ("[bracket_exit_ready] broker-bracket-30-target-10-stop-weakest-fallback-v1; main: CORE GTC +30% "
+            "take-profit limit and 10% stop-loss per filled chunk, priced from that chunk's fill and never repriced") in caplog.text
+    assert "a refused pair degrades to a plain GTC stop-loss plus the software take-profit; fallback: no stop and no target" in caplog.text
     assert "contingency MARKET exit in the closing minute" in caplog.text
-    assert not any(marker in caplog.text for marker in ("[peak_study_ready]", "[peak_context_ready]", "[peak_news_ready]"))
-    assert "last confirmed stop survives a bot outage but cannot trail without the bot" in caplog.text
+    assert not any(marker in caplog.text for marker in ("[peak_study_ready]", "[peak_context_ready]", "[peak_news_ready]",
+                                                        "[trailing_stop_ready]", "1% bot-managed"))
+    assert "broker legs survive a bot outage; a close missed by an outage exits at market at the next open" in caplog.text
     assert "[review_logs] win_rate.log, top_mover.log, top3_mover.log" in caplog.text
     assert "[account_buying_power] sandbox: startup buying power $5000.00 " in caplog.text
     assert {"win_rate.log", "top_mover.log", "top3_mover.log"} <= {path.name for path in tmp_path.iterdir()}
@@ -822,3 +832,15 @@ def test_a_news_status_with_no_completed_refresh_says_so():
     log.tick(("AAA",))
     assert lines == [(logging.INFO, "peak_news", "AAA",
                       "cached headlines symbol=0 macro=0 sector=0; no refresh has completed yet; all sources healthy")]
+
+def test_poll_wakes_for_leg_cancellation_at_exit_boundary():
+    from datetime import datetime
+    from god_help_tradebot.config import regular_session_strategy
+    from god_help_tradebot.schedule import EASTERN
+
+    config = regular_session_strategy(BotConfig())
+    loop = SimpleNamespace(exit_plans={"AAA": object()}, _pending_limit=None, _pending_exits={},
+                           _now=lambda: datetime(2026, 11, 27, 12, 58, 59, tzinfo=EASTERN))
+    assert runner._poll_interval(loop, config, 30.0) == 1.0
+    loop._now = lambda: datetime(2026, 11, 27, 12, 59, 1, tzinfo=EASTERN)
+    assert runner._poll_interval(loop, config, 30.0) == 2.5

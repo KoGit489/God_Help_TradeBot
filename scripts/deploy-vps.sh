@@ -106,6 +106,10 @@ if [[ $archive_logs == 1 ]]; then
   if [[ -f research/worker.log && ! -L research/worker.log ]]; then
     mv -- research/worker.log "$release/logs/research-worker.log"
   fi
+  # Both Webull SDK clients can rotate their own logs hourly.
+  for file in webull_{trade,data}_sdk.log{,.*}; do
+    if [[ -f $file && ! -L $file ]]; then mv -- "$file" "$release/logs/"; fi
+  done
 fi
 git merge --ff-only "$rev"
 "$py" -m pip install --no-deps --force-reinstall "${wheels[0]}"
@@ -117,20 +121,24 @@ for attempt in {1..30}; do
   systemctl is-active --quiet tradebot
   [[ $(systemctl show tradebot --no-pager -p InvocationID --value) == "$invocation" ]]
   logs=$(journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation" |
-    sed -nE '/\[(account_ready|account_buying_power|regular_session_mode|fallback_policy|daily_reviews_ready|trailing_stop_ready|trade_review_ready|selection_signal_policy|entry_universe|entry_chunk_policy|joint_research_ready)\]/p')
+    sed -nE '/\[(account_ready|account_buying_power|regular_session_mode|fallback_policy|daily_reviews_ready|bracket_exit_ready|reach_gate_policy|trade_review_ready|selection_signal_policy|entry_universe|entry_chunk_policy|joint_research_ready)\]/p')
   if [[ $logs == *"[account_ready]"* && $logs == *"[fallback_policy] enabled=True inverse=True starts=0m"* &&
+        $logs == *"no stop and no target; closing-minute market exit"* &&
         $logs == *"scan_until=eligible_pick_or_cutoff; market_only=True; pages_per_poll=3; stop_chunks=distinct"* &&
         $logs == *"scan starts 30 minutes before the open; CORE MARKET entries from 09:30 ET; cutoff 09:33, extended to 09:35 only after an entry share-limit rejection"* &&
         $logs == *"[entry_chunk_policy] initial_cap=199999; definite share-limit reductions=6;"* &&
-        $logs == *"BOTH tiers have a 10% initial stop, then a 1% bot-managed GTC stop-market trail from 10:00 ET"* &&
-        $logs == *"if the trail is not hit, a closing-minute MARKET exit (15:59 ET); no peak exit, no overnight carry"* &&
-        $logs == *"[daily_reviews_ready] strategy=regular-band-trailing-v3"* && $logs == *"paused=False"* &&
+        $logs == *"main = strongest LONG read that can reach +30% (prior-session median range >= 25% and premarket range >= 30%)"* &&
+        $logs == *"fallback = absolute weakest read (bullish or bearish) traded inverse 0 minutes after the open"* &&
+        $logs == *"MAIN holds a broker CORE GTC +30% take-profit and 10% stop-loss on every filled chunk; FALLBACK has no stop and no target"* &&
+        $logs == *"anything still open exits at MARKET in the closing minute (15:59 ET); no peak exit, no overnight carry"* &&
+        $logs == *"[daily_reviews_ready] strategy=bracket-target-weakest-v1"* && $logs == *"paused=False"* &&
         $logs == *"[joint_research_ready] rules=joint-signal-blends-v1"* &&
         $logs == *'[entry_universe] $1-$20 inclusive; spread cap=disabled (both tiers)'* &&
-        $logs == *"[trailing_stop_ready] adaptive-open-ten-am-one-percent-v4; activation=10:00 America/New_York; trail=1%"* &&
+        $logs == *"[bracket_exit_ready] broker-bracket-30-target-10-stop-weakest-fallback-v1; main: CORE GTC +30% take-profit limit and 10% stop-loss per filled chunk"* &&
+        $logs == *"[reach_gate_policy] rules=prior-rth-median-range-premarket-range-v1; main needs prior-session median range >= 25% and premarket range >= 30%"* &&
         $logs == *"[selection_signal_policy] rules=matched-m5-volume-market-strength-v1"* ]] &&
       grep -Eq 'startup buying power \$[0-9,.]*[1-9][0-9,.]* ' <<<"$logs"; then
-    printf '%s\n' "$logs"
+    printf '%s\n' "$logs" | sed -E 's/\[(account_ready|account_buying_power)\].*/[\1] verified/'
     printf 'Running commit %s\n' "$(git rev-parse HEAD)"
     exit 0
   fi

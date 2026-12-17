@@ -217,7 +217,8 @@ def test_current_replay_ranks_continuing_gainers_within_band_and_buying_power(tm
             if step.get("snapshots"):
                 rows.append(dict(symbol=symbol, price=price, change_percent=change, volume=100000 * rvol,
                                  average_volume=100000, bid=price, ask=price, day_low=price * .8, day_high=price,
-                                 open_price=price * .82, previous_close=price / (1 + change / 100)))
+                                 open_price=price * .82, previous_close=price / (1 + change / 100),
+                                 **rd.reach_fields(date(2026, 11, 24))))
             spread = 1.2 if symbol == "BADBOOK" else .04  # bid below $1 remains ineligible
             quotes.append({**step["quotes"][0], "symbol": symbol, "bid": price * (1 - spread / 2),
                            "ask": price * (1 + spread / 2), "last": price})
@@ -235,6 +236,7 @@ def test_replay_does_not_consume_future_rank_inputs_or_reuse_yesterdays_confirma
     from god_help_tradebot.selection_signals import SELECTION_RULES
 
     stale = sample_day()
+    stale[0]["snapshots"][0].update(rd.reach_fields(date(2026, 11, 24)))  # one row object shared by every scan
     for step in stale:
         for report in step.get("confirmations", {}).get("TEST", {}).values():
             report["asof"] = "2026-11-23T12:00:00-05:00"
@@ -2327,7 +2329,7 @@ def test_the_worker_summary_says_where_the_recorded_research_stands_and_reuses_i
     recorded = summary["recorded"]
     assert (recorded["completed_days"], recorded["eligible_days"], recorded["required_eligible_days"]) == (12, 12, 10)
     assert recorded["directions"] == "long_and_short_with_observed_borrow" and summary["history_bundle"] == {"status": "not_supplied"}
-    assert "trailing_quote_gaps" in recorded["unverifiable_window"]
+    assert "exit_quote_gaps" in recorded["unverifiable_window"]
     assert "continuous baseline cannot validate" in summary["reason"]
     assert summary["work"]["replays"] == 1 and summary["work"]["cache_hits"] == 0 and summary["work"]["reuse"] is None
     assert summary["trading_days"] == 12 and summary["companion_errors"] == {}

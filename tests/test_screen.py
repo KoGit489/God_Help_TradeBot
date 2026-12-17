@@ -5,6 +5,7 @@ import pytest
 from god_help_tradebot import BotConfig, MarketSnapshot, screen_candidates
 from god_help_tradebot.screen import (
     explosive_score,
+    fallback_read_score,
     screen_fade_candidates,
     screen_loser_candidates,
     screen_prepop_candidates,
@@ -44,6 +45,20 @@ def test_screen_rejects_overextended_move() -> None:
     ranked = screen_candidates([snapshot("EXTENDED", 41, 10, 0.2)], BotConfig())
 
     assert ranked == []
+
+
+def test_fallback_compares_natural_directions_and_keeps_valid_wide_books():
+    from god_help_tradebot.config import regular_session_strategy
+
+    config = regular_session_strategy(BotConfig())
+    bull = snapshot("UP", 2, 2, 12)
+    bear = snapshot("DOWN", -2, 2, 12)
+    assert fallback_read_score(bull, config) == explosive_score(bull, "long")
+    assert fallback_read_score(bear, config) == explosive_score(bear, "short")
+    assert fallback_read_score(bear, config) < fallback_read_score(bull, config)
+    for invalid in (dict(change_percent=0), dict(change_percent=float("nan")), dict(volume=49_999),
+                    dict(day_low=3), dict(ask=float("inf")), dict(average_volume=-1)):
+        assert fallback_read_score(replace(bear, **invalid), config) is None
 
 
 def test_band_momentum_rewards_confirmable_continuation_not_just_a_large_gap():

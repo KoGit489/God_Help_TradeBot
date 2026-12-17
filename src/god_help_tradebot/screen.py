@@ -35,6 +35,12 @@ class MarketSnapshot:
     selection_asof: str | None = None
     selection_rules: str | None = None
     mover_rank_rules: str | None = None
+    # +30% reach evidence (`selection_signals.reach`): median prior regular-session range and today's premarket
+    # range, both percent; `reach_asof` is the bar cutoff that produced them.
+    prior_session_range: float | None = None
+    premarket_range: float | None = None
+    reach_asof: str | None = None
+    reach_rules: str | None = None
 
     @property
     def gap_percent(self) -> float | None:
@@ -73,6 +79,35 @@ class RankedCandidate:
 
 def _positive_price(value: float | None) -> TypeGuard[float]:
     return value is not None and isfinite(value) and value > 0
+
+
+# These range filters measure movement, not the probability or direction of the next move.
+REACH_MIN_PRIOR_RANGE = 25.0
+REACH_MIN_PREMARKET_RANGE = 30.0
+FALLBACK_MIN_VOLUME = 50_000
+
+
+def reach_ready(snapshot: MarketSnapshot) -> bool:
+    prior, premarket = snapshot.prior_session_range, snapshot.premarket_range
+    return (prior is not None and premarket is not None and isfinite(prior) and isfinite(premarket)
+            and prior >= REACH_MIN_PRIOR_RANGE and premarket >= REACH_MIN_PREMARKET_RANGE)
+
+
+def fallback_read_score(snapshot: MarketSnapshot, config: BotConfig) -> float | None:
+    """Score eligible bullish and bearish reads on the same scale before inverting the trade."""
+    if (not snapshot.symbol.strip() or not config.accepts_price(snapshot.price)
+            or not all(isfinite(value) for value in (
+                snapshot.change_percent, snapshot.volume, snapshot.average_volume,
+                snapshot.bid, snapshot.ask, snapshot.day_high, snapshot.day_low))
+            or snapshot.day_high < snapshot.day_low or snapshot.average_volume < 0
+            or snapshot.change_percent == 0 or snapshot.volume < FALLBACK_MIN_VOLUME
+            or not 0 < snapshot.bid <= snapshot.ask
+            or snapshot.live_quote_available and not config.accepts_spread(
+                snapshot.spread_percent, config.fallback_max_spread_percent)):
+        return None
+    side = "long" if snapshot.change_percent > 0 else "short"
+    score = explosive_score(snapshot, side, config.selection_profile)
+    return score if isfinite(score) else None
 
 
 @dataclass(frozen=True)

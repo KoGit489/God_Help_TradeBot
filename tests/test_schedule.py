@@ -16,6 +16,26 @@ def test_holiday_is_not_tradable() -> None:
     assert get_trading_session(date(2026, 12, 25)) is None
 
 
+def test_replay_calendar_is_isolated_and_does_not_cache_live_sessions(tmp_path, monkeypatch):
+    from contextvars import Context
+    from god_help_tradebot.schedule import replay_calendar
+
+    monkeypatch.chdir(tmp_path)
+    day = date(2026, 12, 29)
+    with pytest.raises(RuntimeError, match="failed replay"):
+        with replay_calendar():
+            original = get_trading_session(day)
+            apply_verified_closure_update(early_close_dates={day: time(13)})
+            assert get_trading_session(day) is original
+            assert Context().run(get_trading_session, day).market_close.time() == time(13)
+            raise RuntimeError("failed replay")
+    assert get_trading_session(day).market_close.time() == time(13)
+    with replay_calendar():
+        assert get_trading_session(day).market_close.time() == time(13)
+    apply_verified_closure_update(closed_dates={day})
+    assert get_trading_session(day) is None
+
+
 def test_observed_new_year_edges() -> None:
     assert get_trading_session(date(2027, 12, 31)) is not None
     assert get_trading_session(date(2028, 1, 1)) is None

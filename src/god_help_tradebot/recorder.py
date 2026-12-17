@@ -12,8 +12,9 @@ import copy
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
-from .paper import Quote
+from .paper import OrderSide, OrderStatus, PaperOrder, Quote
 from .schedule import REDUCED_WINDOW, get_trading_session
 from .screen import MarketSnapshot
 
@@ -32,20 +33,47 @@ class SessionRecorder:
         self._watch_at: datetime | None = None
         self._last_book: dict[str, datetime] = {}
         self._warning_at: datetime | None = None
+        self._short_requests: dict[int, str] = {}
 
     def _path_for(self, when: datetime) -> Path:
         return self.data_dir / f"{when.date().isoformat()}.jsonl"
 
     def record_selection(self, when: datetime, quotes: list[Quote], checks: dict[str, str],
-                         rejected_sizes: dict[str, int], *, allocation: bool = False) -> None:
+                         rejected_sizes: dict[str, int], *, allocation: bool = False,
+                         submitted: PaperOrder | None = None, borrow_denied: set[str] | None = None) -> None:
         """Close the current roster with the books and symbol trends actually consulted."""
         row = {"time": when.isoformat(), "quotes": [self._quote_to_dict(q) for q in quotes],
                "selection_checks": checks, "rejected_sizes": rejected_sizes, "allocation_check": allocation}
+        if submitted is not None:
+            # Reserve the first slot for the actual pick, including an inverse fallback outside the main cohort.
+            self._watch_day = when.date()
+            self.watched = dict.fromkeys([submitted.symbol, *(s for s in self.watched if s != submitted.symbol)][:3])
+            if submitted.side is OrderSide.SHORT:
+                # A successful HTTP submission alone is not a borrow decision. Join only to a later priced fill.
+                token = self._short_requests[submitted.order_id] = uuid4().hex
+                row["short_request"] = {"token": token, "symbol": submitted.symbol, "quantity": submitted.quantity}
+        if borrow_denied:
+            row["borrow"] = {symbol: {"shortable": False, "asof": when.isoformat(),
+                                      "source": "webull_sandbox_borrow_denial"} for symbol in sorted(borrow_denied)}
+        self.data_dir.mkdir(parents=True, exist_ok=True)
         with self._path_for(when).open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row, allow_nan=False) + "\n")
         for quote in quotes:
             if quote.asof is not None and quote.asof.tzinfo is not None:
                 self._last_book[quote.symbol] = quote.asof
+
+    def record_short_fill(self, when: datetime, order: PaperOrder) -> None:
+        """Record an execution outcome, without persisting broker account or order identifiers."""
+        token = self._short_requests.get(order.order_id)
+        filled = order.filled_quantity or (order.quantity if order.status is OrderStatus.FILLED else 0)
+        if (not token or order.side is not OrderSide.SHORT or not 0 < filled <= order.quantity
+                or order.fill_price is None or not order.fill_price.is_finite() or order.fill_price <= 0):
+            return
+        row = {"time": when.isoformat(), "short_fill": {"token": token, "symbol": order.symbol, "quantity": filled}}
+        with self._path_for(when).open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, allow_nan=False) + "\n")
+        if order.status is not OrderStatus.OPEN:
+            self._short_requests.pop(order.order_id, None)
 
     def record_step(
         self,
@@ -60,6 +88,7 @@ class SessionRecorder:
             return
         if self._watch_day != when.date():
             self.watched.clear()
+            self._short_requests.clear()
             self._last_book.clear()
             self._watch_day = when.date()
         for quote in quotes:
@@ -163,6 +192,10 @@ class SessionRecorder:
             "selection_history_days": snapshot.selection_history_days,
             "selection_asof": snapshot.selection_asof,
             "selection_rules": snapshot.selection_rules,
+            "prior_session_range": snapshot.prior_session_range,
+            "premarket_range": snapshot.premarket_range,
+            "reach_asof": snapshot.reach_asof,
+            "reach_rules": snapshot.reach_rules,
         }
 
     @staticmethod

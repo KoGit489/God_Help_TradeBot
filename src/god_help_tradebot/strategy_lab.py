@@ -1,4 +1,6 @@
-"""Strategy lab: the regular-session strategy replayed on years of stored history, every day.
+"""Strategy Lab dispatches the installed bracket strategy to execution_lab on recorded decisions.
+
+The following bar-based studies apply only to the historical peak strategy.
 
 The research worker runs this on every launch, market open or closed. It reads the bar archive the
 history collector keeps under `research/webull/bars` (about five years of daily bars and up to 180 days
@@ -51,6 +53,8 @@ from .screen import (
     MarketSnapshot,
     RankedCandidate,
     explosive_score,
+    fallback_read_score,
+    reach_ready,
     screen_candidates,
     screen_fade_candidates,
     screen_loser_candidates,
@@ -532,10 +536,13 @@ def day_snapshots(store: DailyStore, ordinal: int) -> tuple[list[MarketSnapshot]
 
 def rank_main(snapshots: list[MarketSnapshot], config: BotConfig) -> list[tuple[RankedCandidate, str]]:
     """The live roster order: highest score first, pre-pop > momentum > fade > loser on ties."""
+    if config.timed_trailing_mode:
+        snapshots = [snapshot for snapshot in snapshots if reach_ready(snapshot)]
     combined: list[tuple[RankedCandidate, str]] = [(item, "momentum") for item in screen_candidates(snapshots, config)]
     combined += [(item, "prepop") for item in screen_prepop_candidates(snapshots, config)]
-    combined += [(item, "fade") for item in screen_fade_candidates(snapshots, config)]
-    combined += [(item, "loser") for item in screen_loser_candidates(snapshots, config)]
+    if not config.timed_trailing_mode:
+        combined += [(item, "fade") for item in screen_fade_candidates(snapshots, config)]
+        combined += [(item, "loser") for item in screen_loser_candidates(snapshots, config)]
     combined.sort(key=lambda pair: (-pair[0].score, PROFILE_PRIORITY[pair[1]], pair[0].snapshot.symbol))
     seen: set[str] = set()
     ranked = []
@@ -550,13 +557,10 @@ def rank_fallback(snapshots: list[MarketSnapshot], config: BotConfig) -> list[tu
     """The weakest read first, as (score, snapshot, trade_long): a bullish read is shorted, a bearish one bought."""
     pool = []
     for snapshot in snapshots:
-        if (not snapshot.symbol.strip() or snapshot.change_percent == 0 or not config.accepts_price(snapshot.price)
-                or snapshot.volume < FALLBACK_MIN_VOLUME or not 0 < snapshot.bid <= snapshot.ask
-                or snapshot.live_quote_available and not config.accepts_spread(
-                    snapshot.spread_percent, config.fallback_max_spread_percent)):
+        score = fallback_read_score(snapshot, config)
+        if score is None:
             continue
         bullish = snapshot.change_percent > 0
-        score = explosive_score(snapshot, "long" if bullish else "short", config.selection_profile)
         pool.append((score, snapshot.symbol, snapshot, bullish != config.paradox_fallback))
     pool.sort(key=lambda item: (item[0], item[1]))
     return [(score, snapshot, long) for score, _, snapshot, long in pool]
@@ -2250,9 +2254,9 @@ def run_strategy_lab(root: str | Path, config: BotConfig, *, now: datetime | Non
         if not math.isfinite(starting_cash) or starting_cash <= 0:
             raise ValueError("strategy lab starting cash must be finite and positive")
         if config.timed_trailing_mode:
-            from .trailing_lab import run_trailing_lab
-            return run_trailing_lab(root, data_dir or root.parent / "data", config, moment, log,
-                                    budget_seconds=budget_seconds, starting_cash=starting_cash)
+            from .execution_lab import run_execution_lab
+            return run_execution_lab(root, data_dir or root.parent / "data", config, moment, log,
+                                     budget_seconds=budget_seconds, starting_cash=starting_cash)
         return _run(root, config, moment, log, Budget(budget_seconds), starting_cash)
     finally:
         log.close()

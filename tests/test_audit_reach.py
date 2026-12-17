@@ -1,0 +1,82 @@
+import json
+import runpy
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
+
+import pytest
+
+from god_help_tradebot.schedule import EASTERN, get_trading_session
+from god_help_tradebot.selection_signals import INTERVAL, SelectionArchive
+
+audit = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" / "audit_reach.py"))["audit"]
+
+
+def _archive(root, symbol, day, *, outcome="target", pre_high=13, count=None, previous_close=9):
+    rows = []
+
+    def add(stamp, opening, high, low, close):
+        rows.append(dict(time=stamp.isoformat(), open=opening, high=high, low=low, close=close, volume=1))
+
+    # The three preceding sessions intentionally cross the Thanksgiving holiday for the half-day test.
+    prior = day
+    for _ in range(3):
+        prior -= timedelta(days=1)
+        while (session := get_trading_session(prior)) is None:
+            prior -= timedelta(days=1)
+        for i in range(int((session.market_close - session.market_open) / INTERVAL)):
+            add(session.market_open + i * INTERVAL, 9, 12, 9, previous_close)
+    session = get_trading_session(day)
+    add(session.market_open - INTERVAL, 10, pre_high, 10, 10)
+    n = int((session.market_close - session.market_open) / INTERVAL) - 1
+    for i in range(count if count is not None else n):
+        high = 13 if i == 0 and outcome in ("target", "both") else 10
+        low = 9 if i == 0 and outcome in ("stop", "both") else 10
+        add(session.market_open + i * INTERVAL, 10, high, low, 10)
+    # This last candle spans the scheduled market exit and must never score a target.
+    add(session.market_close - INTERVAL, 10, 15, 10, 10)
+    folder = root / f"{symbol}-M5"
+    folder.mkdir()
+    (folder / "page.json").write_text(json.dumps({
+        "source": "Webull OpenAPI", "symbol": symbol, "adjustment": "unadjusted", "bars": rows,
+    }), encoding="utf-8")
+
+
+@pytest.mark.parametrize("day", [date(2026, 11, 27), date(2026, 12, 7)])
+def test_audit_measures_only_opening_gainers_and_stops_first(tmp_path, day, monkeypatch):
+    _archive(tmp_path, "WIN", day)
+    _archive(tmp_path, "BOTH", day, outcome="both")
+    _archive(tmp_path, "CLOSE", day, outcome="neither")
+    _archive(tmp_path, "BASE", day, outcome="stop", pre_high=11)
+    _archive(tmp_path, "FLAT", day, previous_close=10)
+    _archive(tmp_path, "THIN", day, count=20)
+    calls = []
+    original = SelectionArchive.reach
+
+    def record(self, symbol, when):
+        calls.append((symbol, when))
+        return original(self, symbol, when)
+
+    monkeypatch.setattr(SelectionArchive, "reach", record)
+    result = audit(tmp_path, day, day)
+    assert result["baseline"] == dict(symbol_days=4, days=1, targets=1, stops=2,
+                                      ambiguous_stops=1, neither=1, target_rate=.25)
+    assert result["gated"] == dict(symbol_days=3, days=1, targets=1, stops=1,
+                                   ambiguous_stops=1, neither=1, target_rate=1/3)
+    assert result["coverage"]["insufficient_path"] == 1
+    assert result["coverage"]["gated_complete_paths"] == 3
+    assert calls == [(symbol, datetime.combine(day, time(9, 30), EASTERN))
+                     for symbol in ("BOTH", "CLOSE", "WIN")]
+
+
+def test_audit_requires_sufficient_unambiguous_prints(tmp_path):
+    day = date(2026, 12, 7)
+    _archive(tmp_path, "ENOUGH", day, count=60)
+    _archive(tmp_path, "CONFLICT", day, count=60)
+    path = tmp_path / "CONFLICT-M5" / "page.json"
+    data = json.loads(path.read_text())
+    data["bars"].append({**data["bars"][-2], "high": 11})
+    path.write_text(json.dumps(data))
+    report = audit(tmp_path, day, day)
+    assert report["coverage"]["insufficient_path"] == 1
+    assert report["gated"]["targets"] == report["baseline"]["symbol_days"] == 1
+    assert report["coverage"]["gated_complete_paths"] == 0

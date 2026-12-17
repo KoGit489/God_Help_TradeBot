@@ -6,13 +6,15 @@ import pytest
 
 from god_help_tradebot import BotConfig
 from god_help_tradebot.backtest import _snapshot_from
+from god_help_tradebot.config import regular_session_strategy
 from god_help_tradebot.patterns import Bar
 from god_help_tradebot.recorder import SessionRecorder
 from god_help_tradebot.research import write_json
 from god_help_tradebot.schedule import EASTERN
-from god_help_tradebot.screen import MarketSnapshot, explosive_score, screen_prepop_candidates
+from god_help_tradebot.screen import MarketSnapshot, explosive_score, reach_ready, screen_prepop_candidates
 from god_help_tradebot.selection_signals import (
-    INTERVAL, SELECTION_RULES, LiveSelectionSignals, SelectionArchive, calculate, validate, window,
+    INTERVAL, NO_REACH, REACH_RULES, SELECTION_RULES, LiveSelectionSignals, SelectionArchive, calculate, reach,
+    validate, validate_reach, window,
 )
 from god_help_tradebot.strategy_lab import DayPicks, Pick, _intraday_order, rank_fallback, rank_main
 
@@ -144,8 +146,168 @@ def test_successful_live_collection_matches_replay_and_archive_calculation():
     broker = SimpleNamespace(session=SimpleNamespace(data_client=SimpleNamespace(
         market_data=SimpleNamespace(get_batch_history_bar=get_bars))))
     result, = LiveSelectionSignals().enrich(broker, [snapshot()], NOW)
-    assert result == replace(snapshot(), **calculate(stock, {"SPY": benchmark, "QQQ": benchmark}, NOW))
+    # Partial sessions and no premarket bars: reach is measured (rules and cutoff recorded) but nothing qualifies.
+    assert result == replace(snapshot(), **calculate(stock, {"SPY": benchmark, "QQQ": benchmark}, NOW),
+                             **reach(stock, NOW))
+    assert result.reach_rules == REACH_RULES and result.prior_session_range is None and not reach_ready(result)
     assert _snapshot_from(SessionRecorder._snapshot_to_dict(result), when=NOW) == result
+
+
+def session(day, spread, *, count=77, start=9 * 60 + 30):
+    """M5 regular-session bars on 2026-12-`day` whose high/low span `spread` percent of the $10 09:30 open."""
+    first = NOW.replace(day=day, hour=start // 60, minute=start % 60)
+    return [Bar((first + i * INTERVAL).isoformat(), 10, 10 + spread / 20 if i == 1 else 10,
+                10 - spread / 20 if i == 2 else 10, 10, 1000) for i in range(count)]
+
+
+PREMARKET = [Bar(NOW.replace(hour=3, minute=55).isoformat(), 10, 10, 1, 10, 1),  # before 04:00: not premarket
+             Bar(NOW.replace(hour=8, minute=0).isoformat(), 10, 10, 10, 10, 1),
+             Bar(NOW.replace(hour=9, minute=25).isoformat(), 12, 13.5, 12, 13.5, 1)]
+
+
+def test_reach_measures_completed_regular_sessions_and_todays_premarket_only():
+    history = session(1, 20) + session(2, 40) + session(3, 30)
+    future = [Bar(NOW.replace(hour=9, minute=30).isoformat(), 13.5, 100, 13.5, 50, 1)]
+    found = reach(history + PREMARKET + future, NOW)
+    assert found["prior_session_range"] == pytest.approx(30)  # median of 20/40/30
+    assert found["premarket_range"] == pytest.approx(35)  # 04:00-09:30 high 13.5 / low 10
+    assert found["reach_asof"] == NOW.replace(minute=30).isoformat() and found["reach_rules"] == REACH_RULES
+    assert reach(history + PREMARKET, NOW.replace(minute=31)) == found  # cutoff stays at the open
+    early = reach(history + PREMARKET, NOW.replace(hour=9, minute=2))
+    assert early["premarket_range"] == 0 and early["reach_asof"] == NOW.replace(hour=9, minute=0).isoformat()
+    short = session(1, 20) + session(2, 40, count=59) + session(3, 30)  # 59 of 77 bars: only two sessions count
+    late = session(1, 20) + session(2, 40, start=9 * 60 + 35, count=76) + session(3, 30)  # missing the 09:30 bar
+    assert reach(short + PREMARKET, NOW)["prior_session_range"] is None
+    assert reach(late + PREMARKET, NOW)["prior_session_range"] is None
+    assert reach(session(1, 20) + session(2, 40, count=60) + session(3, 30), NOW)["prior_session_range"] == pytest.approx(30)
+    assert reach(history + PREMARKET, NOW.replace(hour=16)) == NO_REACH
+    assert reach(history + PREMARKET, NOW.replace(hour=4, minute=4)) == NO_REACH
+
+
+def test_four_session_reach_uses_true_median_and_ignores_no_trade_extremes():
+    history = session(1, 10) + session(2, 15) + session(3, 30) + session(4, 40)
+    decision = NOW.replace(day=7)
+    premarket = [replace(b, time=datetime.fromisoformat(b.time).replace(day=7).isoformat()) for b in PREMARKET]
+    found = reach(history + premarket, decision)
+    assert found["prior_session_range"] == pytest.approx(22.5)
+    assert not reach_ready(snapshot(**found))
+    premarket[-1] = replace(premarket[-1], volume=0)
+    assert reach(history + premarket, decision)["premarket_range"] == 0
+
+
+def test_live_prioritizes_eligible_long_reads_and_actual_weakest_direction():
+    calls = []
+    rows = [vars(b).copy() for b in session(1, 20) + session(2, 40) + session(3, 30) + PREMARKET]
+    def get_bars(symbols, category, timespan, **kwargs):
+        symbol, = symbols
+        calls.append((symbol, category))
+        return SimpleNamespace(status_code=200, json=lambda: [
+            {"symbol": symbol, "timespan": timespan, "result": rows}])
+    broker = SimpleNamespace(session=SimpleNamespace(data_client=SimpleNamespace(
+        market_data=SimpleNamespace(get_batch_history_bar=get_bars))))
+    # High-scoring shorts and an ineligible zero-volume row should not consume the three slots.
+    candidates = [snapshot(f"BEAR{i}", change_percent=-30, volume=2_000_000, day_low=10) for i in range(3)]
+    candidates += [snapshot("COIL", change_percent=1, volume=2_000_000, day_low=10),
+                   snapshot("UP", change_percent=7), snapshot("EMPTY", volume=0),
+                   snapshot("WEAK", change_percent=-1, volume=50_000, day_high=10)]
+    result = LiveSelectionSignals().enrich(broker, candidates, NOW, regular_session_strategy(BotConfig()))
+    assert calls[:2] == [("SPY", "US_ETF"), ("QQQ", "US_ETF")]
+    assert calls[2:] == [("COIL", "US_STOCK"), ("WEAK", "US_STOCK"), ("UP", "US_STOCK")]
+    assert {s.symbol for s in result if reach_ready(s)} == {"COIL", "WEAK", "UP"}
+
+
+@pytest.mark.parametrize("fault", ["partial", "symbol", "timespan", "bar", "missing_volume", "conflict"])
+def test_live_and_archive_do_not_relabel_or_invent_m5_evidence(tmp_path, fault):
+    from god_help_tradebot.webull_history import WebullHistoryCollector
+
+    rows = [vars(b).copy() for b in session(1, 20) + session(2, 40) + session(3, 30) + PREMARKET]
+    group = {"symbol": "TEST", "timespan": "M5", "result": rows}
+    if fault == "bar":
+        rows[-1]["symbol"] = "OTHER"
+    elif fault == "missing_volume":
+        for row in rows:
+            row.pop("volume")
+    elif fault == "conflict":
+        rows.append({**rows[-1], "high": 20.0})
+    else:
+        group[fault] = {"symbol": "WRONG", "timespan": "M1", "partial": True}[fault]
+    def get_bars(*args, **kwargs):
+        return SimpleNamespace(status_code=200, json=lambda: {"data": [group]})
+    broker = SimpleNamespace(session=SimpleNamespace(data_client=SimpleNamespace(
+        market_data=SimpleNamespace(get_batch_history_bar=get_bars))))
+    result, = LiveSelectionSignals().enrich(broker, [snapshot()], NOW)
+    assert not reach_ready(result)
+    collector = WebullHistoryCollector(tmp_path, get_bars)
+    later = NOW.replace(hour=12)
+    collector.seed(["TEST"], later)
+    assert collector.tick(later)["status"] == "retry"
+    assert not (tmp_path / "bars").exists()
+
+
+def test_historical_benchmark_uses_etf_category(tmp_path):
+    from god_help_tradebot.webull_history import WebullHistoryCollector
+
+    calls = []
+    def get_bars(symbols, category, timespan, **kwargs):
+        calls.append((symbols, category))
+        return SimpleNamespace(status_code=200, json=lambda: {"result": []})
+    collector = WebullHistoryCollector(tmp_path, get_bars)
+    collector.seed(["SPY"], NOW)
+    assert collector.tick(NOW)["status"] == "exhausted"
+    assert calls == [(["SPY"], "US_ETF")]
+
+
+def test_bounded_history_seeding_includes_both_tiers_before_other_movers():
+    from god_help_tradebot.webull_history import SEED_RANKED, WebullHistoryResearch
+
+    cache = [snapshot(f"DROP{i}", change_percent=-30, volume=2_000_000, day_low=10)
+             for i in range(SEED_RANKED + 5)]
+    cache += [snapshot("BULL"), snapshot("WEAK", volume=50_000, change_percent=-1, day_high=10)]
+    loop = SimpleNamespace(config=regular_session_strategy(BotConfig()), _discovery_cache=cache,
+                           performance_store=SimpleNamespace(data={"trades": [{"symbol": "OLD"}]}))
+    seeds = WebullHistoryResearch.research_symbols(loop)
+    assert seeds[:2] == ["BULL", "WEAK"]
+    assert len(set(seeds)) == SEED_RANKED + 1 and seeds[-1] == "OLD"
+
+
+def test_reach_evidence_validation_and_main_gate():
+    ready = snapshot(prior_session_range=30.0, premarket_range=40.0,
+                     reach_asof=NOW.replace(minute=30).isoformat(), reach_rules=REACH_RULES)
+    assert validate_reach(ready, NOW) is ready and reach_ready(ready)
+    assert _snapshot_from(SessionRecorder._snapshot_to_dict(ready), when=NOW) == ready
+    assert validate_reach(snapshot(), NOW) == snapshot() and not reach_ready(snapshot())
+    for changed in (
+        replace(ready, reach_rules="obsolete"),
+        replace(ready, reach_asof=None),
+        replace(ready, premarket_range=float("nan")),
+        replace(ready, prior_session_range=-1.0),
+        replace(ready, premarket_range=True),
+        replace(ready, reach_asof=NOW.replace(day=3, minute=30).isoformat()),  # yesterday's evidence
+        replace(ready, reach_asof=NOW.replace(hour=4, minute=0).isoformat()),  # no bar had completed
+        replace(ready, reach_asof=NOW.replace(minute=29).isoformat()),  # no M5 cutoff here
+    ):
+        with pytest.raises(ValueError):
+            validate_reach(changed, NOW)
+    with pytest.raises(ValueError, match="does not belong"):
+        validate_reach(replace(ready, reach_asof=NOW.replace(hour=9, minute=5).isoformat()), NOW.replace(hour=9, minute=2))
+    assert reach_ready(replace(ready, prior_session_range=25.0, premarket_range=30.0))
+    for missing in (dict(prior_session_range=24.9), dict(premarket_range=29.9), dict(premarket_range=None),
+                    dict(prior_session_range=float("inf"))):
+        assert not reach_ready(replace(ready, **missing))
+
+
+def test_archive_backfills_reach_only_for_scans_recorded_before_it_existed(tmp_path):
+    rows = session(1, 20) + session(2, 40) + session(3, 30) + PREMARKET
+    write_bars(tmp_path, "TEST", rows)
+    archive = SelectionArchive(tmp_path)
+    assert archive.reach("TEST", NOW) == reach(rows, NOW)
+    reach_keys = ("prior_session_range", "premarket_range", "reach_asof", "reach_rules")
+    legacy = {k: v for k, v in SessionRecorder._snapshot_to_dict(snapshot()).items() if k not in reach_keys}
+    measured = SessionRecorder._snapshot_to_dict(snapshot())  # the live scan recorded "no reach evidence"
+    archive.overlay([dict(time=NOW.isoformat(), snapshots=[legacy, measured])])
+    assert reach_ready(_snapshot_from(legacy, when=NOW))
+    assert measured["reach_rules"] is None and not reach_ready(_snapshot_from(measured, when=NOW))
+    assert archive.reach("TEST", NOW.replace(day=3)) == NO_REACH  # only two earlier sessions, no premarket
 
 
 def write_bars(root, symbol, rows):

@@ -134,6 +134,19 @@ def test_screener_row_to_snapshot_rejects_bad_rows() -> None:
     assert screener_row_to_snapshot(_row("GOW", 0, 1.0, 1, 1.0, 0.9, 1.1)) is None
 
 
+@pytest.mark.parametrize("bad", [
+    {"volume": "nan"}, {"volume": "infinity"}, {"open": True}, {"change_ratio": "nan"},
+    {"relative_volume_10d": "1e-320"}, {"low": 3.5}, {"change_ratio": "unavailable"},
+])
+def test_malformed_row_cannot_abort_scan_or_enter_weakest_ranking(bad):
+    row = _row("GOOD", 3.18, 0.10, 500_000, 2.5, 2.80, 3.40)
+    broker = _broker([{**row, **bad, "symbol": "BAD"}, row], {
+        "GOOD": Quote("GOOD", Decimal("3.17"), Decimal("3.19"), Decimal("3.18")),
+    })
+    assert screener_row_to_snapshot({**row, **bad}) is None
+    assert [s.symbol for s in auto_screen_snapshots(broker)] == ["GOOD"]
+
+
 def test_premarket_roster_uses_current_range_and_volume_for_duplicate_symbols(monkeypatch):
     from datetime import datetime
     from god_help_tradebot import autoscreen

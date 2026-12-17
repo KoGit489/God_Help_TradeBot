@@ -9,6 +9,7 @@ import tempfile
 import time
 from dataclasses import asdict, fields, replace
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
 
@@ -17,6 +18,7 @@ from .config import LAB_BOUNDS, LAB_PARAMETERS, STRATEGY_EPOCH, BotConfig, regul
 from .execution_evidence import ENTRY_CHAIN_SECONDS, entry_book_symbols, entry_report_known, observed_borrow, observed_quote
 from .risk import MAX_SHARE_REDUCTIONS, OPENING_CHUNK_LIMIT
 from .schedule import EASTERN, ENTRY_WINDOW_DESCRIPTION, opening_entry, order_window_open
+from .screen import reach_ready
 from .selection_policy import SELECTION_POLICY_RULES
 from .state import replace_state_file
 
@@ -31,7 +33,8 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "joint-selection-execution-v25"
+EXECUTION_RULES = "joint-selection-execution-v27"
+MIN_MAIN_TRADES = 5  # one complete main logger batch per evaluation period
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
                    "rejected_stress", "rejected_shadow", "promotion_unapplied")
 # Every promotion must survive each scenario, including thin books while entries are open.
@@ -40,16 +43,20 @@ STRESS_SCENARIOS = (
     ExecutionStress(partial_fraction=0.5, reject_every=7),
     ExecutionStress(outage_every=5, disable_borrow=True),
     ExecutionStress(reject_stops=True, slippage_bps=10),
+    # Webull may refuse the take-profit/stop-loss combo; the bot must degrade to a plain broker stop.
+    ExecutionStress(reject_brackets=True, slippage_bps=10),
     ExecutionStress(share_limit=4_999),
     # The usual $100k cannot reach the 199,999-share ceiling on in-band stocks.
     ExecutionStress(share_limit=99_999, capital_multiplier=10),
     ExecutionStress(entry_spread_multiplier=3, entry_partial_fraction=0.25, slippage_bps=10),
 )
-POLICY = {"version": 4, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
+POLICY = {"version": 5, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
           "minimum_trades": MINIMUMS, "requires_positive_net_pnl": True, "no_worse_drawdown": True,
           "execution_only": False, "requires_flat_promotion": True,
           "signal_bounds": {key: list(value) for key, value in SIGNAL_BOUNDS.items()},
           "signal_rules": SELECTION_POLICY_RULES, "logger_target": {"wins": 4, "batch": 5, "all_three": True},
+          "bracket": {"min_main_trades": MIN_MAIN_TRADES, "no_target_rate_regression": True,
+                      "require_realized_30pct_in_training_and_shadow": True, "require_same_session_exit": True},
           "recorded": {"minimum_trades": RECORDED_MINIMUMS, **RECORDED_GATES, "folds": 3, "borrow_required_for_shorts": True}}
 
 
@@ -128,11 +135,16 @@ def compatible_parameters(config: BotConfig, parameters: Any) -> bool:
 
 
 def entry_policy(config: BotConfig) -> dict[str, Any]:
+    from .screen import REACH_MIN_PREMARKET_RANGE, REACH_MIN_PRIOR_RANGE
+    from .selection_signals import REACH_RULES
     from .topmovers import MOVER_RANK_RULES
     return {"strategy_epoch": STRATEGY_EPOCH, "min_price": config.min_symbol_price, "max_price": config.max_symbol_price,
             "entry_window": ENTRY_WINDOW_DESCRIPTION if config.timed_trailing_mode else "regular",
             "initial_chunk_limit": OPENING_CHUNK_LIMIT if config.timed_trailing_mode else None,
             "share_limit_reductions": MAX_SHARE_REDUCTIONS if config.timed_trailing_mode else 0,
+            "main_reach_gate": {"rules": REACH_RULES, "min_prior_session_range": REACH_MIN_PRIOR_RANGE,
+                                "min_premarket_range": REACH_MIN_PREMARKET_RANGE, "main_sides": "long"}
+            if config.timed_trailing_mode else None,
             "spread_cap_enabled": config.spread_cap_enabled,
             "max_spread_percent": config.max_spread_percent if config.spread_cap_enabled else None,
             "fallback_max_spread_percent": config.fallback_max_spread_percent if config.spread_cap_enabled else None,
@@ -140,16 +152,19 @@ def entry_policy(config: BotConfig) -> dict[str, Any]:
 
 
 def fixed_fingerprint(config: BotConfig) -> str:
-    from .selection_signals import SELECTION_RULES
+    from .selection_signals import REACH_RULES, SELECTION_RULES
     fixed = {key: value for key, value in asdict(config).items()
              if key not in BOUNDS and key not in SIGNAL_BOUNDS and key not in LAB_PARAMETERS}
     fixed["signal_rules"] = SELECTION_POLICY_RULES
     fixed["execution_rules"] = EXECUTION_RULES
     fixed["selection_rules"] = SELECTION_RULES
     if config.timed_trailing_mode:
+        from .exits import BRACKET_RULES
         from .topmovers import MOVER_RANK_RULES
-        from .trailing import TRAILING_RULES
-        fixed["trailing_rules"] = TRAILING_RULES
+        fixed["bracket_rules"] = BRACKET_RULES
+        fixed["reach_rules"] = REACH_RULES
+        from .screen import REACH_MIN_PREMARKET_RANGE, REACH_MIN_PRIOR_RANGE
+        fixed["reach_gate"] = [REACH_MIN_PRIOR_RANGE, REACH_MIN_PREMARKET_RANGE, "long-only main tier"]
         fixed["strategy_epoch"] = STRATEGY_EPOCH
         fixed["mover_rank_rules"] = MOVER_RANK_RULES
     return hashlib.sha256(json.dumps(fixed, sort_keys=True).encode()).hexdigest()
@@ -263,6 +278,7 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
         reasons.append("point-in-time delisted universe unavailable")
     signal_counts = {name: 0 for name in ("capital_flow", "analysts", "news", "patterns", "orderflow")}
     selection_counts = {"same_time_relative_volume": 0, "market_relative_strength": 0}
+    reach_counts = {"measured": 0, "ready": 0}
     fields = {"capital_flow": "large_flow_ratio", "analysts": "analyst_buy_ratio", "news": "news_article_count", "patterns": "pattern_score", "orderflow": "orderflow_score"}
     executable_quotes = 0
     borrow_observed = 0
@@ -279,6 +295,9 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
                 for field in selection_counts:
                     selection_counts[field] += int(entry_window and snapshot.symbol in candidates
                                                    and getattr(snapshot, field) is not None)
+                if entry_window and snapshot.symbol in candidates:
+                    reach_counts["measured"] += int(snapshot.reach_rules is not None)
+                    reach_counts["ready"] += int(reach_ready(snapshot))
                 if not all(math.isfinite(v) for v in (snapshot.price, snapshot.change_percent, snapshot.day_high,
                                                        snapshot.day_low, snapshot.bid, snapshot.ask)) or snapshot.price <= 0:
                     raise ValueError("invalid candidate price")
@@ -343,6 +362,8 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
             "last_day": str(days[-1]) if days else None, "trading_days": len(days), "symbols": len(by_symbol),
             "signal_observations": signal_counts, "executable_quotes": executable_quotes,
             "selection_signal_observations": selection_counts,
+            # Informational: a day without reach-ready contenders is a fallback day, not missing data.
+            **({"reach_observations": reach_counts} if config.timed_trailing_mode else {}),
             **({"entry_policy": entry_policy(config)} if config.timed_trailing_mode else {}),
             "entry_candidates_without_depth": unmatched_quotes, "borrow_observations": borrow_observed,
             "entry_candidates_without_borrow": missing_borrow, "verified_file_hashes": hashes if hashes == manifest.get("sha256") else {},
@@ -352,18 +373,36 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
             "fingerprint": fingerprint.hexdigest()}, steps
 
 
+def target_comparison(baseline: dict[str, Any], candidate: dict[str, Any], *, improvement: bool) -> bool:
+    """Both the rate of target triggers and the rate of whole-trade +30% gross returns must hold up."""
+    for result in (baseline, candidate):
+        main = result.get("main_trades")
+        if (type(main) is not int or main < MIN_MAIN_TRADES or main != result["logger_evidence"]["metrics"]["list"]["samples"]
+                or result.get("on_time_exit_rate") != 1 or result.get("missed_exit_windows")):
+            return False
+        for count, rate in (("target_exits", "target_rate"), ("realized_targets", "realized_target_rate")):
+            hits = result.get(count)
+            if (type(hits) is not int or not 0 <= hits <= main or type(result.get(rate)) not in (int, float)
+                    or result[rate] != hits / main):
+                return False
+    return (candidate["target_rate"] >= baseline["target_rate"]
+            and candidate["realized_target_rate"] >= baseline["realized_target_rate"]
+            and (not improvement or candidate["realized_targets"] > 0))
+
+
 def acceptable(baseline: dict[str, Any], candidate: dict[str, Any], minimum: int, *, improvement: bool = True,
                logger_targets: bool = False) -> bool:
     if logger_targets:
         from .logger_evidence import logger_comparison
         if (not logger_comparison(baseline, candidate)
+                or not target_comparison(baseline, candidate, improvement=improvement)
                 or any(result.get("review_seed_gaps") for result in (baseline, candidate))):
             return False
     keys = ("net_pnl", "drawdown", "loss_severity", "on_time_exit_rate", "win_rate")
     if any(not isinstance(result, dict) or any(not math.isfinite(float(result.get(key, float("nan")))) for key in keys)
            or result.get("errors") or result.get("missing_signals") or result.get("open_exposure")
            or result.get("entry_quote_gaps") or result.get("peak_input_gaps") or result.get("truncated_peak_replay")
-           or result.get("trailing_quote_gaps") or result.get("truncated_trailing_replay")
+           or result.get("exit_quote_gaps") or result.get("truncated_exit_replay")
            or result.get("borrow_gaps")
            or result.get("trades", 0) < minimum for result in (baseline, candidate)):
         return False
@@ -1051,7 +1090,10 @@ class ExecutionController:
                 equity = peak = 1.0
                 drawdown = 0.0
                 net = 0.0
-                for trade in (trades[:size] if active.get("probation") else trades[-size:]):
+                # If five main picks take longer than eight trades, keep evaluating every intervening loss.
+                observed = trades if "selection_profile" in active["parameters"] else (
+                    trades[:size] if active.get("probation") else trades[-size:])
+                for trade in observed:
                     pnl = float(trade["realized_pnl_usd"]) - 0.005 * (trade["entry_quantity"] + trade["exit_quantity"])
                     net += pnl
                     equity *= 1 + pnl / float(trade["entry_notional"])
@@ -1063,8 +1105,11 @@ class ExecutionController:
                     from .logger_evidence import live_logger_evidence, logger_targets
                     evidence = live_logger_evidence(trades, (ledger.data.get("top_movers") or {}).get("results", {}))
                     logger_pending = (evidence["missing_boards"] > 0
-                                      or evidence["metrics"]["list"]["samples"] < 5)
-                    logger_failed = not logger_pending and not logger_targets(evidence)
+                                      or evidence["metrics"]["list"]["samples"] < MIN_MAIN_TRADES)
+                    realized_target = any(not trade.get("fallback")
+                                          and Decimal(trade["realized_pnl_usd"]) >= Decimal(trade["entry_notional"]) * Decimal("0.30")
+                                          for trade in trades)
+                    logger_failed = not logger_pending and (not logger_targets(evidence) or not realized_target)
                     # Lack of usable outcomes cannot leave a selection experiment on probation indefinitely.
                     logger_failed = logger_failed or (logger_pending and len(trades) >= 30)
                 if net < 0 or drawdown > active["baseline_drawdown"] or logger_failed:
@@ -1193,7 +1238,8 @@ def main() -> None:
                     "progress": report.get("progress"), "work": report.get("work"),
                     "recorded": {**{key: recorded.get(key) for key in (
                         "completed_days", "eligible_days", "required_eligible_days", "verified_days", "baseline_trades",
-                        "trades_per_day", "pending_compaction", "directions", "unverifiable_window", "entry_evidence")},
+                        "trades_per_day", "pending_compaction", "directions", "unverifiable_window", "entry_evidence",
+                        "baseline_main_trades", "reach_evidence")},
                                  "unverifiable_days": len(recorded.get("unverifiable_days") or {})} if recorded else None,
                     "history_bundle": report.get("history_bundle"),
                     "feature_export": audit.get("feature_export"), "audit_reasons": audit.get("reasons"),

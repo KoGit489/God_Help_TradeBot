@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import recorded_days as rd
-from test_trailing import recorded_trail
+from test_exits import recorded_hold
 
 from god_help_tradebot.config import BotConfig, STRATEGY_EPOCH, regular_session_strategy
 from god_help_tradebot.logger_evidence import LOGGER_RULES, logger_targets, summarize
@@ -36,7 +36,7 @@ def complete_recording(tmp_path, day):
     ledger.ensure_top_movers(rd.at(day, "09:00:00"))
     recorder = SessionRecorder(data)
     recorder.record_review_seed(rd.at(day, "09:00:00"), ledger, 0.5)
-    recorded_trail(data, day)
+    recorded_hold(data, day)
     path = data / f"{day}.jsonl"
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     for row in rows:
@@ -121,7 +121,7 @@ def test_recorded_depth_replays_at_the_touch_and_late_signals_do_not_qualify(tmp
     assert observed_quote({**q, "last": 2}, when) is None
     assert observed_quote({**q, "ask_volume": None}, when) is None
     result = pipeline.replay_window([day.isoformat()], config)
-    assert result["trades"] == 1 and not result["trailing_quote_gaps"] and not result["errors"]
+    assert result["trades"] == 1 and not result["exit_quote_gaps"] and not result["errors"]
     assert result["logger_evidence"]["rows"][0]["top3"]
     assert pipeline.replay_window([late.isoformat()], config)["order_attempts"] == 0
 
@@ -182,7 +182,7 @@ def test_final_boards_change_reviews_only_after_they_were_available(tmp_path):
 
 
 def test_upgrade_starts_at_restorable_history_but_does_not_skip_later_data_gaps(tmp_path):
-    from god_help_tradebot.trailing_lab import run_trailing_lab
+    from god_help_tradebot.execution_lab import run_execution_lab
 
     day = date(2026, 12, 9)
     data = complete_recording(tmp_path, day)
@@ -196,7 +196,7 @@ def test_upgrade_starts_at_restorable_history_but_does_not_skip_later_data_gaps(
     report = pipeline.run(now=now)
     assert report["status"] == "blocked_trades"
     assert report["recorded"]["baseline_trades"] == 1
-    lab = run_trailing_lab(root, data, config, now, lambda *args: None,
+    lab = run_execution_lab(root, data, config, now, lambda *args: None,
                            budget_seconds=60, starting_cash=10000)
     assert lab["days"] == [day.isoformat()] and lab["status"] == "measured"
     assert lab["joint_research"]["status"] == "blocked_trades"
@@ -254,7 +254,7 @@ def test_fourth_comparison_stays_with_its_scan_and_replay_requires_the_observed_
     broker.get_buying_power = lambda: Decimal(100000)
     broker.get_execution_quote = lambda symbol: Quote(
         symbol, *(Decimal("10"),) * 3, Decimal("10000"), Decimal("10000"), asof=when)
-    snapshots = [MarketSnapshot(**rd.snapshot_row(symbol, 10, 300000 - 10000 * i))
+    snapshots = [MarketSnapshot(**rd.snapshot_row(symbol, 10, 300000 - 10000 * i, day))
                  for i, symbol in enumerate(("AAA", "BBB", "CCC", "DDD"))]
     monkeypatch.setattr(patterns, "trend_direction", lambda _, symbol: None if symbol == "DDD" else "down")
     config = regular_session_strategy(BotConfig())
@@ -264,9 +264,9 @@ def test_fourth_comparison_stays_with_its_scan_and_replay_requires_the_observed_
                        now_provider=lambda: when, allow_entries=True,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "test-only"))
     picks = []
-    monkeypatch.setattr(loop, "_enter", lambda chosen, summary: picks.append(chosen[0].candidate.snapshot.symbol))
+    monkeypatch.setattr(loop, "_enter", lambda chosen, summary: picks.append((chosen[0].candidate.snapshot.symbol, chosen[1])))
     loop._maybe_enter(LoopSummary())
-    assert picks == ["DDD"]
+    assert picks == [("DDD", False)]  # a main pick: the first three reach candidates run against the long tier
     pipeline = ResearchPipeline(tmp_path / "research", data)
     pipeline.store.refresh(rd.after(day).date())
     step, = list(pipeline.store.steps(day.isoformat()))
@@ -317,35 +317,35 @@ def test_candidate_watch_is_not_consumed_by_the_premarket_cohort(tmp_path):
 
 
 def test_joint_short_replay_needs_observed_borrow_and_compactor_keeps_it(tmp_path):
+    """Shorts come only from the inverse fallback: a bullish read with no +30% reach evidence is shorted."""
     from god_help_tradebot.backtest import run_research_backtest
     from god_help_tradebot.recorded_history import RecordedStore
 
     day = date(2026, 12, 9)
     stamp = rd.at(day, "09:30:00")
-    snapshot = {**rd.snapshot_row("DOWN", 10, 300000), "change_percent": -5,
-                "day_low": 9, "day_high": 12}
+    snapshot = {**rd.snapshot_row("HOT", 10, 300000), "change_percent": 5, "day_low": 9, "day_high": 12}
     lines = []
-    for i in range(11):
-        when = (stamp if i < 6 else rd.at(day, "09:59:30")) + timedelta(seconds=5 * i)
-        price = 10 if i < 6 else 9 if i < 8 else 9.1
+    for i in range(9):
+        when = (stamp if i < 6 else rd.at(day, "15:58:30")) + timedelta(seconds=5 * i)
+        price = 10 if i < 6 else 9
         lines.append({"time": when.isoformat(), "snapshots": [snapshot] if i < 4 else [],
-                      "quotes": [rd.quote_row("DOWN", price, when)],
-                      "confirmations": {"DOWN": {"bearish": {"score": .9, "passed": True,
-                                                             "signals_present": 3, "asof": when.isoformat()}}},
-                      "borrow": {"DOWN": {"shortable": True, "source": "test-only", "asof": when.isoformat()}}})
+                      "quotes": [rd.quote_row("HOT", price, when)],
+                      "borrow": {"HOT": {"shortable": True, "source": "test-only", "asof": when.isoformat()}}})
     data = tmp_path / "data"
     rd.write_lines(data, day, lines)
     store = RecordedStore(tmp_path / "research", data)
     store.refresh(date(2026, 12, 10))
     steps = list(store.steps(day.isoformat()))
-    assert steps[0]["borrow"]["DOWN"]["shortable"]
+    assert steps[0]["borrow"]["HOT"]["shortable"]
     for step in steps:
         if step["snapshots"]:
-            step["selection_checks"] = {"DOWN": "down"}
+            step["selection_checks"] = {"HOT": "up"}
     config = regular_session_strategy(BotConfig())
     result = run_research_backtest(steps, config, tmp_path / "known", recorded=True, logger_data=data)
-    assert result["trades"] == 1 and result["logger_evidence"]["rows"][0]["direction"] == "short"
-    assert not result["borrow_gaps"]
+    assert result["trades"] == result["fallback_trades"] == 1 and not result["main_trades"]
+    row, = result["logger_evidence"]["rows"]
+    assert (row["direction"], row["main"]) == ("short", False)
+    assert result["net_pnl"] > 0 and not result["borrow_gaps"] and not result["open_exposure"]
     for step in steps:
         step.pop("borrow")
     missing = run_research_backtest(steps, config, tmp_path / "unknown", recorded=True, logger_data=data)
@@ -356,6 +356,8 @@ def metric(days, profit=1.0, symbol="BASE"):
     rows = [dict(day=day, symbol=symbol, direction="long", main=True, win=True, on_list=True, top3=True)
             for day in days]
     return dict(trades=len(days), net_pnl=profit * len(days), drawdown=0.0, loss_severity=0.0,
+                main_trades=len(days), target_rate=1.0, target_exits=len(days),
+                realized_targets=len(days), realized_target_rate=1.0,
                 on_time_exit_rate=1.0, win_rate=1.0, errors=0, missing_signals=0, open_exposure=False,
                 closed_drawdown=0.0, traded_notional=1000 * len(days), review_seed_gaps=0, borrow_gaps=0,
                 by_day={day: {"trades": 1, "net_pnl": profit} for day in days}, flat_days=list(days),
@@ -367,7 +369,7 @@ def test_joint_gates_cannot_hide_bad_batches_missing_boards_or_fallback_only_cov
     days = [str(index) for index in range(20)]
     base, candidate = metric(days), metric(days, 2)
     assert acceptable(base, candidate, 20, logger_targets=True)
-    for problem in ("batch", "boards", "fallback", "seed", "borrow"):
+    for problem in ("batch", "boards", "fallback", "seed", "borrow", "target", "realized", "late", "forged"):
         trial = copy.deepcopy(candidate)
         rows = trial["logger_evidence"]["rows"]
         if problem == "batch":
@@ -380,10 +382,92 @@ def test_joint_gates_cannot_hide_bad_batches_missing_boards_or_fallback_only_cov
                 row["main"] = False
         elif problem == "seed":
             trial["review_seed_gaps"] = 1
+        elif problem == "target":
+            trial.update(target_exits=19, target_rate=.95)
+        elif problem == "realized":
+            trial.update(realized_targets=19, realized_target_rate=.95)
+        elif problem == "late":
+            trial["missed_exit_windows"] = 1
+        elif problem == "forged":
+            trial["realized_targets"] = 21
         else:
             trial["borrow_gaps"] = 1
         trial["logger_evidence"].update(summarize(rows))
         assert not acceptable(base, trial, 20, logger_targets=True), problem
+
+
+def test_rare_main_selection_keeps_contiguous_windows_until_logger_batch_complete():
+    from god_help_tradebot.recorded_history import plan_window
+    from god_help_tradebot.research import RECORDED_MINIMUMS
+    days = [(str(index).zfill(3), 1) for index in range(100)]
+    mains = {day for day, _ in days[::4]}
+    plan = plan_window(days, RECORDED_MINIMUMS, main_days=mains, min_main=5)
+    assert plan["ok"]
+    groups = [plan["training"], *plan["folds"], plan["holdout"]]
+    assert all(len(set(group) & mains) == 5 for group in groups)
+    assert sum(groups, []) == [day for day, _ in days]
+    assert not plan_window(days, RECORDED_MINIMUMS, main_days=mains, min_main=5, after="080")["ok"]
+
+
+@pytest.mark.parametrize("closing_symbol", ["OTHER", "TEST"])
+def test_no_stale_or_unlimited_closing_fill_for_fallback(tmp_path, closing_symbol):
+    from god_help_tradebot.backtest import run_research_backtest
+
+    day = date(2026, 12, 9)
+    stamp = rd.at(day, "09:30:05")
+    snapshot = {**rd.snapshot_row("TEST", 10, 300000), "change_percent": -3}
+    timeline = [{"time": stamp.isoformat(), "snapshots": [snapshot], "selection_checks": {"TEST": "down"},
+                 "quotes": [rd.quote_row("TEST", 10, stamp)]}]
+    for symbol, clock, size in (("TEST", "09:30:15", 100000), (closing_symbol, "15:59:05", 1)):
+        when = rd.at(day, clock)
+        timeline.append({"time": when.isoformat(), "quotes": [rd.quote_row(symbol, 10, when, size=size)]})
+    result = run_research_backtest(timeline, regular_session_strategy(BotConfig()), tmp_path, recorded=True)
+    assert result["open_exposure"] and result["truncated_exit_replay"] and not result["trades"]
+    trade = read_json(tmp_path / "execution.json")["active"]["TEST"]
+    assert trade["fallback"] and trade["exit_quantity"] == int(closing_symbol == "TEST")
+
+
+def test_short_execution_label_is_order_specific_and_only_after_priced_fill(tmp_path):
+    from god_help_tradebot.backtest import run_research_backtest
+    from god_help_tradebot.paper import OrderSide, OrderType, OrderStatus, PaperOrder
+    from god_help_tradebot.recorded_history import RecordedStore, decision_timeline
+    day = date(2026, 12, 9)
+    now = rd.at(day, "09:30:05")
+    recorder = SessionRecorder(tmp_path / "data")
+    snapshots = [MarketSnapshot(**{**rd.snapshot_row(s, 10, 300000), "change_percent": 0})
+                 for s in ("AAA", "BBB", "CCC")]
+    snapshots.append(MarketSnapshot(**rd.snapshot_row("HOT", 10, 300000)))
+    recorder.record_step(now, snapshots, [])
+    entry = PaperOrder(1, "HOT", OrderSide.SHORT, 9800, OrderType.MARKET)
+    def quote(when, price):
+        return Quote("HOT", *([Decimal(price)] * 3), Decimal(100000), Decimal(100000), asof=when)
+    recorder.record_selection(now, [quote(now, 10)], {"HOT": "up"}, {}, submitted=entry, borrow_denied={"OTHER"})
+    assert list(recorder.watched) == ["HOT", "AAA", "BBB"]
+    recorder.record_short_fill(now, entry)
+    path = recorder.data_dir / f"{day}.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    step, = decision_timeline(rows)
+    assert "short_outcome" not in step and step["borrow"]["OTHER"]["shortable"] is False
+    later = now + timedelta(seconds=5)
+    entry.status, entry.filled_quantity, entry.fill_price = OrderStatus.FILLED, 9800, Decimal(10)
+    recorder.record_short_fill(later, entry)
+    recorder.record_step(later, [], [quote(later, 10)])
+    for clock in ("15:59:05", "15:59:15"):
+        t = rd.at(day, clock)
+        recorder.record_step(t, [], [quote(t, 9)])
+    store = RecordedStore(tmp_path / "research", recorder.data_dir)
+    inventory = store.refresh(date(2026, 12, 10))
+    assert inventory["entry_evidence"]["confirmed_short_orders"] == 1
+    steps = list(store.steps(day.isoformat()))
+    assert steps == list(decision_timeline([json.loads(line) for line in path.read_text().splitlines()]))
+    assert steps[0]["short_outcome"] == {"symbol": "HOT", "quantity": 9800, "confirmed_at": later.isoformat()}
+    assert all("short_outcome" not in step for step in steps[1:])
+    config = regular_session_strategy(BotConfig())
+    result = run_research_backtest(steps, config, tmp_path / "known", recorded=True, logger_data=recorder.data_dir)
+    assert result["trades"] == result["fallback_trades"] == 1 and not result["borrow_gaps"]
+    steps[0]["short_outcome"]["symbol"] = "NOTHOT"
+    missing = run_research_backtest(steps, config, tmp_path / "unknown", recorded=True, logger_data=recorder.data_dir)
+    assert missing["borrow_gaps"] and not missing["trades"]
 
 
 def test_joint_pipeline_selects_interaction_then_requires_new_day_paired_shadow(tmp_path):

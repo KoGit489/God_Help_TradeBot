@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
+from typing import Callable
 
 
 class OrderSide(str, Enum):
@@ -61,6 +62,13 @@ class PaperOrder:
     broker_status: str | None = None
     stop_triggered: bool = False
     pending_stop_price: Decimal | None = None
+    # Position bracket legs: both legs of one take-profit/stop-loss pair share a combo id.
+    combo_id: str | None = None
+    leg: str | None = None
+
+
+TAKE_PROFIT_LEG = "take_profit"
+STOP_LOSS_LEG = "stop_loss"
 
 
 @dataclass
@@ -137,6 +145,65 @@ class PaperBroker:
         target = self.submit_order(symbol, OrderSide.SELL, quantity, OrderType.LIMIT, limit_price=target_price)
         return stop, target
 
+    def submit_position_bracket(
+        self,
+        symbol: str,
+        side: OrderSide,
+        quantity: int,
+        *,
+        take_profit: Decimal,
+        stop_loss: Decimal,
+        take_profit_id: str | None = None,
+        stop_loss_id: str | None = None,
+        combo_id: str | None = None,
+    ) -> tuple[PaperOrder, PaperOrder]:
+        """A GTC take-profit LIMIT and stop-loss STOP closing `quantity` of an existing position (one cancels the other)."""
+        self._check_position_bracket(symbol, side, quantity, take_profit, stop_loss)
+        return self._bracket_legs(symbol, side, quantity, take_profit, stop_loss, take_profit_id, stop_loss_id, combo_id)
+
+    def _check_position_bracket(self, symbol: str, side: OrderSide, quantity: int,
+                                take_profit: Decimal, stop_loss: Decimal) -> None:
+        position = self.get_position(symbol)
+        if position is None or position.quantity == 0 or side is not (OrderSide.SELL if position.quantity > 0 else OrderSide.BUY):
+            raise RuntimeError("OPENAPI_CANT_PLACE_PSLP_WITHOUT_POSITION")
+        if quantity < 1 or quantity > abs(position.quantity):
+            raise ValueError("a position bracket cannot close more than the position")
+        if not (take_profit.is_finite() and stop_loss.is_finite() and take_profit > 0 and stop_loss > 0):
+            raise ValueError("bracket prices must be finite and positive")
+        if (take_profit <= stop_loss) if side is OrderSide.SELL else (take_profit >= stop_loss):
+            raise ValueError("a take-profit must sit on the profitable side of its stop-loss")
+
+    def _bracket_legs(self, symbol: str, side: OrderSide, quantity: int, take_profit: Decimal, stop_loss: Decimal,
+                      take_profit_id: str | None, stop_loss_id: str | None, combo_id: str | None,
+                      submit: Callable[..., PaperOrder] | None = None) -> tuple[PaperOrder, PaperOrder]:
+        place = submit or self.submit_order
+        combo = combo_id or f"combo-{self._next_order_id}"
+        target = place(symbol, side, quantity, OrderType.LIMIT, limit_price=float(take_profit),
+                       time_in_force="GTC", client_order_id=take_profit_id)
+        try:
+            stop = place(symbol, side, quantity, OrderType.STOP, stop_price=float(stop_loss),
+                         time_in_force="GTC", client_order_id=stop_loss_id)
+        except BaseException:
+            # Webull places the pair in one request: a refused stop-loss never leaves its take-profit working.
+            self.cancel_order(target.order_id)
+            raise
+        target.combo_id = stop.combo_id = combo
+        target.leg, stop.leg = TAKE_PROFIT_LEG, STOP_LOSS_LEG
+        return target, stop
+
+    def _settle_combo(self, order: PaperOrder) -> None:
+        """One-cancels-other: a leg's fills shrink its sibling, and a complete leg cancels it."""
+        if order.combo_id is None:
+            return
+        remaining = order.quantity - order.filled_quantity if order.status is OrderStatus.OPEN else 0
+        for sibling in self.orders.values():
+            if sibling is order or sibling.combo_id != order.combo_id or sibling.status is not OrderStatus.OPEN:
+                continue
+            if remaining <= 0:
+                sibling.status = OrderStatus.CANCELED
+            elif sibling.quantity - sibling.filled_quantity > remaining:
+                sibling.quantity = sibling.filled_quantity + remaining
+
     def get_positions(self) -> dict[str, Position]:
         return dict(self.positions)
 
@@ -177,6 +244,7 @@ class PaperBroker:
                 continue
             self._apply_fill(order, fill_price)
             filled.append(order)
+            self._settle_combo(order)
             if order.side is OrderSide.SELL and order.time_in_force != "GTC":
                 self._cancel_other_open_exits(order)
         return filled
@@ -250,6 +318,7 @@ class PaperBroker:
                 position.average_price = Decimal("0")
         order.status = OrderStatus.FILLED
         order.fill_price = fill_price
+        order.filled_quantity = order.quantity
 
     def _cancel_other_open_exits(self, filled_order: PaperOrder) -> None:
         for order in self.orders.values():

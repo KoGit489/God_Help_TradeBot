@@ -11,7 +11,8 @@ from pathlib import Path
 from time import monotonic
 from typing import Any, Mapping, Protocol, runtime_checkable
 
-from .paper import WEBULL_DEPTH_BASIS, OrderSide, OrderStatus, OrderType, PaperOrder, Position, Quote
+from .paper import (STOP_LOSS_LEG, TAKE_PROFIT_LEG, WEBULL_DEPTH_BASIS, OrderSide, OrderStatus, OrderType,
+                    PaperOrder, Position, Quote)
 
 
 @dataclass(frozen=True)
@@ -151,6 +152,14 @@ class BrokerAdapter(Protocol):
     def get_positions(self) -> dict[str, Position]:
         ...
 
+    def submit_position_bracket(
+        self, symbol: str, side: OrderSide, quantity: int, *,
+        take_profit: Decimal, stop_loss: Decimal,
+        take_profit_id: str | None = None, stop_loss_id: str | None = None,
+        combo_id: str | None = None,
+    ) -> tuple[PaperOrder, PaperOrder]:
+        ...
+
     def get_position(self, symbol: str) -> Position | None:
         ...
 
@@ -165,11 +174,7 @@ class BrokerAdapter(Protocol):
 
 
 class WebullSandboxBroker:
-    """Read-only Webull sandbox adapter backed by the official Webull OpenAPI SDK.
-
-    The adapter fetches quotes and positions from the sandbox environment. Order submission
-    stays intentionally disabled and `live_mode` cannot be enabled from this adapter.
-    """
+    """Webull OpenAPI adapter for sandbox quotes, positions and simulated orders only."""
 
     def __init__(
         self,
@@ -313,8 +318,8 @@ class WebullSandboxBroker:
         symbol: str,
         quantity: int,
         order_type: OrderType,
-        limit_price: float | None,
-        stop_price: float | None,
+        limit_price: float | Decimal | None,
+        stop_price: float | Decimal | None,
     ) -> str:
         if not symbol or not symbol.strip():
             raise ValueError("symbol is required")
@@ -506,6 +511,98 @@ class WebullSandboxBroker:
         self._orders[order.order_id] = order
         self._next_order_id += 1
         return order
+
+    def submit_position_bracket(
+        self,
+        symbol: str,
+        side: OrderSide,
+        quantity: int,
+        *,
+        take_profit: Decimal,
+        stop_loss: Decimal,
+        take_profit_id: str | None = None,
+        stop_loss_id: str | None = None,
+        combo_id: str | None = None,
+    ) -> tuple[PaperOrder, PaperOrder]:
+        """Close `quantity` of an open position with a GTC take-profit LIMIT and stop-loss STOP pair (Webull PSLP).
+
+        Webull refuses the pair without a position (OPENAPI_CANT_PLACE_PSLP_WITHOUT_POSITION) and links the legs
+        so one filling cancels the other. Returns (take-profit, stop-loss).
+        """
+        self._require_session()
+        if self.live_mode:
+            raise RuntimeError("live order submission is intentionally disabled")
+        if side is not OrderSide.SELL and side is not OrderSide.BUY:
+            raise ValueError("a position bracket closes a long (SELL) or covers a short (BUY)")
+        if type(quantity) is not int:
+            raise ValueError("a position bracket requires a whole share quantity")
+        ticker = self._validate_order_params(symbol, quantity, OrderType.LIMIT, take_profit, stop_loss)
+        if not (take_profit.is_finite() and stop_loss.is_finite() and take_profit > 0 and stop_loss > 0):
+            raise ValueError("bracket prices must be finite and positive")
+        take_profit, stop_loss = _round_to_tick(take_profit), _round_to_tick(stop_loss)
+        if min(take_profit, stop_loss) <= 0:
+            raise ValueError("bracket prices must be positive after tick rounding")
+        if (take_profit <= stop_loss) if side is OrderSide.SELL else (take_profit >= stop_loss):
+            raise ValueError("a take-profit must sit on the profitable side of its stop-loss")
+        combo = combo_id or uuid.uuid4().hex
+        take_profit_id = take_profit_id or uuid.uuid4().hex
+        stop_loss_id = stop_loss_id or uuid.uuid4().hex
+        ids = (combo, take_profit_id, stop_loss_id)
+        if any(not isinstance(key, str) or not key.strip() or len(key) > 32 for key in ids) or len(set(ids)) != 3:
+            raise ValueError("bracket client IDs must be distinct and 1 to 32 characters long")
+        base = {
+            "symbol": ticker,
+            "instrument_type": EQUITY_INSTRUMENT,
+            "market": US_MARKET,
+            "quantity": str(quantity),
+            "side": side.value,
+            "time_in_force": "GTC",
+            "support_trading_session": "CORE",
+            "entrust_type": QTY_ENTRUST,
+        }
+        target = {**base, "client_order_id": take_profit_id, "combo_type": "STOP_PROFIT",
+                  "order_type": "LIMIT", "limit_price": str(take_profit)}
+        stop = {**base, "client_order_id": stop_loss_id, "combo_type": "STOP_LOSS",
+                "order_type": "STOP_LOSS", "stop_price": str(stop_loss)}
+        response = self.session.trade_client.order_v3.place_order(
+            self._resolve_account_id(), [target, stop], client_combo_order_id=combo
+        )
+        status = getattr(response, "status_code", None)
+        if status != 200:
+            try:
+                error = response.json()
+            except ValueError:
+                error = None
+            code = error.get("error_code", "") if isinstance(error, dict) else ""
+            message = error.get("message", "") if isinstance(error, dict) else ""
+            raise RuntimeError(f"Webull sandbox bracket placement failed with HTTP {status}; Code: {code}; Message: {message}")
+        # An ambiguous success is unsafe to retry. Leave the caller's persisted
+        # intents in place for reconciliation, just as for a timed-out write.
+        receipt = response.json()
+        if (not isinstance(receipt, dict) or receipt.get("error_code")
+                or receipt.get("client_combo_order_id") not in (None, combo)
+                or not (receipt.get("client_combo_order_id") or receipt.get("combo_order_id"))):
+            raise RuntimeError("Unverified Webull bracket acknowledgement; reconciliation required")
+        legs = []
+        for payload, order_type, leg in ((target, OrderType.LIMIT, TAKE_PROFIT_LEG), (stop, OrderType.STOP, STOP_LOSS_LEG)):
+            order = PaperOrder(
+                order_id=self._next_order_id,
+                symbol=ticker,
+                side=side,
+                quantity=quantity,
+                order_type=order_type,
+                limit_price=Decimal(payload["limit_price"]) if "limit_price" in payload else None,
+                stop_price=Decimal(payload["stop_price"]) if "stop_price" in payload else None,
+                client_order_id=payload["client_order_id"],
+                trading_session="CORE",
+                time_in_force="GTC",
+                combo_id=combo,
+                leg=leg,
+            )
+            self._orders[order.order_id] = order
+            self._next_order_id += 1
+            legs.append(order)
+        return legs[0], legs[1]
 
     def preview_order_remote(
         self,
@@ -848,9 +945,9 @@ class WebullSandboxBroker:
             records = response.json()
             if not isinstance(records, list):
                 raise RuntimeError("Invalid open orders; reconciliation required")
-            for row in records:
-                key = row.get("client_order_id") if isinstance(row, dict) else None
-                if not isinstance(key, str) or not key or key in working:
+            for row in _open_order_rows(records):
+                key = row["client_order_id"]
+                if key in working:
                     raise RuntimeError("Invalid or repeated open order ID; reconciliation required")
                 working[key] = row
         for order in list(self._orders.values()):
@@ -917,19 +1014,33 @@ class WebullSandboxBroker:
                     break
 
     def apply_order_status(self, order: PaperOrder, record: dict[str, Any]) -> None:
-        order.broker_status = str(record.get("status", "")).upper()
-        mapped = WEBULL_STATUS_MAP.get(str(record.get("status", "")).upper())
+        status = str(record.get("status", "")).upper()
+        mapped = WEBULL_STATUS_MAP.get(status)
+        total = Decimal(order.quantity)
+        if order.combo_id:
+            # A partial fill can reduce the paired leg before that leg also
+            # executes. A FILLED status then covers only its reported total.
+            total = _decimal_field(record, "total_quantity", default=total)
+            if not total.is_finite() or total != int(total) or not 0 <= total <= order.quantity:
+                raise RuntimeError("Invalid broker bracket quantity; order reconciliation required")
+            if (record.get("client_order_id", order.client_order_id) != order.client_order_id
+                    or str(record.get("symbol", order.symbol)).upper() != order.symbol
+                    or str(record.get("side", order.side.value)).upper() != order.side.value):
+                raise RuntimeError("Mismatched Webull bracket leg; order reconciliation required")
         filled = _decimal_field(record, "filled_quantity", "filled_qty",
-                                default=Decimal(order.quantity if mapped is OrderStatus.FILLED else order.filled_quantity))
-        if (not filled.is_finite() or filled != int(filled) or not order.filled_quantity <= filled <= order.quantity
-                or (mapped is OrderStatus.FILLED and filled != order.quantity)):
+                                default=total if mapped is OrderStatus.FILLED else Decimal(order.filled_quantity))
+        if (not filled.is_finite() or filled != int(filled) or not order.filled_quantity <= filled <= total
+                or (mapped is OrderStatus.FILLED and (not filled or filled != total))
+                or (status == "PARTIAL_FILLED" and not filled)):
             raise RuntimeError("Invalid broker filled quantity; order reconciliation required")
+        order.broker_status = status
         average = record.get("filled_avg_price") or record.get("avg_price") or record.get("filled_price")
-        if average in (None, "") and filled > order.filled_quantity:
+        price = Decimal(str(average)) if filled and average not in (None, "") else None
+        if price is not None and price.is_finite() and price > 0:
+            order.fill_price = price
+        elif filled > order.filled_quantity:
             order.fill_price = None
         order.filled_quantity = int(filled)
-        if average not in (None, "") and filled:
-            order.fill_price = Decimal(str(average))
         if mapped is not None:
             order.status = mapped
         if order.order_type is OrderType.STOP and record.get("stop_price") not in (None, ""):
@@ -976,7 +1087,8 @@ class WebullSandboxBroker:
                            trading_session=record.get("trading_session", "CORE"),
                            time_in_force=record.get("time_in_force", "DAY"),
                            pending_stop_price=Decimal(record["pending_stop_price"]) if record.get("pending_stop_price") else None,
-                           client_order_id=client_order_id)
+                           client_order_id=client_order_id,
+                           combo_id=record.get("combo_id"), leg=record.get("leg"))
         self._orders[order.order_id] = order
         self._next_order_id += 1
         return order
@@ -1005,9 +1117,9 @@ class WebullSandboxBroker:
                 raise RuntimeError("Unexpected open-order response; startup blocked")
             if not records:
                 return
-            for record in records:
-                client_id = record.get("client_order_id") if isinstance(record, dict) else None
-                if not isinstance(client_id, str) or not client_id or client_id in seen_ids:
+            for record in _open_order_rows(records):
+                client_id = record["client_order_id"]
+                if client_id in seen_ids:
                     raise RuntimeError("Invalid or repeated open-order page; startup blocked")
                 if client_id not in allowed_client_order_ids:
                     raise RuntimeError(
@@ -1023,6 +1135,38 @@ class WebullSandboxBroker:
             raise RuntimeError(
                 "WebullSandboxBroker requires a configured sandbox session before any order or position calls are made."
             )
+
+
+def _open_order_rows(records: list[Any]) -> list[dict[str, Any]]:
+    """Resolve each client ID separately, even when both TP/SL legs share one wrapper.
+
+    Webull can omit the outer client_order_id for a combo. Never use a group's
+    status or fills as the status or fills of either child.
+    """
+    invalid = "Invalid open-order page; startup blocked pending reconciliation"
+    rows = []
+    for record in records:
+        if not isinstance(record, dict):
+            raise RuntimeError(invalid)
+        outer_id = record.get("client_order_id")
+        children = record.get("orders", [record])
+        if not isinstance(children, list) or not children:
+            raise RuntimeError(invalid)
+        child_ids = set()
+        for leg in children:
+            if not isinstance(leg, dict):
+                raise RuntimeError(invalid)
+            key = leg.get("client_order_id")
+            if key is None and len(children) == 1:
+                key = outer_id
+                leg = {**leg, "client_order_id": key}
+            if not isinstance(key, str) or not key.strip():
+                raise RuntimeError(invalid)
+            child_ids.add(key)
+            rows.append(leg)
+        if outer_id is not None and (not isinstance(outer_id, str) or outer_id not in child_ids):
+            raise RuntimeError(invalid)
+    return rows
 
 
 def _payload_records(response: Any, *, strict: bool = False) -> list[dict[str, Any]]:
@@ -1053,7 +1197,7 @@ def is_rate_limit_error(error: Exception) -> bool:
         return True
     code = getattr(error, "error_code", getattr(error, "code", ""))
     text = f"{code} {error}".upper()
-    return "TOO_MANY_REQUESTS" in text or "HTTP STATUS: 429" in text
+    return "TOO_MANY_REQUESTS" in text or "HTTP STATUS: 429" in text or "HTTP 429" in text
 
 
 def is_service_unavailable_error(error: Any) -> bool:

@@ -106,15 +106,11 @@ def _poll_interval(loop, config: BotConfig, poll_seconds: float) -> float:
             return min(2.5, fast, (next_minute - now).total_seconds())
     if loop.exit_plans or loop._pending_limit or loop._pending_exits:
         if config.timed_trailing_mode:
-            if loop._pending_exits:
-                session = get_trading_session(now.date())
-                if session and session.exit_time <= now < session.market_close:
-                    return min(fast, 2.5, (session.market_close - now).total_seconds())
-            from datetime import datetime
-            from .trailing import ACTIVATION_TIME
-            activation = datetime.combine(now.date(), ACTIVATION_TIME, EASTERN)
-            if now < activation:
-                return min(fast, (activation - now).total_seconds())
+            session = get_trading_session(now.date())
+            if session and now < session.exit_time:
+                return min(fast, (session.exit_time - now).total_seconds())
+            if session and now < session.market_close:
+                return min(fast, 2.5, (session.market_close - now).total_seconds())
         return fast
     session = get_trading_session(now.date())
     if session is not None and now < session.market_open:
@@ -156,7 +152,8 @@ def _log_events(logger: logging.Logger, summary: LoopSummary, seen: int,
                 review_loggers: dict[str, logging.Logger] | None = None) -> int:
     """Log new events since the last cycle; returns the new count."""
     for event in summary.events[seen:]:
-        log = logger.warning if event.kind in {"service_unavailable_backoff", "exit_delayed", "trailing_stop_wait"} else logger.info
+        log = logger.warning if event.kind in {"service_unavailable_backoff", "exit_delayed", "bracket_degraded",
+                                               "bracket_target_lost"} else logger.info
         log("[%s] %s: %s", event.kind, event.symbol, event.detail)
         if review_loggers:
             channel = review_channel(event.kind, event.detail)
@@ -336,25 +333,34 @@ def run_bot(
     review_loggers = {}
     if config.daily_peak_mode:
         review_loggers = _review_loggers(log_file, include_peak=not config.timed_trailing_mode)
+        from .screen import REACH_MIN_PREMARKET_RANGE, REACH_MIN_PRIOR_RANGE
         logger.warning(
             "[regular_session_mode] sandbox only; the pre-open scan starts %s minutes before the open; CORE %s entries %s "
-            "(holidays and early closes come from the exchange calendar); main = strongest read, bullish buys / "
-            "bearish shorts, full available buying power; fallback = loosest weakest read traded inverse %s minutes after the open "
-            "when main found nothing; %s; execution time and fill prices are not guaranteed",
+            "(holidays and early closes come from the exchange calendar); %s; %s; execution time and fill prices are not guaranteed",
             config.scan_lead_minutes, "MARKET" if config.timed_trailing_mode else "LIMIT",
             ENTRY_WINDOW_DESCRIPTION if config.timed_trailing_mode else
-            "run from the open until the closing minute", config.fallback_after_minutes,
-            "BOTH tiers have a 10% initial stop, then a 1% bot-managed GTC stop-market trail from 10:00 ET; "
-            "if the trail is not hit, a closing-minute MARKET exit (15:59 ET); no peak exit, no overnight carry; "
-            "market execution is CORE-only"
+            "run from the open until the closing minute",
+            f"main = strongest LONG read that can reach +30% (prior-session median range >= {REACH_MIN_PRIOR_RANGE:g}% "
+            f"and premarket range >= {REACH_MIN_PREMARKET_RANGE:g}%), full available buying power; fallback = absolute "
+            f"weakest read (bullish or bearish) traded inverse {config.fallback_after_minutes} minutes after the open "
+            "when main found nothing"
+            if config.timed_trailing_mode else
+            "main = strongest read, bullish buys / bearish shorts, full available buying power; fallback = loosest "
+            f"weakest read traded inverse {config.fallback_after_minutes} minutes after the open when main found nothing",
+            "MAIN holds a broker CORE GTC +30% take-profit and 10% stop-loss on every filled chunk; FALLBACK has no stop "
+            "and no target; anything still open exits at MARKET in the closing minute (15:59 ET); no peak exit, "
+            "no overnight carry; market execution is CORE-only"
             if config.timed_trailing_mode else
             "BOTH tiers have a broker-held CORE 10% stop and no profit target; peak or closing-minute LIMIT exit")
         logger.info("[review_logs] %s in %s; the research worker writes strategy_lab.log there",
                     ", ".join(REVIEW_LOGS[channel] for channel in review_loggers), Path(log_file).resolve().parent)
-        from .selection_signals import SELECTION_RULES
+        from .selection_signals import REACH_RULES, SELECTION_RULES
         logger.info("[selection_signal_policy] rules=%s matched-time M5 volume and SPY/QQQ-relative strength; "
                     "bounded ranking only; missing data is reported; no exit authority", SELECTION_RULES)
         if config.timed_trailing_mode:
+            logger.info("[reach_gate_policy] rules=%s; main needs prior-session median range >= %g%% and premarket "
+                        "range >= %g%% from completed M5 bars; missing evidence never passes; long-only main tier; "
+                        "the fallback is not gated", REACH_RULES, REACH_MIN_PRIOR_RANGE, REACH_MIN_PREMARKET_RANGE)
             from .risk import MAX_SHARE_REDUCTIONS, OPENING_CHUNK_LIMIT
             logger.info("[entry_chunk_policy] initial_cap=%s; definite share-limit reductions=%s; "
                         "fresh funding, book and deadline on each attempt", OPENING_CHUNK_LIMIT, MAX_SHARE_REDUCTIONS)
@@ -383,10 +389,10 @@ def run_bot(
     if config.daily_peak_mode:
         daily = performance_store.data["daily_reviews"]
         logger.info("[fallback_policy] enabled=%s inverse=%s starts=%sm after the open; %s; "
-                    "floors volume>=%s spread cap=%s (persistent tightening %s/4 ranks picks, never vetoes); shorts_enabled=%s main_checks_per_poll=%s; "
+                    "floors volume>=%s spread cap=%s (persistent tightening %s/4 only breaks exact ties, never vetoes); shorts_enabled=%s main_checks_per_poll=%s; "
                     "scan_until=eligible_pick_or_cutoff; market_only=%s; pages_per_poll=%s; stop_chunks=distinct",
                     loop.config.allow_fallback, loop.config.paradox_fallback, loop.config.fallback_after_minutes,
-                    "10% initial stop; 1% trail from 10:00 ET; closing-minute market exit" if config.timed_trailing_mode else
+                    "no stop and no target; closing-minute market exit" if config.timed_trailing_mode else
                     "broker-held 10% stop, no target; peak exit or closing-minute LIMIT exit",
                     FALLBACK_MIN_VOLUME,
                     f"{loop.config.fallback_max_spread_percent:g}%" if loop.config.spread_cap_enabled else "disabled",
@@ -400,13 +406,14 @@ def run_bot(
                     daily["started_at"], len(performance_store.data["trades"]) - daily["trade_offset"],
                     len(win_carried | mover_carried))
         if config.timed_trailing_mode:
-            from .trailing import TRAILING_RULES
-            logger.info("[trailing_stop_ready] %s; activation=10:00 America/New_York; trail=1%%; "
-                        "CORE GTC stop-market, tightened in place; contingency MARKET exit in the closing minute "
-                        "(15:59 ET, earlier on half days) if the trail is not hit; no peak studies; "
-                        "last confirmed stop survives a bot outage but cannot trail without the bot; "
+            from .exits import BRACKET_RULES
+            logger.info("[bracket_exit_ready] %s; main: CORE GTC +30%% take-profit limit and 10%% stop-loss per filled "
+                        "chunk, priced from that chunk's fill and never repriced; the first leg to execute cancels the "
+                        "others and flattens the rest at market; a refused pair degrades to a plain GTC stop-loss plus "
+                        "the software take-profit; fallback: no stop and no target; contingency MARKET exit in the "
+                        "closing minute (15:59 ET, earlier on half days); broker legs survive a bot outage; "
                         "a close missed by an outage exits at market at the next open",
-                        TRAILING_RULES)
+                        BRACKET_RULES)
         else:
             peak = {tier: performance_store.peak_params(tier, loop.config) for tier in ("main", "fallback")}
             logger.info("[peak_study_ready] sensitivity main=%+d fallback=%+d; reviews main=%d fallback=%d; target=4/5 (persistent); "
@@ -488,13 +495,14 @@ def run_bot(
             if stop_requested["flag"] or (stop_flag and stop_flag()):
                 logger.info("stopping after %s polls", summary.polls)
                 break
-            opening = False
+            defer_background = False
             if config.timed_trailing_mode:
                 now = loop._now().astimezone(EASTERN)
                 session = get_trading_session(now.date())
-                opening = (session is not None and
-                           session.market_open - timedelta(minutes=1) <= now < session.market_open + REDUCED_WINDOW)
-            if execution_controller is not None and not loop._account_recovery_required and not opening:
+                defer_background = session is not None and (
+                    session.market_open - timedelta(minutes=1) <= now < session.market_open + REDUCED_WINDOW
+                    or session.exit_time - timedelta(minutes=1) <= now < session.market_close)
+            if execution_controller is not None and not loop._account_recovery_required and not defer_background:
                 try:
                     execution_controller.tick(loop, summary)
                     research_worker.tick(execution_controller.configured_baseline(loop))
@@ -515,7 +523,7 @@ def run_bot(
                     loop.recorder.follow_candidates(broker, loop._now(), loop._now)
                 except Exception as error:
                     logger.warning("[research_capture_gap] %s; position management continues", type(error).__name__)
-            if webull_history is not None and not loop._account_recovery_required and not opening:
+            if webull_history is not None and not loop._account_recovery_required and not defer_background:
                 try:
                     collection = webull_history.tick(loop)
                     if collection["status"] not in ("cooldown", "idle", "deferred_for_trading", "deferred_for_reconciliation"):
@@ -534,7 +542,7 @@ def run_bot(
                 break
             if max_polls is not None and summary.polls >= max_polls:
                 break
-            if not opening:
+            if not defer_background:
                 _maybe_run_study(logger, config, data_dir, study_state_file, config_file)
             backoff = (loop._consecutive_errors or getattr(loop, "_rate_limit_backoff_active", False)
                        or getattr(loop, "_service_unavailable_backoff_active", False))
