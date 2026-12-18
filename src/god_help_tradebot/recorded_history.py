@@ -37,7 +37,7 @@ from .schedule import EASTERN, REDUCED_WINDOW, get_trading_session, opening_entr
 from .selection_signals import completed_backfill, validate
 from .state import replace_state_file
 
-COMPACT_VERSION = 12
+COMPACT_VERSION = 13
 CAPTURE_BEFORE_OPEN = timedelta(minutes=60)
 CAPTURE_AFTER_CLOSE = timedelta(minutes=5)
 MAX_LINE_BYTES = 4 * 1024 * 1024

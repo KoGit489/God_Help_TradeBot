@@ -95,7 +95,7 @@ def test_uncapped_submission_still_enforces_live_price_band_and_valid_book(tmp_p
 
     broker = PaperBroker(100)
     broker.get_buying_power = lambda: broker.cash
-    now = datetime(2026, 12, 11, 9, 30, tzinfo=EASTERN)
+    now = datetime(2026, 12, 11, 11 if fallback else 9, 30, tzinfo=EASTERN)
     loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=lambda: now,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "test"))
     broker.last_quotes["TEST"] = Quote("TEST", Decimal(bid), Decimal(ask), Decimal(last))

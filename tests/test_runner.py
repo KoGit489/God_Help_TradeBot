@@ -454,11 +454,12 @@ def review_log_cleanup():
             review_logger.removeHandler(handler)
 
 
-def test_review_loggers_write_four_files_beside_the_main_log_and_leave_the_lab_log_alone(tmp_path, review_log_cleanup, caplog):
+def test_review_loggers_write_separate_files_beside_the_main_log_and_leave_the_lab_log_alone(tmp_path, review_log_cleanup, caplog):
     loggers = runner._review_loggers(tmp_path / "bot.log")
     assert sorted(path.name for path in tmp_path.iterdir()) == [
-        "peak_study.log", "top3_mover.log", "top_mover.log", "win_rate.log"]
+        "fallback.log", "peak_study.log", "top3_mover.log", "top_mover.log", "win_rate.log"]
     summary = runner.LoopSummary(events=[
+        LoopEvent("fallback_performance_review", "account", "net=4/5"),
         LoopEvent("trade_completed", "AAA", "P&L $5.00 [win]"), LoopEvent("main_peak_result", "AAA", "peak=hit"),
         LoopEvent("peak_bar_extremes", "AAA", "validated bar minutes"), LoopEvent("exit_delayed", "AAA", "pending 35s"),
         LoopEvent("peak_news", "AAA", "cached headlines symbol=3"), LoopEvent("peak_news_wait", "AAA", "1 news source failing"),
@@ -468,6 +469,8 @@ def test_review_loggers_write_four_files_beside_the_main_log_and_leave_the_lab_l
     written = {name: (tmp_path / name).read_text(encoding="utf-8") for name in runner.REVIEW_LOGS.values()}
     assert "[trade_completed] AAA: P&L $5.00 [win]" in written["win_rate.log"]
     assert "main_peak_result" not in written["win_rate.log"]
+    assert "[fallback_performance_review] account: net=4/5" in written["fallback.log"]
+    assert "main_peak_result" not in written["fallback.log"]
     assert "[main_peak_result] AAA: peak=hit" in written["peak_study.log"]
     assert "[peak_bar_extremes] AAA: validated bar minutes" in written["peak_study.log"]
     assert "[peak_news] AAA: cached headlines symbol=3" in written["peak_study.log"]
@@ -562,34 +565,34 @@ def test_daily_startup_announces_the_regular_session_policy_and_opens_the_review
     with caplog.at_level(logging.INFO):
         runner.run_bot(config=config, allow_entries=False, record_data=False, max_polls=0, log_file=tmp_path / "bot.log")
     assert ("[regular_session_mode] sandbox only; the pre-open scan starts 30 minutes before the open; CORE MARKET entries "
-            "from 09:30 ET; cutoff 09:33, extended to 09:35 only after an entry share-limit rejection "
-            "(holidays and early closes come from the exchange calendar)") in caplog.text
+            "from 09:30 ET; cutoff 09:33, extended to 09:35 only after an entry share-limit rejection; "
+            "fallback from 09:45, mandatory from 11:00 until the closing minute (holidays and early closes come from the exchange calendar)") in caplog.text
     assert "[entry_chunk_policy] initial_cap=199999; definite share-limit reductions=6;" in caplog.text
     assert ("main = highest ranked confirmed LONG or SHORT with 30% range evidence (prior-session median range >= 25% and premarket range "
-            ">= 30%), full available buying power; fallback = absolute weakest read (bullish or bearish) traded "
-            "inverse 0 minutes after the open when main found nothing") in caplog.text
-    assert ("MAIN holds a broker CORE GTC +30% take-profit and 10% stop-loss on every filled chunk; FALLBACK has no "
-            "stop and no target; anything still open exits at MARKET in the closing minute (15:59 ET)") in caplog.text
-    assert "[fallback_policy] enabled=True inverse=True starts=0m after the open; no stop and no target; closing-minute market exit;" in caplog.text
+            ">= 30%), full available buying power; fallback = two-sided reversal, continuation or breakout "
+            "with mandatory participation from 11:00 ET") in caplog.text
+    assert ("MAIN holds a broker CORE GTC +30% take-profit and 10% stop-loss on every filled chunk; FALLBACK holds +3% "
+            "and 2% protection; anything still open exits at MARKET in the closing minute (15:59 ET)") in caplog.text
+    assert "[fallback_policy] enabled=True inverse=False starts=15m after the open; 3% target and 2% stop; closing-minute market exit;" in caplog.text
     # deploy-vps.sh refuses a deploy whose startup log lacks this exact ending.
     assert "scan_until=eligible_pick_or_cutoff; market_only=True; pages_per_poll=3; stop_chunks=distinct" in caplog.text
-    assert "[daily_reviews_ready] strategy=bracket-directional-v2 " in caplog.text and "historical_carried=0" in caplog.text
+    assert "[daily_reviews_ready] strategy=dual-session-v3 " in caplog.text and "historical_carried=0" in caplog.text
     assert "[entry_universe] $1-$20 inclusive; spread cap=disabled (both tiers)" in caplog.text
-    assert "floors volume>=50000 spread cap=disabled" in caplog.text
+    assert "competition volume>=50000 spread cap=disabled" in caplog.text
     assert "paused=False" in caplog.text and "[selection_signal_policy] rules=matched-m5-volume-market-strength-v1 " in caplog.text  # also deploy gates
     assert ("[reach_gate_policy] rules=prior-rth-median-range-premarket-range-v1; main needs prior-session median "
             "range >= 25% and premarket range >= 30% from completed M5 bars; missing evidence never passes; "
             "two-sided main tier; the fallback is not gated") in caplog.text
-    assert ("[bracket_exit_ready] broker-bracket-30-target-10-stop-weakest-fallback-v1; main: CORE GTC +30% "
+    assert ("[bracket_exit_ready] dual-bracket-30-10-3-2-v2; main: CORE GTC +30% "
             "take-profit limit and 10% stop-loss per filled chunk, priced from that chunk's fill and never repriced") in caplog.text
-    assert "a refused pair degrades to a plain GTC stop-loss plus the software take-profit; fallback: no stop and no target" in caplog.text
+    assert "a refused pair degrades to a plain GTC stop-loss plus the software take-profit; fallback: CORE GTC +3% target and 2% stop" in caplog.text
     assert "contingency MARKET exit in the closing minute" in caplog.text
     assert not any(marker in caplog.text for marker in ("[peak_study_ready]", "[peak_context_ready]", "[peak_news_ready]",
                                                         "[trailing_stop_ready]", "1% bot-managed"))
     assert "broker legs survive a bot outage; a close missed by an outage exits at market at the next open" in caplog.text
-    assert "[review_logs] win_rate.log, top_mover.log, top3_mover.log" in caplog.text
+    assert "[review_logs] win_rate.log, top_mover.log, top3_mover.log, fallback.log" in caplog.text
     assert "[account_buying_power] sandbox: startup buying power $5000.00 " in caplog.text
-    assert {"win_rate.log", "top_mover.log", "top3_mover.log"} <= {path.name for path in tmp_path.iterdir()}
+    assert {"win_rate.log", "top_mover.log", "top3_mover.log", "fallback.log"} <= {path.name for path in tmp_path.iterdir()}
     assert not {"peak_study.log", "trade_accuracy.log", "main_peak.log", "fallback_peak.log", "strategy_lab.log"} & {path.name for path in tmp_path.iterdir()}
     import re
     from pathlib import Path

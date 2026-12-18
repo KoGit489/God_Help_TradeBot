@@ -4,7 +4,7 @@ Private workspace for a Webull trading bot; test and validate before live tradin
 
 ## Current status
 
-The sandbox strategy (`bracket-directional-v2`) trades at most one ticker per day in the
+The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day in the
 **regular session** (holidays and early closes come from the exchange calendar).
 
 - **The main scan starts at 09:00 ET and ranks longs and shorts together.** Bullish
@@ -28,17 +28,17 @@ The sandbox strategy (`bracket-directional-v2`) trades at most one ticker per da
   A target touch from the open says nothing about signal ranking, availability of
   shares to short, fills or costs. These percentages cannot approve a strategy.
   See [the collection and audit commands](DEPLOY.md#expanded-price-history).
-- **Entries (both tiers): CORE MARKET orders from 09:30:00 to before 09:33:00 ET.** Entries use
+- **Opening main entries run from 09:30 to before 09:33 ET.** Both tiers use CORE MARKET orders and target 100% of
   the account's available buying power in whole shares (never a ticker it cannot afford),
   with headroom for a market fill above the quote. No order is sent premarket.
   At **09:30 ET** the bot rechecks its recent confirmed pick against fresh CORE depth,
   tape and buying power without waiting for another full scan.
   Only a definite entry share-limit rejection extends that ticker and side's reduced chunks
-  to **before 09:35:00**. New selections stop at 09:33. The bot checks for fills every 2.5
-  seconds or sooner on an order event, and requires reconciled fills (and, for main, the
-  bracket on the earlier fills) before adding shares. At cutoff it requests cancellation
-  of outstanding entries and manages any fills. Missing the window means skipping the trade
-  or retaining a partial allocation, never chasing at 09:40. Neither the exact submission
+  to **before 09:35:00**. New main selections stop at 09:33. The bot checks for fills every 2.5
+  seconds or sooner on an order event, and requires reconciled fills and working
+  brackets on earlier fills before adding shares. At cutoff it requests cancellation
+  of outstanding entries and manages any fills. An unfilled main opportunity leaves the
+  later fallback window available. Neither the exact submission
   second nor the fill time, price or full investment is guaranteed.
   Start at up to **199,999 shares** per order. A definite per-order share-limit rejection
   halves the actual request (199,999 to 99,999 to 49,999, up to six reductions per entry).
@@ -46,8 +46,7 @@ The sandbox strategy (`bracket-directional-v2`) trades at most one ticker per da
   and the original budget less priced fills. The campaign remembers smaller limits
   across restarts. A small remainder or a protective-order reduction alone does not extend
   entry time. Timeouts and uncertain submissions are never retried automatically.
-  A main chunk steps one share below any working bracket-leg size because Webull rejects
-  identical working orders; the leg-free fallback does not need to.
+  Both tiers step below a matching working bracket-leg size to avoid duplicate orders.
 - **Main exits: a broker-held bracket on every filled chunk.** As each main chunk fills, the
   bot places a CORE GTC **+30% take-profit LIMIT** and a **10% stop-loss STOP-MARKET** for
   exactly that chunk's shares. Long SELL orders use 130% and 90% of average fill, rounded
@@ -62,20 +61,24 @@ The sandbox strategy (`bracket-directional-v2`) trades at most one ticker per da
   (`order_submission_uncertain`) until it is reconciled. The legs stay at the broker through
   a bot outage. A long's protective SELL legs appear right after its fills; they are not
   immediate market sells.
-- **Fallback tier: the absolute weakest read, traded the other way, with no stop.** If
-  necessary, the bot can rescore a recent premarket roster once before refreshing discovery.
-  Once the opening main review finishes without a pick, fallback keeps scanning until an
-  eligible candidate appears or entries close. This handoff survives a same-day restart;
-  main gets first look again next trading day. Fallback scores every eligible bullish and
-  bearish read on one scale and takes the single weakest: a weak bullish read is shorted, a
-  weak bearish read is bought (`fallback_entry_candidate`). Learned tightening and the tape
-  only break exact ties; they never displace a weaker read. Eligibility is deliberately
-  loose (an affordable, two-sided in-band quote with at least 50,000 shares traded), checking
-  up to three pages of 12 live quotes per poll, subject to the execution depth budget.
-  **Fallback positions have no stop-loss and no take-profit**; they exit only in the closing
-  minute, so an adverse move all day is fully realized and a fallback short has no loss
-  ceiling. Fallback maximizes the chance of a daily trade but cannot guarantee one: on a
-  day with no affordable, liquid, two-sided quote it stands down.
+- **Daily fallback.** While flat, the bot records regular-session observations from
+  09:30 ET. At 09:45 it compares confirmed reversals, modest continuations and
+  opening-range breaks in both directions. It uses observed price changes, volume
+  acceleration, a sampled volume-weighted price, relative strength when available
+  and the cost and depth of up to three fresh executable books. The pattern and
+  volume requirements ease from 10:30 until 11:00.
+  From 11:00, if still flat, the bot keeps trying eligible names every cycle,
+  including a participation choice when no pattern qualifies. A neutral tie
+  prefers long. There is no confidence veto or position discount at this stage.
+  A missing book, a halt, unavailable borrowing or buying power, an unreconciled
+  order, an outage or the closing deadline can still prevent a fill. The first
+  filled campaign uses the day's only trade slot.
+- **Fallback protection.** The same broker pairing, failure handling and recovery
+  rules apply with a **+3% target and a 2% stop**. Each long chunk uses 103% and
+  98% of its actual basis. Short covers use 97% and 102%. Tick rounding applies.
+  The bot cancels remaining legs and closes residual shares on the first exit fill.
+  These thresholds are price triggers. Spreads, slippage, gaps and fees can make
+  a realized loss larger than the stated stop.
 - **MARKET exits.** A bot-initiated exit (the closing minute, the software target after a
   refused pair, failed protection, recovery) cancels the working legs first and then sends a
   CORE MARKET order, re-sent after `exit_chase_polls` polls while unfilled. There is no peak
@@ -83,10 +86,9 @@ The sandbox strategy (`bracket-directional-v2`) trades at most one ticker per da
 - **Closing-minute exit (both tiers).** Anything still open in the last minute of the regular
   session (15:59 ET; 12:59 on a 13:00 early close, from the exchange calendar) is closed: the
   bot cancels any working legs and sells (or covers) at MARKET, logged as
-  `eod_flatten ... reason=closing_minute`. If the bot was down through the close, the position
-  is exited at market at the next open (`reason=missed_prior_close`); main's GTC legs protect
-  it meanwhile, but an overnight gap can fill far beyond them, and a fallback position has no
-  broker protection at all.
+  `eod_flatten ... reason=closing_minute`. If the bot was down through the close, the bot
+  attempts to exit any remaining position at the next open. GTC protection cannot
+  guarantee a particular execution price.
 - **$1-$20 entry band, inclusive, on both tiers.** At submission the bid, ask and last
   must still be in band. Buying power is refreshed before scanning, selection and submission:
   with $12 available, for example, the ask must be at most $11.76 for one whole share
@@ -113,16 +115,31 @@ The sandbox strategy (`bracket-directional-v2`) trades at most one ticker per da
 - **Exit reconciliation.** A trigger requests an exit; it does not mean a fill. If a leg
   cancellation is in progress, the bot polls it, accounts for racing fills and retries the
   remaining position. `exit_delayed` is a journal warning after 30 seconds, not a guarantee.
-- **Three loggers, 4 of 5 each:** win rate, Top Gainer/Loser list and Top 3 list, each in its
-  own file beside `bot.log` (`win_rate.log`, `top_mover.log`, `top3_mover.log`). The peak
-  logger and peak studies were removed with the peak exit; old `peak_study.log` files are
-  archived by the deploy script, not deleted. Startup logs `[bracket_exit_ready]` and
-  `[reach_gate_policy]`; each bracket is logged as `protective_bracket_submitted` and the
-  executing leg as `broker_target_fill` / `broker_stop_fill`.
-- **Review epoch (`bracket-directional-v2`).** Actual fills stay in the ledger and previous
-  reviews are archived in the state file, but win-rate, mover-list and Top-3 batches, adaptive
-  levels and execution refinements restart: trailing-stop results are not evidence for the
-  bracket policy.
+- **Four review logs.** `win_rate.log` grades all trades. `top_mover.log` and
+  `top3_mover.log` grade main picks against the final eligible Webull lists.
+  `fallback.log` grades five distinct fallback sessions at a time and requires
+  four net wins plus positive average net profit, including a modeled $0.005
+  per share per leg. A missed fallback batch raises the weight on liquidity and
+  execution cost without reducing allocation or disabling participation.
+  Each settled trade gets a diagnosis. Main loss adjustments require at least
+  two net non-winners in five separate main sessions, with at most one bounded
+  adjustment per batch. A single loss cannot rewrite the entry thresholds.
+- **Additional studies.** The scanner can request two groups of 20 tickers per
+  premarket scan and one group of 20 during regular trading. It rotates both
+  directions, reuses same-day range evidence and rejects malformed series.
+  The main study measures 88 price, volume and context features and six directional
+  setups, including pre-pop and pre-drop. It reports missing paths, missed targets,
+  redundant inputs, market conditions and chronological calibration. Sparse features
+  cannot cast extra votes. The main movement thresholds stay fixed.
+  The fallback study compares the first leaders on each side, later entries,
+  alternate exits and the old inverse read. A separate market-data client continues
+  sampling after an actual entry until 11:05 ET. Its observations, stored under
+  `data/fallback/`, have no order authority. Inspect `parallel_research.main_research`
+  and `parallel_research.fallback_research` in both reports. Neither simulated nor
+  reconstructed outcomes can count toward promotions or daily reviews.
+- **Review epoch (`dual-session-v3`).** Actual fills stay in the ledger and previous
+  reviews stay in the state archive. All four batches, adaptive levels and execution
+  refinements restart on this release.
   Both tiers' actual wins and losses count even if the market fill slipped outside
   the entry band. The two mover reviews grade main trades against Webull's returned
   gainer/loser rows, keeping the rows whose move **started** at $1-$20 (board price /
@@ -136,7 +153,7 @@ The sandbox strategy (`bracket-directional-v2`) trades at most one ticker per da
 - **Strategy Lab (joint selection/execution evidence).** The research worker
   (`execution_lab`) replays the bot's own recorded quotes through the real order logic for
   both entry cutoffs, the reach gate, the main bracket (+30% take-profit and 10% stop-loss per
-  filled chunk) and the stop-free fallback with the closing-minute market exit, continuously
+  filled chunk) and fallback bracket (+3% target and 2% stop) with the closing-minute market exit, continuously
   across days. It reports trades split into main and fallback, how many main trades reached
   the +30% target (`target_exits` / `target_rate`) and how many stopped out, P&L, drawdown,
   the same-session exit rate and eight execution stresses: wider spreads, slippage, partial
@@ -147,7 +164,7 @@ The sandbox strategy (`bracket-directional-v2`) trades at most one ticker per da
   same observed depth so that large orders can actually encounter the sizing rule.
   The Lab reports simulated results and never publishes parameters. The 30% target,
   the 10% stop, the range thresholds and closing-minute exit are fixed. Prior lab
-  reports are archived on a policy change. The report includes all three logger scores
+  reports are archived on a policy change. The report includes all four logger scores
   and the joint experiment's status, training search, significance and shadow progress.
   The replay may settle an outstanding market exit using fresh unused depth on the last
   observed book. Stale or insufficient depth can leave it unresolved. A target trigger
@@ -157,16 +174,16 @@ The sandbox strategy (`bracket-directional-v2`) trades at most one ticker per da
 - **Joint signal research.** The separate, credential-free worker tests a predeclared
   3 x 3 x 3 grid: three ranking blends, three confirmation blends and
   `exit_chase_polls` (1, 2 or 4). The default blends retain the live strategy;
-  alternatives emphasize volume/flow or follow-through/news. Screening, inverse fallback,
+  alternatives emphasize volume/flow or follow-through/news. Screening, fallback competition,
   signal quorum, double confirmation, sizing, stops and fills run through the production
   monitor, not an end-of-day winner picker. Books, confirmations, trend checks and observed
   entry size refusals are grouped by decision. Ranking uses the original discovery spread.
-  Later execution books determine eligibility and modeled fills without changing that ranking.
+  Fresh books determine executable fallback ranking and modeled fills.
   A missing trend check is not a neutral tape.
   Completed historical observations seed the
   actual starting logger/adaptive state. Final lists grade outcomes, and influence later
   reviews only after their recorded capture time, never the earlier selection.
-  It needs 10 eligible days with a candidate from 09:30 to before 09:33 ET and a matching fresh,
+  It needs 10 eligible days with a candidate inside either decision window and a matching fresh,
   in-band CORE book. New timestamped two-sided Webull depth with whole-share sizes
   is usable without a trade print; an unverified midpoint is not. Replay models fills on the
   appropriate bid/ask side plus slippage and fees, and preserves those costs under stress.
@@ -175,7 +192,9 @@ The sandbox strategy (`bracket-directional-v2`) trades at most one ticker per da
   the baseline, beats it on training and is no worse on each validation fold, holdout and stress scenario,
   with a 5 bps effect and a positive day-clustered bootstrap bound, and then improves over at least 8 more
   paired trading days after candidate selection. Different selected tickers are paired by
-  market day, not by identical symbol. **Each stage must also meet all three logger targets**:
+  market day. Every complete fallback batch needs four net wins and positive expectancy.
+  Each arm needs at least five distinct fallback sessions across two or more out-of-sample
+  periods. Replaying stress scenarios adds no sessions. The other three targets require
   at least five observations per logger, at least 80% hits overall and 4/5 in every complete
   five-trade batch, with no loss of main-trade coverage or logger hit rates against baseline.
   Each contiguous period expands until it includes at least five baseline main trades.
@@ -195,7 +214,7 @@ The sandbox strategy (`bracket-directional-v2`) trades at most one ticker per da
   while it was held, or a position still open when the data ends) vetoes promotion, and a candidate
   may not lower the same-session exit rate. The bot applies
   a promotion only while flat. It checks all trades during probation for losses, drawdown and
-  logger regression. Confirmation requires at least eight trades, five graded main picks and
+  logger regression. Confirmation requires at least eight trades, five graded main picks, five fallback trades and
   a realized gross +30% main trade. After 30 trades
   without usable logger evidence it rolls back rather than declaring success. At one
   trade a day a first promotion is months away, and most runs will honestly report no change.
@@ -209,7 +228,7 @@ The sandbox strategy (`bracket-directional-v2`) trades at most one ticker per da
   The companion simulates independent one-share paths. It cannot submit orders.
   Delayed samples, unverified borrow, data gaps and overflow remain visible.
   The two reports share a `parallel_research` section. Counts of hypothetical
-  trades never increase the number of eligible days or change the three loggers.
+  trades never increase the number of eligible days or change any of the four loggers.
   See [the research guide](DEPLOY.md#parallel-paper-research) for sandbox
   monitoring, optional historical data access and offline replay.
 - **Collection and retained history.** The recorder stores confirmation components and their
@@ -237,8 +256,7 @@ The sandbox strategy (`bracket-directional-v2`) trades at most one ticker per da
 - **Logs and history are retained.** When the epoch changes, the deploy script moves the
   previous logs into the release backup folder and the new epoch starts fresh ones.
 
-Neither a +30% gain, a 10% loss ceiling, a profitable trade nor a fill at the stop price is
-guaranteed, and an unprotected fallback short has no loss ceiling.
+Neither target, stop price nor daily execution is guaranteed. Short losses can exceed the entry value.
 Market orders fill at the prevailing price, stops can slip or gap (especially after an outage
 that misses the close),
 and exits require broker reconciliation. See [deployment and strategy details](./DEPLOY.md)

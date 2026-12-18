@@ -199,9 +199,11 @@ def test_upgrade_starts_at_restorable_history_but_does_not_skip_later_data_gaps(
     report = pipeline.run(now=now)
     assert report["status"] == "blocked_trades"
     assert report["recorded"]["baseline_trades"] == 1
+    assert report["recorded"]["baseline_fallback"]["samples"] == 0
     lab = run_execution_lab(root, data, config, now, lambda *args: None,
                            budget_seconds=60, starting_cash=10000)
     assert lab["days"] == [day.isoformat()] and lab["status"] == "measured"
+    assert lab["fallback_logger"]["status"] == "pending" and lab["fallback_logger"]["expectancy"] is None
     assert lab["joint_research"]["status"] == "blocked_trades"
     rd.write_day(data, date(2026, 12, 10))
     report = pipeline.run(now=rd.at(date(2026, 12, 11), "12:00:00"))
@@ -320,13 +322,13 @@ def test_candidate_watch_is_not_consumed_by_the_premarket_cohort(tmp_path):
 
 
 def test_joint_short_replay_needs_observed_borrow_and_compactor_keeps_it(tmp_path):
-    """The inverse fallback shorts a bullish read with no +30% reach evidence."""
+    """The participation tier shorts a bearish read at 11 ET."""
     from god_help_tradebot.backtest import run_research_backtest
     from god_help_tradebot.recorded_history import RecordedStore
 
     day = date(2026, 12, 9)
-    stamp = rd.at(day, "09:30:00")
-    snapshot = {**rd.snapshot_row("HOT", 10, 300000), "change_percent": 5, "day_low": 9, "day_high": 12}
+    stamp = rd.at(day, "11:00:00")
+    snapshot = {**rd.snapshot_row("HOT", 10, 300000), "change_percent": -5, "day_low": 9, "day_high": 12}
     lines = []
     for i in range(9):
         when = (stamp if i < 6 else rd.at(day, "15:58:30")) + timedelta(seconds=5 * i)
@@ -342,12 +344,17 @@ def test_joint_short_replay_needs_observed_borrow_and_compactor_keeps_it(tmp_pat
     assert steps[0]["borrow"]["HOT"]["shortable"]
     for step in steps:
         if step["snapshots"]:
-            step["selection_checks"] = {"HOT": "up"}
+            step["selection_checks"] = {"HOT": "down"}
     config = regular_session_strategy(BotConfig())
     result = run_research_backtest(steps, config, tmp_path / "known", recorded=True, logger_data=data)
     assert result["trades"] == result["fallback_trades"] == 1 and not result["main_trades"]
     row, = result["logger_evidence"]["rows"]
     assert (row["direction"], row["main"]) == ("short", False)
+    assert row["profile"].startswith("fallback_") and row["profile"].endswith("_short")
+    assert row["net_pnl"] == result["by_day"][day.isoformat()]["net_pnl"]
+    fallback = result["logger_evidence"]["metrics"]["fallback"]
+    assert fallback["by_direction"]["short"]["hits"] == 1
+    assert fallback["by_profile"][row["profile"]]["expectancy"] == row["net_pnl"]
     assert result["net_pnl"] > 0 and not result["borrow_gaps"] and not result["open_exposure"]
     for step in steps:
         step.pop("borrow")
@@ -394,13 +401,17 @@ def test_replay_cannot_use_future_or_larger_short_fill_to_borrow_earlier():
         assert order.filled_quantity == allowed
 
 
-def metric(days, profit=1.0, symbol="BASE"):
+def metric(days, profit=1.0, symbol="BASE", *, include_fallback=False):
     rows = [dict(day=day, symbol=symbol, direction="short" if index % 2 else "long", main=True, win=True,
                  on_list=True, top3=True, target=True, realized_target=True, stopped=False, net_pnl=profit)
             for index, day in enumerate(days)]
+    if include_fallback:
+        for row in rows[4::5]:
+            row.update(main=False, on_list=None, top3=None, profile="fallback_reversal", exit_trigger="take_profit_order")
+    main = sum(row["main"] for row in rows)
     return dict(trades=len(days), net_pnl=profit * len(days), drawdown=0.0, loss_severity=0.0,
-                main_trades=len(days), target_rate=1.0, target_exits=len(days), stop_exits=0, main_by_side=main_by_side(rows),
-                realized_targets=len(days), realized_target_rate=1.0,
+                main_trades=main, fallback_trades=len(days) - main, target_rate=1.0, target_exits=main, stop_exits=0,
+                main_by_side=main_by_side(rows), realized_targets=main, realized_target_rate=1.0,
                 on_time_exit_rate=1.0, win_rate=1.0, errors=0, missing_signals=0, open_exposure=False,
                 closed_drawdown=0.0, traded_notional=1000 * len(days), review_seed_gaps=0, borrow_gaps=0,
                 by_day={day: {"trades": 1, "net_pnl": profit} for day in days}, flat_days=list(days),
@@ -476,11 +487,11 @@ def test_no_stale_or_unlimited_closing_fill_for_fallback(tmp_path, closing_symbo
     from god_help_tradebot.backtest import run_research_backtest
 
     day = date(2026, 12, 9)
-    stamp = rd.at(day, "09:30:05")
-    snapshot = {**rd.snapshot_row("TEST", 10, 300000), "change_percent": -3}
-    timeline = [{"time": stamp.isoformat(), "snapshots": [snapshot], "selection_checks": {"TEST": "down"},
+    stamp = rd.at(day, "11:00:05")
+    snapshot = {**rd.snapshot_row("TEST", 10, 300000), "change_percent": 3}
+    timeline = [{"time": stamp.isoformat(), "snapshots": [snapshot], "selection_checks": {"TEST": "up"},
                  "quotes": [rd.quote_row("TEST", 10, stamp)]}]
-    for symbol, clock, size in (("TEST", "09:30:15", 100000), (closing_symbol, "15:59:05", 1)):
+    for symbol, clock, size in (("TEST", "11:00:15", 100000), (closing_symbol, "15:59:05", 1)):
         when = rd.at(day, clock)
         timeline.append({"time": when.isoformat(), "quotes": [rd.quote_row(symbol, 10, when, size=size)]})
     result = run_research_backtest(timeline, regular_session_strategy(BotConfig()), tmp_path, recorded=True)
@@ -494,16 +505,16 @@ def test_short_execution_label_is_order_specific_and_only_after_priced_fill(tmp_
     from god_help_tradebot.paper import OrderSide, OrderType, OrderStatus, PaperOrder
     from god_help_tradebot.recorded_history import RecordedStore, decision_timeline
     day = date(2026, 12, 9)
-    now = rd.at(day, "09:30:05")
+    now = rd.at(day, "11:00:05")
     recorder = SessionRecorder(tmp_path / "data")
     snapshots = [MarketSnapshot(**{**rd.snapshot_row(s, 10, 300000), "change_percent": 0})
                  for s in ("AAA", "BBB", "CCC")]
-    snapshots.append(MarketSnapshot(**rd.snapshot_row("HOT", 10, 300000)))
+    snapshots.append(MarketSnapshot(**{**rd.snapshot_row("HOT", 10, 300000), "change_percent": -3}))
     recorder.record_step(now, snapshots, [])
     entry = PaperOrder(1, "HOT", OrderSide.SHORT, 9800, OrderType.MARKET)
     def quote(when, price):
         return Quote("HOT", *([Decimal(price)] * 3), Decimal(100000), Decimal(100000), asof=when)
-    recorder.record_selection(now, [quote(now, 10)], {"HOT": "up"}, {}, submitted=entry, borrow_denied={"OTHER"})
+    recorder.record_selection(now, [quote(now, 10)], {"HOT": "down"}, {}, submitted=entry, borrow_denied={"OTHER"})
     assert list(recorder.watched) == ["HOT", "AAA", "BBB"]
     recorder.record_short_fill(now, entry)
     path = recorder.data_dir / f"{day}.jsonl"
@@ -541,7 +552,7 @@ def test_joint_pipeline_selects_interaction_then_requires_new_day_paired_shadow(
     def evaluator(timeline, config, directory, stress, **kwargs):
         observed = sorted({step["time"][:10] for step in timeline})
         improved = (config.selection_profile, config.confirmation_profile, config.exit_chase_polls) == (2, 1, 4)
-        return metric(observed, 2 if improved else 1, "DIFFERENT" if improved else "BASE")
+        return metric(observed, 2 if improved else 1, "DIFFERENT" if improved else "BASE", include_fallback=True)
 
     pipeline = ResearchPipeline(root, data, evaluator=evaluator)
     pipeline.initialize(regular_session_strategy(BotConfig()))
@@ -557,8 +568,13 @@ def test_joint_pipeline_selects_interaction_then_requires_new_day_paired_shadow(
     promotion = read_json(root / "promotion.json")
     assert promotion["evidence"]["shadow"]["paired_trades"] == 8
     assert promotion["evidence"]["directional_evidence"]["passed"]
+    assert promotion["evidence"]["fallback_evidence"]["passed"]
+    assert promotion["evidence"]["fallback_evidence"]["candidate"]["samples"] == 8
     assert promotion["evidence"]["directional_evidence"]["candidate"]["short"]["periods"] == 5
     assert valid_promotion(promotion)
+    corrupted = copy.deepcopy(promotion)
+    corrupted["evidence"]["fallback_evidence"]["candidate"]["expectancy"] += 1
+    assert not valid_promotion(corrupted)
     corrupted = copy.deepcopy(promotion)
     corrupted["evidence"]["directional_evidence"]["candidate"]["short"]["realized_targets"] += 1
     assert not valid_promotion(corrupted)
@@ -603,14 +619,14 @@ def test_joint_pipeline_selects_interaction_then_requires_new_day_paired_shadow(
 def test_recorded_selection_keeps_discovery_spreads_separate_from_execution(tmp_path):
     from god_help_tradebot.backtest import run_research_backtest
     day = date(2026, 12, 9)
-    stamp = rd.at(day, "09:30:05")
-    # Ranking sees a weak bearish read with a wide discovery spread. The later
+    stamp = rd.at(day, "11:00:05")
+    # Ranking sees a bullish read with a wide discovery spread. The later
     # tight execution book must not move it behind the unquoted alternative.
-    chosen = {**rd.snapshot_row("WEAK", 10, 300000), "change_percent": -3, "bid": 9.6, "ask": 10.4}
-    other = {**rd.snapshot_row("OTHER", 10, 300000), "change_percent": -3, "bid": 9.9, "ask": 10.1}
-    timeline = [{"time": stamp.isoformat(), "snapshots": [other, chosen], "selection_checks": {"WEAK": "down"},
+    chosen = {**rd.snapshot_row("WEAK", 10, 300000), "change_percent": 3, "bid": 9.6, "ask": 10.4}
+    other = {**rd.snapshot_row("OTHER", 10, 300000), "change_percent": 3, "bid": 9.9, "ask": 10.1}
+    timeline = [{"time": stamp.isoformat(), "snapshots": [other, chosen], "selection_checks": {"WEAK": "up", "OTHER": "no_book"},
                  "quotes": [rd.quote_row("WEAK", 10, stamp)]}]
-    for clock in ("09:30:15", "15:59:05", "15:59:15"):
+    for clock in ("11:00:15", "15:59:05", "15:59:15"):
         when = rd.at(day, clock)
         timeline.append({"time": when.isoformat(), "quotes": [rd.quote_row("WEAK", 10, when)]})
     result = run_research_backtest(timeline, regular_session_strategy(BotConfig()), tmp_path, recorded=True)

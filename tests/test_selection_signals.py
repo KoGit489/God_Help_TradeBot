@@ -107,7 +107,7 @@ def test_recorder_replay_roundtrip_rejects_stale_future_and_wrong_rules():
     assert _snapshot_from(legacy, when=NOW) == snapshot()
 
 
-def test_live_collection_bounded_cached_and_permission_failure_visible(caplog):
+def test_live_collection_bounded_cached_and_permission_failure_visible(caplog, monkeypatch):
     calls = []
     def get_bars(symbols, *args, **kwargs):
         calls.append((symbols, kwargs))
@@ -124,6 +124,8 @@ def test_live_collection_bounded_cached_and_permission_failure_visible(caplog):
     assert len(calls) == 8  # benchmarks were cached, next three candidates advanced
     assert calls[0][1]["end_time"] == int(NOW.timestamp() * 1000) - 1
     assert calls[0][1]["real_time_required"] is True
+    later = live.requests[-1] + 300
+    monkeypatch.setattr("god_help_tradebot.selection_signals.monotonic", lambda: later)
     live.enrich(broker, candidates, NOW + INTERVAL)
     assert {c[0][0] for c in calls[8:]} >= {"SPY", "QQQ", "S0", "S6"}
 
@@ -196,29 +198,115 @@ def test_four_session_reach_uses_true_median_and_ignores_no_trade_extremes():
     assert reach(history + premarket, decision)["premarket_range"] == 0
 
 
-def test_live_prioritizes_both_main_directions_and_actual_weakest_at_same_cost():
-    calls = []
-    rows = [vars(b).copy() for b in session(1, 20) + session(2, 40) + session(3, 30) + PREMARKET]
+def batch_broker(calls, days=None, reject=None):
+    days = days or session(1, 20) + session(2, 40) + session(3, 30) + PREMARKET
+    rows = [vars(b).copy() for b in days]
     def get_bars(symbols, category, timespan, **kwargs):
-        symbol, = symbols
-        calls.append((symbol, category))
+        calls.append((symbols, category, kwargs))
+        if reject:
+            reject(symbols)
         return SimpleNamespace(status_code=200, json=lambda: [
-            {"symbol": symbol, "timespan": timespan, "result": rows}])
-    broker = SimpleNamespace(session=SimpleNamespace(data_client=SimpleNamespace(
+            {"symbol": s, "timespan": timespan, "result": rows} for s in reversed(symbols)])
+    return SimpleNamespace(session=SimpleNamespace(data_client=SimpleNamespace(
         market_data=SimpleNamespace(get_batch_history_bar=get_bars))))
-    candidates = [snapshot(f"BEAR{i}", change_percent=-15, volume=2_000_000, day_low=10) for i in range(3)]
+
+
+def test_live_batches_main_directions_prioritizes_leaders_and_expands_coverage():
+    calls = []
+    broker = batch_broker(calls)
+    candidates = [snapshot(f"BEAR{i}", change_percent=-15, volume=2_000_000, day_low=10) for i in range(100)]
     candidates += [snapshot("COIL", change_percent=1, volume=2_000_000, day_low=10),
                    snapshot("UP", change_percent=7), snapshot("EMPTY", volume=0),
                    snapshot("WEAK", change_percent=-1, volume=50_000, day_high=10)]
     live = LiveSelectionSignals()
     config = regular_session_strategy(BotConfig())
-    result = live.enrich(broker, candidates, NOW, config)
-    assert calls[:2] == [("SPY", "US_ETF"), ("QQQ", "US_ETF")]
-    assert calls[2:] == [("COIL", "US_STOCK"), ("BEAR0", "US_STOCK"), ("WEAK", "US_STOCK")]
-    assert {s.symbol for s in result if reach_ready(s)} == {"COIL", "WEAK", "BEAR0"}
-    result = live.enrich(broker, candidates, NOW + timedelta(seconds=30), config)
-    assert len(calls) == 8 and {s for s, _ in calls[5:]} == {"UP", "BEAR1", "BEAR2"}
-    assert {s.symbol for s in result if reach_ready(s)} == {"COIL", "UP", "WEAK", "BEAR0", "BEAR1", "BEAR2"}
+    now = NOW.replace(minute=20)
+    result = live.enrich(broker, candidates, now, config)
+    assert calls[0][:2] == (["SPY", "QQQ"], "US_ETF")
+    assert calls[1][0][:3] == ["COIL", "BEAR0", "WEAK"]
+    assert len(calls) == 3 and all(len(s) == 20 and c == "US_STOCK" for s, c, _ in calls[1:])
+    assert all(k["end_time"] == int(now.timestamp() * 1000) - 1 and k["real_time_required"] for _, _, k in calls)
+    assert sum(s.prior_session_range is not None for s in result) == 40
+    assert not any(map(reach_ready, result))  # 09:25 bar hasn't completed
+    result = live.enrich(broker, candidates, now + timedelta(seconds=60), config)
+    assert len(calls) == 5 and sum(s.prior_session_range is not None for s in result) == 80
+    result = live.enrich(broker, candidates, now.replace(minute=30), config)
+    assert len(calls) == 7 and sum(map(reach_ready, result)) == 20
+    assert sum(s.prior_session_range is not None for s in result) == 97  # 3 leaders refreshed
+    # No evidence from a later cutoff survives a time reversal, nor a change of date.
+    result = live.enrich(broker, candidates[:2], now, config)
+    assert not any(map(reach_ready, result))
+    result = live.enrich(broker, candidates, now.replace(day=7), config)
+    assert not any(s.reach_rules for s in result)  # rolling budget exhausted
+    assert len(calls) == 10
+
+
+def test_bad_symbol_is_removed_without_poisoning_peers_and_rate_limit_propagates():
+    calls = []
+    candidates = [snapshot("ONE"), snapshot("TWO"), snapshot("BAD")]
+    def reject(names):
+        if "BAD" in names:
+            error = RuntimeError("provider rejection")
+            error.error_code, error.error_msg = "INVALID_SYMBOL", "Invalid [BAD, FOREIGN]"
+            raise error
+    live = LiveSelectionSignals()
+    config = regular_session_strategy(BotConfig())
+    now = NOW.replace(minute=25)
+    broker = batch_broker(calls, reject=reject)
+    result = live.enrich(broker, candidates, now, config)
+    assert len(calls) == 3 and set(calls[2][0]) == {"ONE", "TWO"}
+    assert {s.symbol for s in result if s.prior_session_range} == {"ONE", "TWO"}
+    assert live.invalid == {"BAD"}
+    result = live.enrich(broker, candidates, now + INTERVAL, config)
+    assert {s.symbol for s in result if reach_ready(s)} == {"ONE", "TWO"}
+    assert all("BAD" not in group for group, _, _ in calls[2:])
+    def exhausted(names):
+        raise RuntimeError("HTTP Status: 429")
+    with pytest.raises(RuntimeError, match="429"):
+        live.enrich(batch_broker(calls, reject=exhausted), candidates, now + INTERVAL * 2, config)
+
+
+def test_empty_batch_responses_cannot_starve_the_rest_of_a_400_name_roster(monkeypatch):
+    calls = []
+    live = LiveSelectionSignals()
+    broker = batch_broker(calls)
+    candidates = [snapshot(f"S{i}") for i in range(400)]
+    def empty(names, *args, **kwargs):
+        calls.extend(names)
+        return SimpleNamespace(status_code=200, json=lambda: [])
+    broker.session.data_client.market_data.get_batch_history_bar = empty
+    now = NOW.replace(minute=0)
+    monkeypatch.setattr("god_help_tradebot.selection_signals.monotonic", lambda: now.timestamp())
+    for _ in range(11):
+        result = live.enrich(broker, candidates, now, regular_session_strategy(BotConfig()))
+        assert not any(map(reach_ready, result))
+        now += timedelta(minutes=1)
+    assert {s.symbol for s in candidates}.issubset(calls)
+
+
+def test_opaque_417_rejection_split_resumes_until_offender_is_isolated():
+    calls = []
+    def reject(names):
+        if "BAD" in names:
+            raise RuntimeError("HTTP Status: 417")
+    live = LiveSelectionSignals()
+    broker = batch_broker(calls, reject=reject)
+    candidates = [snapshot(s) for s in ("ONE", "TWO", "THREE", "BAD")]
+    for _ in range(3):
+        result = live.enrich(broker, candidates, NOW.replace(minute=20), regular_session_strategy(BotConfig()))
+    assert {s.symbol for s in result if s.prior_session_range} == {"ONE", "TWO", "THREE"}
+    assert live.invalid == {"BAD"} and len(calls) == 6
+
+
+def test_batch_never_relabels_missing_foreign_duplicate_or_partial_series():
+    from god_help_tradebot.selection_signals import _batch_series
+    good = dict(symbol="ONE", result=[vars(b) for b in PREMARKET])
+    bad = {**good, "symbol": "TWO"}
+    groups = [good, bad, bad, {**good, "symbol": "FOREIGN"}, {"result": good["result"]},
+              {**good, "symbol": "THREE", "partial": True}]
+    assert set(_batch_series({"data": groups}, ["ONE", "TWO", "THREE", "FOUR"])) == {"ONE"}
+    with pytest.raises(ValueError):
+        _batch_series({"result": [good], "partial": True}, ["ONE"])
 
 
 @pytest.mark.parametrize("fault", ["partial", "symbol", "timespan", "bar", "missing_volume", "conflict"])

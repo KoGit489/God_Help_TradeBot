@@ -7,15 +7,17 @@ import json
 import logging
 from array import array
 from bisect import bisect_left, bisect_right
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import replace
 from datetime import datetime, timedelta
+from itertools import zip_longest
 from math import isfinite
 from pathlib import Path
 from statistics import median
+from time import monotonic
 from typing import Any, Callable, TypeGuard, TypedDict, cast
 
-from .broker import US_STOCK_CATEGORY, is_rate_limit_error
+from .broker import US_STOCK_CATEGORY, is_rate_limit_error, webull_error_code
 from .config import BotConfig
 from .orderflow import market_time
 from .patterns import Bar, bars_from_response
@@ -144,6 +146,10 @@ def _complete(rows: dict[datetime, Bar], start: datetime, end: datetime) -> list
 
 def calculate(bars: list[Bar], benchmarks: dict[str, list[Bar]], when: datetime) -> SignalValues:
     """Same-window cumulative volume and stock return minus mean SPY/QQQ return, in percentage points."""
+    return _calculate(_rows(bars, when), {s: _rows(b, when) for s, b in benchmarks.items()}, when)
+
+
+def _calculate(rows: dict[datetime, Bar], benchmarks: dict[str, dict[datetime, Bar]], when: datetime) -> SignalValues:
     result: SignalValues = {
         "same_time_relative_volume": None, "market_relative_strength": None,
         "selection_history_days": 0, "selection_asof": None, "selection_rules": SELECTION_RULES,
@@ -152,7 +158,6 @@ def calculate(bars: list[Bar], benchmarks: dict[str, list[Bar]], when: datetime)
     if bounds is None:
         return result
     start, end = bounds
-    rows = _rows(bars, when)
     current = _complete(rows, start, end)
     if not current:
         return result
@@ -177,7 +182,7 @@ def calculate(bars: list[Bar], benchmarks: dict[str, list[Bar]], when: datetime)
         result["same_time_relative_volume"] = sum(bar.volume for bar in current) / (sum(history) / len(history))
     returns: list[float] = []
     for symbol in BENCHMARKS:
-        matched = _complete(_rows(benchmarks.get(symbol, []), when), start, end)
+        matched = _complete(benchmarks.get(symbol, {}), start, end)
         if not matched:
             break
         returns.append((matched[-1].close / matched[0].open - 1) * 100)
@@ -231,8 +236,12 @@ def reach(bars: list[Bar], when: datetime) -> ReachValues:
     end = reach_cutoff(when)
     if end is None:
         return dict(NO_REACH)  # type: ignore[return-value]
+    return _reach(_rows(bars, end), end)
+
+
+def _reach(valid: dict[datetime, Bar], end: datetime) -> ReachValues:
     # No-trade placeholders are not prints, even if their prices differ.
-    rows = {stamp: bar for stamp, bar in _rows(bars, end).items() if bar.volume > 0}
+    rows = {stamp: bar for stamp, bar in valid.items() if bar.volume > 0 and stamp + INTERVAL <= end}
     if not rows:
         return dict(NO_REACH)  # type: ignore[return-value]
     today = end.date()
@@ -291,14 +300,115 @@ def history_priorities(snapshots: list[MarketSnapshot], config: BotConfig) -> tu
     return list(longs), list(shorts), list(dict.fromkeys(symbol for _, symbol in weak))
 
 
+def _batch_series(payload: Any, names: list[str]) -> dict[str, list[Bar]]:
+    """Never infer ticker identity from position, nor merge duplicate or partial series."""
+    if _object(payload):
+        if (payload.get("partial") or payload.get("complete") is False
+                or str(payload.get("timespan", "M5")).upper() != "M5"
+                or ("symbol" in payload and names != [str(payload["symbol"]).upper()])):
+            raise ValueError("incomplete batch")
+        payload = payload.get("result", payload.get("data"))
+    if not isinstance(payload, list) or len(payload) > 20:
+        raise ValueError("invalid batch")
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for group in payload:
+        if not _object(group):
+            continue
+        symbol = str(group.get("symbol", "")).upper()
+        if symbol in names:
+            groups.setdefault(symbol, []).append(group)
+    result: dict[str, list[Bar]] = {}
+    for symbol, series in groups.items():
+        try:
+            result[symbol] = m5_bars(series, symbol)
+        except (ValueError, TypeError, OverflowError):
+            LOG.warning("[selection_signal_wait] %s invalid or duplicate M5 series", symbol)
+    return result
+
+
 class LiveSelectionSignals:
-    """Bounded read-only collection: shared benchmarks and three rotating symbols per scan."""
+    """Bound history costs independently of the size of the opening roster.
+
+    A normal pre-open scan is once per minute. Fetch two stock pages and allow one
+    extra request to isolate rejected names. At the bell prioritize the entry loop
+    over additional history. Retain compact movement summaries across M5 windows
+    on this trading day only. Matched-volume and relative-strength expire each M5.
+    """
+
+    REQUESTS_PER_MINUTE = 10
 
     def __init__(self) -> None:
-        self.cache: OrderedDict[str, tuple[datetime, list[Bar]]] = OrderedDict()
-        self.reach: dict[str, ReachValues] = {}
-        self.reach_day: Any = None
+        self.cutoff: datetime | None = None
+        self.signals: dict[str, SignalValues] = {}
+        self.benchmarks: dict[str, dict[datetime, Bar]] = {}
+        self.reach: OrderedDict[str, ReachValues] = OrderedDict()
+        self.attempted: dict[str, datetime] = {}
+        self.invalid: set[str] = set()
+        self.retry: deque[list[str]] = deque()
+        self.requests: deque[float] = deque()
         self.offset = 0
+
+    def _allow_request(self) -> bool:
+        now = monotonic()
+        while self.requests and now - self.requests[0] >= 60:
+            self.requests.popleft()
+        if len(self.requests) >= self.REQUESTS_PER_MINUTE:
+            return False
+        self.requests.append(now)
+        return True
+
+    def _order(self, snapshots: list[MarketSnapshot], config: BotConfig | None) -> list[str]:
+        from .historical_inputs import valid_symbol
+        ordered = sorted(snapshots, key=lambda s: (max(explosive_score(s), explosive_score(s, "short")), s.symbol))
+        names = [s.symbol for pair in zip(reversed(ordered), ordered) for s in pair]
+        names = list(dict.fromkeys(names))
+        if config is not None and config.timed_trailing_mode:
+            longs, shorts, weak = history_priorities(snapshots, config)
+            mains = [s for pair in zip_longest(longs, shorts) for s in pair if s]
+            # Refresh each leader once per cutoff. First try every name, even
+            # when most earlier series were empty. Then refresh stale cutoffs
+            # with main candidates ahead of the rest at equal age.
+            priority = longs[:1] + shorts[:1] + weak[:1]
+            pool = list(dict.fromkeys(mains + weak + names))
+            priority.extend(s for s in mains + names if s not in self.attempted)
+            priority.extend(sorted((s for s in pool if s in self.attempted), key=self.attempted.__getitem__))
+        else:
+            offset = self.offset % len(names)
+            priority = names[:2] + [s.symbol for s in reversed(ordered) if s.symbol not in self.reach]
+            priority.extend(names[offset:] + names[:offset])
+            self.offset = (offset + 3) % len(names)
+        return [s for s in dict.fromkeys(priority)
+                if s not in self.signals and s not in self.invalid and s not in BENCHMARKS
+                and valid_symbol(s) and len(s) <= 20]
+
+    def _fetch(self, broker: Any, names: list[str], cutoff: datetime, *, etf: bool = False) -> dict[str, list[Bar]]:
+        from .history_backfill import _invalid_symbols
+        try:
+            response = broker.session.data_client.market_data.get_batch_history_bar(
+                names, "US_ETF" if etf else US_STOCK_CATEGORY, "M5", count=1200, real_time_required=True,
+                trading_sessions=["PRE", "RTH"], end_time=int(cutoff.timestamp() * 1000) - 1,
+            )
+            if response.status_code != 200:
+                raise RuntimeError(f"HTTP Status: {response.status_code}")
+            return _batch_series(response.json(), names)
+        except Exception as error:
+            if is_rate_limit_error(error):
+                raise
+            LOG.warning("[selection_signal_wait] batch=%s %s; no new signal evidence", len(names), type(error).__name__)
+            if not etf:
+                invalid = _invalid_symbols(error, names)
+                if invalid:
+                    self.invalid.update(invalid)
+                    if keep := [s for s in names if s not in invalid]:
+                        self.retry.appendleft(keep)
+                elif (webull_error_code(error) == "INVALID_SYMBOL" or "HTTP STATUS: 417" in str(error).upper()
+                      or str(getattr(error, "http_status", getattr(error, "status_code", ""))) == "417"):
+                    if len(names) == 1:
+                        self.invalid.update(names)
+                    else:
+                        middle = len(names) // 2
+                        self.retry.extend((names[:middle], names[middle:]))
+            return {}
 
     def enrich(self, broker: Any, snapshots: list[MarketSnapshot], when: datetime,
                config: BotConfig | None = None) -> list[MarketSnapshot]:
@@ -306,82 +416,67 @@ class LiveSelectionSignals:
         if bounds is None or not snapshots:
             return snapshots
         cutoff = bounds[1]
-        if self.reach_day != cutoff.date():
-            self.reach, self.reach_day = {}, cutoff.date()
-        ordered = sorted(snapshots, key=lambda s: (max(explosive_score(s), explosive_score(s, "short")), s.symbol))
-        # Cover both the strongest main reads and weakest fallback reads before
-        # moving inward, rather than favoring alphabetically early tickers.
-        priority: list[str] = []
-        for index in range((len(ordered) + 1) // 2):
-            priority.extend((ordered[-1 - index].symbol, ordered[index].symbol))
-        symbols = list(dict.fromkeys(priority))
-        offset = self.offset % len(symbols)
-        preferred = symbols[:2]
-        if config is not None and config.timed_trailing_mode:
-            longs, shorts, weak = history_priorities(snapshots, config)
-            # A cached leader should not cost its entire side the next scan.
-            # Refresh the strongest profiles first at each new cutoff. Then
-            # measure unseen names so coverage grows beyond repeated leaders.
-            preferred = []
-            for cohort in (longs, shorts, weak):
-                due = [s for s in cohort if s not in self.cache or self.cache[s][0] != cutoff]
-                if due:
-                    preferred.append(next((s for s in due if s not in self.reach), due[0])
-                                     if due[0] != cohort[0] else due[0])
-            preferred.extend(s for s in longs + shorts if s not in self.reach)
-            preferred.extend(longs + shorts + weak)
-        else:
-            preferred.extend(s.symbol for s in reversed(ordered) if s.symbol not in self.reach)
-        selected: list[str] = []
-        for symbol in dict.fromkeys(preferred + symbols[offset:] + symbols[:offset]):
-            cached = self.cache.get(symbol)
-            if cached is None or cached[0] != cutoff:
-                selected.append(symbol)
-            if len(selected) == 3:
-                break
-        self.offset = (symbols.index(selected[-1]) + 1) % len(symbols) if selected else offset
-        for symbol in dict.fromkeys((*BENCHMARKS, *selected)):
-            cached = self.cache.get(symbol)
-            if cached is not None and cached[0] == cutoff:
-                continue
-            self.cache[symbol] = (cutoff, [])
-            self.cache.move_to_end(symbol)
-            try:
-                # This real-time request can include the bar starting at end_time.
-                # Historical requests use a different boundary. _rows also filters locally.
-                response = broker.session.data_client.market_data.get_batch_history_bar(
-                    [symbol], "US_ETF" if symbol in BENCHMARKS else US_STOCK_CATEGORY, "M5",
-                    count=1200, real_time_required=True,
-                    trading_sessions=["PRE", "RTH"], end_time=int(cutoff.timestamp() * 1000) - 1,
-                )
-                if response.status_code != 200:
-                    raise RuntimeError(f"HTTP Status: {response.status_code}")
-                self.cache[symbol] = (cutoff, m5_bars(response.json(), symbol))
-                if symbol not in BENCHMARKS:
-                    found = reach(self.cache[symbol][1], when)
-                    if found["reach_rules"] is not None:
-                        self.reach[symbol] = found
-            except Exception as error:
-                if is_rate_limit_error(error):
-                    raise
-                LOG.warning("[selection_signal_wait] %s %s; no new signal evidence", symbol, type(error).__name__)
-        while len(self.cache) > 402:
-            self.cache.popitem(last=False)
-        while len(self.reach) > 400:
-            self.reach.pop(next(iter(self.reach)))
-        benchmarks = {s: self.cache[s][1] for s in BENCHMARKS if s in self.cache and self.cache[s][0] == cutoff}
-        result: list[MarketSnapshot] = []
-        for snapshot in snapshots:
-            cached = self.cache.get(snapshot.symbol)
-            bars = cached[1] if cached is not None and cached[0] == cutoff else []
-            result.append(replace(snapshot, **calculate(bars, benchmarks, when),
-                                  **self.reach.get(snapshot.symbol, NO_REACH)))
+        if self.cutoff is None or self.cutoff.date() != cutoff.date() or cutoff < self.cutoff:
+            self.reach.clear()
+            self.attempted.clear()
+            self.invalid.clear()
+            self.retry.clear()
+        if cutoff != self.cutoff:
+            self.signals.clear()
+            self.benchmarks.clear()
+            self.cutoff = cutoff
+        timed = config is not None and config.timed_trailing_mode
+        session = get_trading_session(cutoff.date())
+        assert session is not None
+        early = when.astimezone(EASTERN) < session.market_open
+        for group in ([list(BENCHMARKS)] if timed else [[s] for s in BENCHMARKS]):
+            if any(s not in self.benchmarks for s in group) and self._allow_request():
+                found = self._fetch(broker, group, cutoff, etf=True)
+                self.benchmarks.update({s: _rows(found.get(s, []), when) for s in group})
+        empty = _calculate({}, {}, when)
+        order = self._order(snapshots, config)
+        active = {s.symbol for s in snapshots}
+        stocks = 0
+        for _ in range(3 if early or not timed else 1):
+            names: list[str] = []
+            while self.retry and not names:
+                names = [s for s in self.retry.popleft() if s in active and s not in self.invalid]
+            if names:
+                if not self._allow_request():
+                    self.retry.appendleft(names)
+                    break
+            else:
+                if not order or (timed and stocks >= 2) or not self._allow_request():
+                    break
+                count = 20 if timed else 1
+                names, order = order[:count], order[count:]
+                stocks += 1
+            series = self._fetch(broker, names, cutoff)
+            for symbol in names:
+                self.attempted[symbol] = cutoff
+                if symbol in self.invalid:
+                    self.reach.pop(symbol, None)
+                rows = _rows(series.get(symbol, []), when)
+                self.signals[symbol] = _calculate(rows, self.benchmarks, when)
+                found_reach = _reach(rows, min(cutoff, session.market_open))
+                if found_reach["reach_rules"] is not None:
+                    self.reach[symbol] = found_reach
+                    self.reach.move_to_end(symbol)
+            if self.retry:
+                waiting = {s for batch in self.retry for s in batch}
+                order = [s for s in order if s not in waiting]
+            order = [s for s in order if s not in names and s not in self.invalid]
+        while len(self.reach) > 1000:
+            self.reach.popitem(last=False)
+        result = [replace(s, **self.signals.get(s.symbol, empty), **self.reach.get(s.symbol, NO_REACH))
+                  for s in snapshots]
         LOG.info("[selection_signals] rules=%s candidates=%s matched_volume=%s market_strength=%s; missing inputs leave ranking unchanged",
                  SELECTION_RULES, len(result), sum(s.same_time_relative_volume is not None for s in result),
                  sum(s.market_relative_strength is not None for s in result))
-        LOG.info("[reach_evidence] rules=%s candidates=%s measured=%s ready=%s",
+        LOG.info("[reach_evidence] rules=%s candidates=%s measured=%s prior=%s premarket=%s ready=%s invalid=%s",
                  REACH_RULES, len(result), sum(s.reach_rules is not None for s in result),
-                 sum(reach_ready(s) for s in result))
+                 sum(s.prior_session_range is not None for s in result), sum(s.premarket_range is not None for s in result),
+                 sum(reach_ready(s) for s in result), len(self.invalid))
         return result
 
 

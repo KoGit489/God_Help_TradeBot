@@ -17,15 +17,18 @@ from queue import Empty, Full, Queue
 import shutil
 from threading import Event, Thread, get_ident
 from time import monotonic
+from types import SimpleNamespace
 from uuid import uuid4
 
-from .broker import US_STOCK_CATEGORY, WEBULL_REGION, WEBULL_SANDBOX_ENDPOINT, WebullSessionConfig
-from .execution_evidence import executable
+from .autoscreen import discover_market_snapshots
+from .broker import US_STOCK_CATEGORY, WEBULL_REGION, WEBULL_SANDBOX_ENDPOINT, WebullSessionConfig, is_rate_limit_error
+from .execution_evidence import executable, fresh, observed_borrow, source_time
+from .fallback import FALLBACK_RULES, FallbackEngine, shadow_slots
 from .historical_inputs import valid_symbol
 from .orderflow import market_time
 from .paper import Quote, WEBULL_DEPTH_BASIS
 from .recorder import SessionRecorder
-from .schedule import EASTERN, get_trading_session, opening_entry
+from .schedule import EASTERN, OPENING_WINDOW, get_trading_session, opening_entry
 from .screen import rank_opening_profiles, reach_ready
 
 LOG = logging.getLogger("god_help_tradebot")
@@ -64,19 +67,25 @@ class CaptureDay:
         self.session = session
         self.seen = set()
         self.watched = {}
+        self.fallback_seen = {}
+        self.fallback_watched = {}
         self.root = directory / "shadow"
         self.path = self.root / f"{session.session_date}.jsonl"
         self.delayed = self.root / "delayed" / self.path.name
-        if any(p.is_symlink() for p in (self.root, self.path, self.delayed.parent, self.delayed)):
+        self.fallback_path = directory / "fallback" / self.path.name
+        if any(p.is_symlink() for p in (self.root, self.path, self.delayed.parent, self.delayed,
+                                        self.fallback_path.parent, self.fallback_path)):
             raise ValueError("unsafe shadow archive")
         self.delayed.parent.mkdir(parents=True, exist_ok=True)
-        self.total = sum(p.stat().st_size for base in (self.root, self.delayed.parent)
+        self.fallback_path.parent.mkdir(parents=True, exist_ok=True)
+        self.total = sum(p.stat().st_size for base in (self.root, self.delayed.parent, self.fallback_path.parent)
                          for p in base.glob("*.jsonl"))
         self.used = sum(p.stat().st_size for p in (self.path, self.delayed) if p.exists())
+        self.fallback_used = self.fallback_path.stat().st_size if self.fallback_path.exists() else 0
         self._check_space()
         # A restart during an append may leave one partial record. Preserve it
         # and delimit the next write so that a malformed tail cannot eat it.
-        for path in (self.path, self.delayed):
+        for path in (self.path, self.delayed, self.fallback_path):
             if path.exists() and path.stat().st_size:
                 with path.open("rb") as handle:
                     handle.seek(-1, 2)
@@ -104,22 +113,85 @@ class CaptureDay:
                         self.watched.setdefault(symbol, stamp)
             if len(self.watched) > WATCH_LIMIT:
                 raise ValueError("oversized shadow roster")
+        if self.fallback_path.exists():
+            with self.fallback_path.open("rb") as handle:
+                for line in handle:
+                    if b'"picks":' not in line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        LOG.warning("[shadow_gap] truncated fallback roster")
+                        continue
+                    stamp = source_time(row["time"])
+                    if (row.get("promotion_eligible") is not False or row.get("delayed") is not False
+                            or row.get("rules") != FALLBACK_RULES or not stamp
+                            or not fresh(source_time(row.get("observed_at")), stamp, 60)):
+                        raise ValueError("invalid fallback roster")
+                    for pick in shadow_slots(row["picks"], stamp, self.session, self.fallback_seen):
+                        self.fallback_watched.setdefault(pick["symbol"], stamp)
 
     def _check_space(self):
         if shutil.disk_usage(self.root).free < FREE_FLOOR or self.total >= TOTAL_LIMIT or self.used >= DAY_LIMIT:
             raise OSError("shadow archive storage limit")
-        self.next_check = self.used + 256 * 1024
+        self.next_check = self.total + 256 * 1024
 
-    def _write(self, row, *, delayed=False):
+    def _write(self, row, *, delayed=False, fallback=False):
         line = (json.dumps(dict(row, promotion_eligible=False, delayed=delayed),
                            separators=(",", ":"), allow_nan=False) + "\n").encode()
-        self.used += len(line)
+        if fallback:
+            if self.fallback_used >= DAY_LIMIT:
+                return
+            self.fallback_used += len(line)
+            if self.fallback_used >= DAY_LIMIT:
+                LOG.warning("[shadow_gap] fallback archive day limit reached")
+                return
+        else:
+            self.used += len(line)
         self.total += len(line)
-        if self.used >= min(self.next_check, DAY_LIMIT) or self.total >= TOTAL_LIMIT:
+        if self.used >= DAY_LIMIT or self.total >= min(self.next_check, TOTAL_LIMIT):
             self._check_space()
-        path = self.delayed if delayed else self.path
+        path = self.fallback_path if fallback else self.delayed if delayed else self.path
         with path.open("ab") as out:
             out.write(line)
+
+    def fallback(self, when, observed, picks, post_entry=False):
+        if not fresh(observed, when, 60) or not self.session.market_open <= when < self.session.exit_time:
+            return
+        roster = [dict(symbol=p.symbol, side=p.side, strategy=p.strategy, score=p.score,
+                       evidence=p.evidence) for p in picks if valid_symbol(p.symbol) and len(p.symbol) <= 20]
+        selected = shadow_slots(roster, when, self.session, self.fallback_seen)
+        if selected:
+            self._write(dict(time=when.isoformat(), observed_at=observed.isoformat(), rules=FALLBACK_RULES,
+                             picks=selected, source="webull_sandbox_scan", post_entry=post_entry), fallback=True)
+            for pick in selected:
+                self.fallback_watched.setdefault(pick["symbol"], when)
+
+    def books(self, when, quotes, borrow):
+        if not self.fallback_watched or not self.session.market_open <= when < self.session.market_close:
+            return
+        books = [_book(q) for q in quotes if q.symbol in self.fallback_watched and executable(q, when)
+                 and self.fallback_watched[q.symbol] <= q.asof]
+        locates = {}
+        for symbol, row in borrow.items():
+            if symbol in self.fallback_watched and observed_borrow(row, when) is not None:
+                locates[symbol] = {k: str(row[k]) if isinstance(row[k], datetime) else row[k]
+                                   for k in ("shortable", "source", "asof", "available_at", "expires_at") if k in row}
+        if books or locates:
+            self._write(dict(time=when.isoformat(), source="webull_sandbox_rest", quotes=books, borrow=locates),
+                        fallback=True)
+
+    def stream_roster(self):
+        return self.fallback_watched | self.watched
+
+    def stream_sample(self, row, delayed):
+        item = (row.get("quotes") or row["trades"])[0]
+        symbol, stamp = item["symbol"], source_time(item["asof"])
+        if symbol in self.watched and stamp >= self.watched[symbol]:
+            self._write(row, delayed=delayed)
+        if (not delayed and symbol in self.fallback_watched and stamp >= self.fallback_watched[symbol]
+                and source_time(row["time"]) < self.session.market_close):
+            self._write(row, fallback=True)
 
     def roster(self, when, observed, main, snapshots, config):
         if (not opening_entry(when) or when.date() != self.session.session_date
@@ -145,6 +217,13 @@ class CaptureDay:
                      len(self.seen), len(self.watched), sum(s not in self.watched for s, _ in self.seen))
 
 
+def _book(quote):
+    # Preserve decimal precision for replay's exact midpoint validation.
+    book = SessionRecorder._quote_to_dict(quote)
+    book.update(bid=str(quote.bid), ask=str(quote.ask), last=str(quote.last))
+    return book
+
+
 def _sample(topic, message, received, session, watched):
     """Keep source and receipt clocks. A missing last trade is never inferred from a book."""
     symbol = message.basic.symbol
@@ -165,10 +244,7 @@ def _sample(topic, message, received, session, watched):
                       reference_price_basis=WEBULL_DEPTH_BASIS)
         if not executable(quote, stamp):
             return None
-        book = SessionRecorder._quote_to_dict(quote)
-        # Preserve decimal precision for replay's exact midpoint validation.
-        book.update(bid=str(quote.bid), ask=str(quote.ask), last=str(quote.last))
-        row["quotes"] = [book]
+        row["quotes"] = [_book(quote)]
     else:
         return None
     return row, received - stamp > timedelta(seconds=30)
@@ -219,7 +295,7 @@ class _Stream:
             key = topic, message.basic.symbol
             if key in self.last and (received - self.last[key]).total_seconds() < SAMPLE_SECONDS:
                 return
-            item = _sample(topic, message, received, self.day.session, self.day.watched)
+            item = _sample(topic, message, received, self.day.session, self.day.stream_roster())
             if item:
                 self.events.put_nowait(item)
                 self.last[key] = received
@@ -234,7 +310,7 @@ class _Stream:
             LOG.warning("[shadow_gap] stream stopped (%s)", type(error).__name__)
 
     def update(self):
-        if not self.day.watched or monotonic() < self.next_attempt:
+        if not (self.day.watched or self.day.fallback_watched) or monotonic() < self.next_attempt:
             return
         try:
             if self.worker is None or not self.worker.is_alive():
@@ -255,7 +331,10 @@ class _Stream:
                 self.subscribed.clear()  # server drops subscriptions on disconnect
             if not self.client.is_connected():
                 return
+            # Give the original roster its own subscription even on reconnect.
             wanted = [s for s in self.day.watched if s not in self.subscribed]
+            if not wanted:
+                wanted = [s for s in self.day.fallback_watched if s not in self.subscribed]
             if wanted:
                 self.acknowledged.clear()
                 with _quiet_sdk():
@@ -279,6 +358,82 @@ class _Stream:
             LOG.warning("[shadow_gap] dropped %d sample messages", self.dropped)
 
 
+def _market_only(config):
+    """A new sandbox data client. Never construct a trade client or request account data."""
+    from webull.core.client import ApiClient
+    from webull.data.data_client import DataClient
+
+    api = ApiClient(config.api_key, config.api_secret, WEBULL_REGION)
+    api.add_endpoint(WEBULL_REGION, WEBULL_SANDBOX_ENDPOINT)
+    return SimpleNamespace(session=SimpleNamespace(data_client=DataClient(api)))
+
+
+class _PostEntry:
+    """Continue sampling the same screener after a confirmed trade, without consuming depth requests."""
+
+    def __init__(self, config, session, events, stop):
+        self.config, self.session, self.events, self.stop = config, session, events, stop
+        self.cutoff = min(session.exit_time, session.market_open + timedelta(minutes=95))
+        self.seeds = {}
+        self.worker = None
+
+    def seed(self, when, snapshots):
+        if not self.worker and self.session.market_open <= when < self.cutoff:
+            # Retain the opening range and the rolling tape. MarketSnapshot is immutable.
+            minute = (when - self.session.market_open) // timedelta(minutes=1)
+            self.seeds[minute] = when, tuple(snapshots)
+            for stale in [m for m in self.seeds if 15 <= m < minute - 15]:
+                del self.seeds[stale]
+
+    def start(self, when, strategy, writer):
+        if (self.worker is not None or self.stop.is_set() or not writer.is_alive()
+                or not strategy.allow_fallback or not self.session.market_open <= when < self.cutoff):
+            return
+        self.worker = Thread(target=self._run, args=(strategy, writer), name="shadow-scans", daemon=True)
+        self.worker.start()
+
+    def _run(self, strategy, writer):
+        try:
+            engine = FallbackEngine()
+            next_scan = self.session.market_open + OPENING_WINDOW
+            for observed, batch in sorted(self.seeds.values(), key=lambda item: item[0]):
+                engine.observe(batch, observed)
+                next_scan = max(next_scan, observed + timedelta(minutes=1))
+            self.seeds.clear()
+            feed, offset = None, 0
+            while writer.is_alive() and not self.stop.is_set():
+                start = datetime.now(EASTERN)
+                if not self.session.market_open <= start < self.cutoff:
+                    return
+                if start < next_scan:
+                    self.stop.wait((min(next_scan, self.cutoff) - start).total_seconds())
+                    continue
+                next_scan = start + timedelta(minutes=1)
+                try:
+                    with _quiet_sdk():
+                        if feed is None:
+                            feed = _market_only(self.config)
+                        scan = discover_market_snapshots(feed, strategy, allow_shorts=strategy.allow_shorts,
+                                                         now=start, quote_offset=offset, allow_price_fallback=True)
+                    offset = scan.next_offset
+                    received = datetime.now(EASTERN)
+                    if received >= self.cutoff or self.stop.is_set() or not writer.is_alive():
+                        return
+                    if not fresh(start, received, 60):
+                        next_scan = received + timedelta(minutes=1)
+                        continue
+                    engine.rank(scan.snapshots, received, strategy)
+                    if engine.shadow:
+                        self.events.put_nowait(("fallback", received, start, tuple(engine.shadow), True))
+                except Exception as error:
+                    backoff = 5 if is_rate_limit_error(error) else 1
+                    next_scan = datetime.now(EASTERN) + timedelta(minutes=backoff)
+                    LOG.warning("[shadow_gap] research scan unavailable (%s), retry in %d min",
+                                type(error).__name__, backoff)
+        except Exception as error:
+            LOG.warning("[shadow_gap] post-entry scans stopped (%s)", type(error).__name__)
+
+
 class ShadowCapture:
     """Start one off-thread writer per regular session. No synchronous data requests."""
 
@@ -290,6 +445,7 @@ class ShadowCapture:
         self.day = None
         self.stop = Event()
         self.events = Queue(maxsize=512)
+        self.survey = None
 
     def tick(self, when):
         local = when.astimezone(EASTERN)
@@ -299,7 +455,21 @@ class ShadowCapture:
         if session and session.market_open - timedelta(minutes=1) <= local < session.market_close + MAX_DELAY:
             self.day = local.date()
             self.events = Queue(maxsize=512)
-            Thread(target=self._run, args=(session, self.events), daemon=True, name="shadow-writer").start()
+            self.survey = _PostEntry(self.config, session, self.events, self.stop)
+            self.writer = Thread(target=self._run, args=(session, self.events), daemon=True, name="shadow-writer")
+            self.writer.start()
+
+    def seed(self, when, snapshots):
+        """Carry the pre-entry observations across the handoff, never any account or order data."""
+        self.tick(when)
+        if self.survey and not self.stop.is_set():
+            self.survey.seed(when.astimezone(EASTERN), snapshots)
+
+    def after_entry(self, when, config):
+        """Called only after the sandbox runner confirms today's trade. Idempotent per session."""
+        self.tick(when)
+        if self.survey:
+            self.survey.start(when.astimezone(EASTERN), config, self.writer)
 
     def observe(self, when, observed, main, snapshots, config):
         local = when.astimezone(EASTERN)
@@ -307,6 +477,21 @@ class ShadowCapture:
             return
         self.tick(local)
         self.events.put_nowait((local, observed.astimezone(EASTERN), tuple(main), tuple(snapshots), config))
+
+    def fallback(self, when, observed, picks):
+        """Offer the complete set of strategy leaders before requesting execution books."""
+        local = when.astimezone(EASTERN)
+        if not picks or self.stop.is_set():
+            return
+        self.tick(local)
+        if self.day == local.date():
+            self.events.put_nowait(("fallback", local, observed.astimezone(EASTERN), tuple(picks)))
+
+    def books(self, when, quotes, *, borrow=None):
+        """Offer observed REST books or explicit locate evidence, including after entry."""
+        local = when.astimezone(EASTERN)
+        if not self.stop.is_set() and self.day == local.date():
+            self.events.put_nowait(("books", local, tuple(quotes), dict(borrow or {})))
 
     def _run(self, session, events):
         stream = None
@@ -320,7 +505,11 @@ class ShadowCapture:
                 except Empty:
                     continue
                 if len(item) == 2:
-                    day._write(item[0], delayed=item[1])
+                    day.stream_sample(*item)
+                elif item[0] == "fallback":
+                    day.fallback(*item[1:])
+                elif item[0] == "books":
+                    day.books(*item[1:])
                 else:
                     day.roster(*item)
         except Exception as error:

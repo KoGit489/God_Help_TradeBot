@@ -38,7 +38,7 @@ def assert_bracketed(loop, broker, symbol="TEST"):
 @pytest.mark.parametrize("side,price,lower_on_stop", [
     (OrderSide.BUY, "1.74", True), (OrderSide.BUY, "1.74", False), (OrderSide.SHORT, "2.95", False)])
 def test_opening_share_refusals_reduce_same_pick_and_protect_actual_fills(tmp_path, side, price, lower_on_stop):
-    """The main long (it can reach +30%) brackets every fill; the inverse fallback shorts a bullish read without it."""
+    """Both opening longs and mandatory fallback shorts protect each priced chunk."""
     from god_help_tradebot.recorder import SessionRecorder
     from god_help_tradebot.recorded_history import RecordedStore
     from god_help_tradebot.screen import MarketSnapshot
@@ -60,6 +60,9 @@ def test_opening_share_refusals_reduce_same_pick_and_protect_actual_fills(tmp_pa
     main = side is OrderSide.BUY
     symbol = "SCNX" if main else "UCAR"
     row = rd.snapshot_row(symbol, float(price), 300000, clock[0].date() if main else None)
+    if not main:
+        clock[0] = clock[0].replace(hour=11, minute=0)
+        row["change_percent"] = -3
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "paper")
     loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), performance_store=ledger,
                        now_provider=lambda: clock[0], allow_entries=True, recorder=SessionRecorder(tmp_path / "data"),
@@ -76,13 +79,12 @@ def test_opening_share_refusals_reduce_same_pick_and_protect_actual_fills(tmp_pa
     entries = [size for action, size in attempts if action == side]
     assert entries[:3] == [199999, 99999, 49999] and len(entries) > 3
     if not lower_on_stop:
-        # A main chunk never repeats a working leg's size; the fallback has no legs to avoid.
-        assert entries[3:5] == [49998 if main else 49999, 24999]
+        # Both tiers avoid repeating working leg sizes.
+        assert entries[3:5] == [49998, 24999]
     assert all(0 < size <= 24999 for size in entries[3 if lower_on_stop else 4:])
-    if main:
-        assert_bracketed(loop, broker, symbol)
-    else:
-        assert not loop._protection_orders(symbol) and ledger.data["active"][symbol]["fallback"] is True
+    assert_bracketed(loop, broker, symbol)
+    if not main:
+        assert ledger.data["active"][symbol]["fallback"] is True
         assert broker.get_position(symbol).quantity < 0
     assert not ledger.data.get("submission_uncertain") and not loop._entry_blocked
     assert EquityPerformanceStore(tmp_path / "ledger.json", "paper").data["allocation"]["chunk_limit"] == 24999
@@ -200,14 +202,15 @@ def test_opening_cutoff_rechecked_after_slow_quote_and_late_restart(tmp_path):
     broker.get_latest_quote = slow_book
     loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=lambda: clock[0],
                        allow_entries=True, performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "paper"),
-                       snapshot_provider=lambda: pytest.fail("late scan"))
+                       snapshot_provider=lambda: [])
     with pytest.raises(ValueError, match="entry window changed"):
         loop._submit_execution_order("TEST", OrderSide.BUY, 1, OrderType.MARKET, LoopSummary(),
                                      trading_session="CORE", entry=True)
     assert not broker.orders
     for minute in (33, 34, 35, 40):
         clock[0] = clock[0].replace(minute=minute)
-        assert not loop.run_once().events
+        assert not loop.run_once().entries
+        assert not loop._entry_order_open("TEST", OrderSide.BUY, fallback=False)
 
 
 def test_small_entry_and_reduced_protection_do_not_extend_the_entry_window(tmp_path):
@@ -271,7 +274,7 @@ def test_sparse_replay_does_not_fill_an_opening_market_order_at_0940():
 
 
 def held(tmp_path, *, short=False, fallback=False, moment=None, broker=None, events=None):
-    """A filled 10-share entry at $100 managed by the production monitor (main = bracketed, fallback = bare)."""
+    """A filled 10-share entry at $100 managed by the production monitor (both tiers bracketed)."""
     now = [moment or datetime(2026, 12, 10, 9, 31, tzinfo=EASTERN)]
     broker = broker or PaperBroker(10000)
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "test-account")
@@ -460,9 +463,8 @@ def test_first_executed_leg_liquidates_the_other_chunks_at_market(tmp_path):
 def test_closing_minute_market_exit_when_no_leg_was_hit(tmp_path, short, fallback):
     loop, broker, ledger, now, quote = held(tmp_path, short=short, fallback=fallback)
     working = loop._protection_orders("TEST")
-    assert len(working) == (0 if fallback else 2)
-    # The fallback has no stop and no target: even a 40% move either way waits for the closing minute.
-    path = ((10, 140), (11, 60), (15, 120)) if fallback else ((10, 105), (11, 95), (15, 101))
+    assert len(working) == 2
+    path = ((10, 101), (11, 99), (15, 100)) if fallback else ((10, 105), (11, 95), (15, 101))
     for hour, price in path:
         now[0] = now[0].replace(hour=hour, minute=0)
         broker.process_quote(quote(price))
@@ -930,18 +932,31 @@ def test_missing_target_uses_fresh_book_and_missing_stop_liquidates(tmp_path):
     assert [o.quantity for o in summary.exits] == [10]
 
 
-def test_fallback_survives_restart_and_extreme_move_without_legs(tmp_path):
-    loop, broker, ledger, now, quote = held(tmp_path, fallback=True, short=True)
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("hit_target", [False, True])
+def test_fallback_broker_pair_survives_restart_and_exits_on_first_leg(tmp_path, short, hit_target):
+    loop, broker, ledger, now, quote = held(tmp_path, fallback=True, short=short)
+    assert_bracketed(loop, broker)
+    [target], [stop] = legs(loop)
+    assert target.limit_price == (97 if short else 103)
+    assert stop.stop_price == (102 if short else 98)
     now[0] = now[0].replace(hour=14)
-    broker.process_quote(quote(150))
+    broker.restore_tracked_order = lambda client_id, record: next(
+        order for order in broker.orders.values() if order.client_order_id == client_id)
     restored = MonitorLoop(broker, loop.config, performance_store=EquityPerformanceStore(ledger.path, "test-account"),
                            state_store=loop.state_store, now_provider=lambda: now[0])
+    restored.run_once()
+    assert_bracketed(restored, broker)
+    assert restored.exit_plans["TEST"].target_price == target.limit_price
+    assert restored.exit_plans["TEST"].stop_price == stop.stop_price
+    broker.process_quote(quote(target.limit_price if hit_target else (150 if short else 50)))
     summary = restored.run_once()
     assert not summary.exits and not restored._protection_orders()
     assert not any(e.kind == "error" for e in summary.events)
-    now[0] = now[0].replace(hour=15, minute=59)
-    order, = restored.run_once().exits
-    assert (order.side, order.order_type, order.quantity) == (OrderSide.BUY, OrderType.MARKET, 10)
+    trade, = restored.performance_store.data["trades"]
+    assert trade["exit_trigger"] == ("take_profit_order" if hit_target else "broker_stop_exit")
+    assert trade["fallback"] and trade["diagnostic"]["loss_beyond_stop"] == (not hit_target)
+
 
 def test_lost_target_uses_its_own_basis_not_other_chunks(tmp_path):
     loop, broker, ledger, now, quote = held(tmp_path)

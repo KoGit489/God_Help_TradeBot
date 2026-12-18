@@ -12,19 +12,21 @@ from god_help_tradebot.logger_evidence import (
 )
 from god_help_tradebot.recorded_research import directional_evidence, paired_count
 from god_help_tradebot.research import ResearchPipeline, acceptable, read_json, valid_promotion
+from god_help_tradebot.topmovers import next_trading_day
 
 
-def test_three_logger_cohorts_follow_the_real_trade_and_direction(tmp_path):
+def test_four_logger_cohorts_follow_the_real_trade_and_direction(tmp_path):
     trades = []
     results = {}
-    for i, day in enumerate(rd.trading_days(6)):
+    for i, day in enumerate(rd.trading_days(10)):
         archive = board(tmp_path, day)
         short = i % 2 == 1
+        pnl = 30 if i < 5 else -1 if i == 5 else 3
         trades.append(dict(
             strategy=STRATEGY_EPOCH, opened_at=rd.at(day, "09:30:00").isoformat(),
             trade_id=str(i), symbol="DOWN" if short else "TEST", direction="short" if short else "long",
-            entry_quantity=10, exit_quantity=10, entry_notional="100", exit_notional="70" if short else "130",
-            outcome="loss" if i == 5 else "win", fallback=i == 5, realized_pnl_usd="-1" if i == 5 else "30",
+            entry_quantity=10, exit_quantity=10, entry_notional="100", exit_notional=str(100 - pnl if short else 100 + pnl),
+            outcome="loss" if i == 5 else "win", fallback=i >= 5, realized_pnl_usd=str(pnl),
         ))
         if i < 5:
             results[str(i)] = dict(on_list=True, top3=True)
@@ -32,9 +34,12 @@ def test_three_logger_cohorts_follow_the_real_trade_and_direction(tmp_path):
     live = live_logger_evidence(trades, results)
     assert logger_targets(observed) and logger_targets(live)
     assert live["metrics"] == observed["metrics"]
-    assert live["metrics"]["win_rate"]["samples"] == 6
+    assert live["metrics"]["win_rate"]["samples"] == 10
     assert live["metrics"]["list"]["samples"] == live["metrics"]["top3"]["samples"] == 5
-    assert live["metrics"]["win_rate"]["hits"] == 5
+    assert live["metrics"]["win_rate"]["hits"] == 9
+    fallback = live["metrics"]["fallback"]
+    assert fallback["hits"] == 4 and fallback["samples"] == 5
+    assert fallback["batch_net"] == [10.5] and fallback["expectancy"] == 2.1
 
     trades[0]["promotion_eligible"] = False
     for evidence in (logger_evidence(trades, archive), live_logger_evidence(trades, results)):
@@ -72,7 +77,7 @@ def test_persisted_promotion_cannot_substitute_training_days_or_reshuffle_logger
 
     def replay(timeline, config, *args, **kwargs):
         days_seen = sorted({step["time"][:10] for step in timeline})
-        return metric(days_seen, 2 if config.selection_profile == 2 else 1)
+        return metric(days_seen, 2 if config.selection_profile == 2 else 1, include_fallback=True)
 
     pipeline = ResearchPipeline(root, data, evaluator=replay)
     pipeline.initialize(regular_session_strategy(BotConfig()))
@@ -92,4 +97,13 @@ def test_persisted_promotion_cannot_substitute_training_days_or_reshuffle_logger
     assert not valid_promotion(trial)
     trial = copy.deepcopy(p)
     trial["evidence"]["shadow"]["promotion_eligible"] = False
+    assert not valid_promotion(trial)
+    # A ninth day after the earliest sufficient prefix cannot be added to a persisted test.
+    trial = copy.deepcopy(p)
+    shadow = trial["evidence"]["shadow"]
+    extra = next_trading_day(days[-1]).isoformat()
+    assert extra > shadow["days"][-1]
+    shadow["days"].append(extra)
+    for arm in ("baseline", "candidate"):
+        shadow[arm]["by_day"][extra] = {"trades": 0, "net_pnl": 0.0}
     assert not valid_promotion(trial)

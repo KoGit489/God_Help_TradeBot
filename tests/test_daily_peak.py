@@ -333,15 +333,19 @@ def _close(ledger, number, profit, *, fallback=False, now=None, exit_at=None, sh
 
 
 def test_loss_reviews_cannot_restore_spread_cap_after_restart(tmp_path):
+    import recorded_days as rd
     from god_help_tradebot.config import regular_session_strategy
 
     config = regular_session_strategy(BotConfig())
     store = EquityPerformanceStore(tmp_path / "ledger.json", "account")
-    store.start_daily_reviews(_open())
-    for n in range(1, 16):
-        _close(store, n, -1, config=config)
+    days = rd.trading_days(15)
+    store.start_daily_reviews(rd.at(days[0], "09:30:00"))
+    for n, day in enumerate(days, 1):
+        _close(store, n, -1, config=config, now=rd.at(day, "09:31:00"))
     assert "max_spread_percent" not in store.data["loss_adaptive"]
     assert all("max_spread_percent" not in review["changes"] for review in store.data["reviews"])
+    assert all("max_spread_percent" not in review["changes"]
+               for review in store.data["daily_reviews"]["main_entry_reviews"])
     store.data["adaptive"]["max_spread_percent"] = 0.3
     store.data["loss_adaptive"]["max_spread_percent"] = 0.3
     store.save()
@@ -826,7 +830,7 @@ def test_cli_pins_regular_session_contract_over_old_runtime_flags(monkeypatch):
     assert config.trade_review_enabled
     assert config.allow_shorts
     assert config.allow_fallback
-    assert config.paradox_fallback
+    assert not config.paradox_fallback and config.fallback_after_minutes == 15
     assert config.native_stop_orders
     assert config.stop_pct == 0.10
     assert config.max_trades_per_day == 1

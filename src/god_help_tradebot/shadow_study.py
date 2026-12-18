@@ -150,6 +150,13 @@ def refresh(root: Path, data: Path, now: datetime, *, seconds: float = 90):
                    method="Independent single-share simulations, 2 bps adverse slippage and $0.005 per share per leg. "
                           "Sampled books can miss touches. Gaps, overflow and unknown borrow are reported. "
                           "Sessions and symbols overlap across comparisons. No contribution to logger batches.")
+    # Separate research budgets. Neither simulated path contributes fills to the promotion ledger.
+    from . import fallback_study, main_research
+    if study["status"] == "measured":
+        payload["main_research"] = main_research.build(root / "webull", seconds=min(30, max(0, deadline - monotonic())))
+    else:
+        payload["main_research"] = {"status": "waiting_for_history", "promotion_eligible": False}
+    payload["fallback_research"] = fallback_study.build(root, data, now, seconds=min(30, max(0, deadline - monotonic())))
     payload["fingerprint"] = sha256(json.dumps({k: v for k, v in payload.items() if k != "generated_at"},
                                                 sort_keys=True).encode()).hexdigest()
     write_json(directory / "summary.json", payload)

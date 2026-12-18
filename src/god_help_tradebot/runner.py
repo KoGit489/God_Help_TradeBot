@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 import signal
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -37,6 +37,7 @@ REVIEW_LOGS = {
     "peak": "peak_study.log",
     "top_mover": "top_mover.log",
     "top3": "top3_mover.log",
+    "fallback": "fallback.log",
 }
 WIN_RATE_EVENTS = frozenset({"trade_completed", "fallback_trade_completed", "loss_refinement",
                              "trade_performance_review", "fallback_performance_review"})
@@ -99,7 +100,7 @@ def _poll_interval(loop, config: BotConfig, poll_seconds: float) -> float:
         store = getattr(loop, "performance_store", None)
         campaign = store.data.get("allocation") if store is not None else None
         reduced = bool(campaign and campaign.get("entry_reduced") is True)
-        if opening_entry(now, reduced=reduced):
+        if campaign or opening_entry(now, reduced=reduced):
             if loop.exit_plans and not loop._pending_limit and store is not None and not campaign:
                 return fast
             next_minute = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
@@ -156,6 +157,8 @@ def _log_events(logger: logging.Logger, summary: LoopSummary, seen: int,
                                                "bracket_target_lost"} else logger.info
         log("[%s] %s: %s", event.kind, event.symbol, event.detail)
         if review_loggers:
+            if event.kind.startswith("fallback_") and "fallback" in review_loggers:
+                review_loggers["fallback"].info("[%s] %s: %s", event.kind, event.symbol, event.detail)
             channel = review_channel(event.kind, event.detail)
             if channel in review_loggers:
                 review_loggers[channel].info("[%s] %s: %s", event.kind, event.symbol, event.detail)
@@ -341,14 +344,13 @@ def run_bot(
             ENTRY_WINDOW_DESCRIPTION if config.timed_trailing_mode else
             "run from the open until the closing minute",
             f"main = highest ranked confirmed LONG or SHORT with 30% range evidence (prior-session median range >= {REACH_MIN_PRIOR_RANGE:g}% "
-            f"and premarket range >= {REACH_MIN_PREMARKET_RANGE:g}%), full available buying power; fallback = absolute "
-            f"weakest read (bullish or bearish) traded inverse {config.fallback_after_minutes} minutes after the open "
-            "when main found nothing"
+            f"and premarket range >= {REACH_MIN_PREMARKET_RANGE:g}%), full available buying power; fallback = "
+            "two-sided reversal, continuation or breakout with mandatory participation from 11:00 ET"
             if config.timed_trailing_mode else
             "main = strongest read, bullish buys / bearish shorts, full available buying power; fallback = loosest "
             f"weakest read traded inverse {config.fallback_after_minutes} minutes after the open when main found nothing",
-            "MAIN holds a broker CORE GTC +30% take-profit and 10% stop-loss on every filled chunk; FALLBACK has no stop "
-            "and no target; anything still open exits at MARKET in the closing minute (15:59 ET); no peak exit, "
+            "MAIN holds a broker CORE GTC +30% take-profit and 10% stop-loss on every filled chunk; FALLBACK holds +3% "
+            "and 2% protection; anything still open exits at MARKET in the closing minute (15:59 ET); no peak exit, "
             "no overnight carry; market execution is CORE-only"
             if config.timed_trailing_mode else
             "BOTH tiers have a broker-held CORE 10% stop and no profit target; peak or closing-minute LIMIT exit")
@@ -389,10 +391,10 @@ def run_bot(
     if config.daily_peak_mode:
         daily = performance_store.data["daily_reviews"]
         logger.info("[fallback_policy] enabled=%s inverse=%s starts=%sm after the open; %s; "
-                    "floors volume>=%s spread cap=%s (persistent tightening %s/4 only breaks exact ties, never vetoes); shorts_enabled=%s main_checks_per_poll=%s; "
+                    "competition volume>=%s spread cap=%s (persistent cost weighting %s/4, mandatory needs positive volume); shorts_enabled=%s main_checks_per_poll=%s; "
                     "scan_until=eligible_pick_or_cutoff; market_only=%s; pages_per_poll=%s; stop_chunks=distinct",
                     loop.config.allow_fallback, loop.config.paradox_fallback, loop.config.fallback_after_minutes,
-                    "no stop and no target; closing-minute market exit" if config.timed_trailing_mode else
+                    "3% target and 2% stop; closing-minute market exit" if config.timed_trailing_mode else
                     "broker-held 10% stop, no target; peak exit or closing-minute LIMIT exit",
                     FALLBACK_MIN_VOLUME,
                     f"{loop.config.fallback_max_spread_percent:g}%" if loop.config.spread_cap_enabled else "disabled",
@@ -410,7 +412,7 @@ def run_bot(
             logger.info("[bracket_exit_ready] %s; main: CORE GTC +30%% take-profit limit and 10%% stop-loss per filled "
                         "chunk, priced from that chunk's fill and never repriced; the first leg to execute cancels the "
                         "others and flattens the rest at market; a refused pair degrades to a plain GTC stop-loss plus "
-                        "the software take-profit; fallback: no stop and no target; contingency MARKET exit in the "
+                        "the software take-profit; fallback: CORE GTC +3%% target and 2%% stop; contingency MARKET exit in the "
                         "closing minute (15:59 ET, earlier on half days); broker legs survive a bot outage; "
                         "a close missed by an outage exits at market at the next open",
                         BRACKET_RULES)
@@ -472,7 +474,7 @@ def run_bot(
     if config.timed_trailing_mode:
         from .selection_policy import SELECTION_POLICY_RULES
         logger.info("[joint_research_ready] rules=%s; selection=%s confirmation=%s; "
-                    "27 signal/execution combinations; all three logger targets=4/5; "
+                    "27 signal/execution combinations; all four logger targets=4/5; positive fallback net expectancy; "
                     "observed inputs, holdout, stress and prospective shadow required; review history retained",
                     SELECTION_POLICY_RULES, loop.config.selection_profile, loop.config.confirmation_profile)
 
@@ -528,8 +530,15 @@ def run_bot(
             loop.run_once(summary)
             if shadow is not None:
                 try:
-                    shadow.tick(loop._now())
-                    shadow_worker.tick(loop._now())
+                    moment = loop._now().astimezone(EASTERN)
+                    shadow.tick(moment)
+                    if performance_store and hasattr(shadow, "after_entry"):
+                        ledger = performance_store.data
+                        recent = [*ledger["active"].values(), *ledger["trades"][-1:]]
+                        if any(datetime.fromisoformat(t["opened_at"]).astimezone(EASTERN).date() == moment.date()
+                               for t in recent):
+                            shadow.after_entry(moment, loop.config)
+                    shadow_worker.tick(moment)
                 except Exception as error:
                     logger.warning("[shadow_gap] recorder unavailable (%s)", type(error).__name__)
             if (config.timed_trailing_mode and loop.recorder is not None and isinstance(broker, WebullSandboxBroker)

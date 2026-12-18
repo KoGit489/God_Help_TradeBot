@@ -13,6 +13,7 @@ from typing import Iterable
 from .backtest import ExecutionStress
 from .config import BotConfig, regular_session_strategy
 from .execution_evidence import fresh, observed_borrow, observed_quote, source_time
+from .exits import FALLBACK_STOP, FALLBACK_TARGET, MAX_QUOTE_AGE_SECONDS
 from .monitor import MonitorLoop
 from .paper import WEBULL_DEPTH_BASIS
 from .schedule import EASTERN, OPENING_WINDOW, get_trading_session
@@ -23,6 +24,7 @@ CONFIG = regular_session_strategy(BotConfig())
 STRESS = ExecutionStress()
 SLIP = Decimal(str(STRESS.slippage_bps)) / 10000
 FEE = Decimal(str(STRESS.fee_per_share))
+FALLBACK_EXITS = ("bracket", "breakeven", "trailing", "stalled", "close_only")
 
 
 def _number(value):
@@ -36,10 +38,16 @@ def _number(value):
 class Path:
     """One simulated share. A stop latches until there is a book to cross."""
 
-    def __init__(self, candidate: dict, source: str):
+    def __init__(self, candidate: dict, source: str, *, fallback_exit: str | None = None):
         self.start = source_time(candidate["time"]).astimezone(EASTERN)
         self.session = get_trading_session(self.start.date())
-        if not self.session or not self.session.market_open <= self.start < self.session.market_open + OPENING_WINDOW:
+        if fallback_exit is not None and fallback_exit not in FALLBACK_EXITS:
+            raise ValueError("unknown fallback comparison")
+        self.policy = fallback_exit
+        if not self.session or not self.session.market_open <= self.start < self.session.exit_time:
+            raise ValueError("invalid candidate time")
+        self.deadline = self.session.exit_time if self.policy else self.session.market_open + OPENING_WINDOW
+        if self.start >= self.deadline:
             raise ValueError("invalid candidate time")
         if candidate["side"] not in SIDES:
             raise ValueError("invalid candidate side")
@@ -50,7 +58,23 @@ class Path:
                         borrow="unknown" if self.short else "not_required", books=0, trades=0,
                         max_book_gap_seconds=0.0)
         self.entry = self.last_book = self.last_arrival = self.last_trade = None
-        self.locate = self.triggered = None
+        self.locate = self.triggered = self.amended = None
+
+    def _entry_over(self, now):
+        return now >= self.deadline or self.policy and not fresh(self.start, now, MAX_QUOTE_AGE_SECONDS)
+
+    def _tighten(self, now, exit_side, crossed):
+        """Research-only changes apply to subsequent observations, never the triggering book."""
+        if self.sign * (crossed - self.entry) < self.entry * FALLBACK_TARGET / 2:
+            return
+        if self.policy == "breakeven":
+            raw = (self.entry + self.sign * 2 * FEE) / (1 - self.sign * SLIP)
+        else:
+            raw = exit_side * (1 - self.sign * FALLBACK_STOP)
+        stop = MonitorLoop._leg_price(raw, up=not self.short)
+        if self.sign * (stop - self.stop) > 0 and self.sign * (exit_side - stop) > 0:
+            self.stop, self.amended = stop, now
+            self.row.update(amended_stop=str(stop), amended_at=now.isoformat())
 
     def observe(self, event: dict) -> None:
         r = self.row
@@ -58,6 +82,11 @@ class Path:
             return
         now = source_time(event.get("time"))
         stamp = source_time(event.get("asof", event.get("time")))
+        if self.policy and event.get("type") == "borrow":
+            if (now and self.start <= now < self.deadline and self.short and not self.entry
+                    and observed_borrow(event, now) is not None):
+                self.locate = event
+            return
         if (not now or not stamp or not self.start <= stamp <= now < self.session.market_close
                 or not fresh(stamp, now, 30) or self.last_arrival and self.last_arrival > now
                 or any(event.get(k, False) is not False for k in ("synthetic", "inferred"))):
@@ -75,7 +104,8 @@ class Path:
                 return
             self.last_trade = stamp
             r["trades"] += 1
-            if (self.entry and not self.triggered and stamp > self.entered and now < self.session.exit_time
+            if (self.entry and not self.triggered and stamp > (self.amended or self.entered)
+                    and self.policy != "close_only" and now < self.session.exit_time
                     and self.sign * (price - self.stop) <= 0):
                 r["stop_pending"] = True
                 self.triggered = now
@@ -94,7 +124,7 @@ class Path:
         r["books"] += 1
         self.last_book = stamp
         if self.entry is None:
-            if now >= self.session.market_open + OPENING_WINDOW:
+            if self._entry_over(now):
                 return
             if not all(CONFIG.accepts_price(float(x)) for x in (q.bid, q.ask, q.last)):
                 return
@@ -103,14 +133,16 @@ class Path:
                 r["borrow"] = "confirmed" if locate else "denied" if locate is False else "unknown"
             self.entry = (q.bid if self.short else q.ask) * (1 + self.sign * SLIP)
             self.entered = self.previous = now
-            self.target = MonitorLoop._leg_price(self.entry * (1 + self.sign * Decimal(str(CONFIG.target_pct))),
-                                                 up=not self.short)
-            self.stop = MonitorLoop._leg_price(self.entry * (1 - self.sign * Decimal(str(CONFIG.stop_pct))),
-                                               up=not self.short)
-            r.update(entry=str(self.entry), entry_time=now.isoformat(), target=str(self.target), stop=str(self.stop),
+            if self.policy != "close_only":
+                target = FALLBACK_TARGET if self.policy else Decimal(str(CONFIG.target_pct))
+                stop = FALLBACK_STOP if self.policy else Decimal(str(CONFIG.stop_pct))
+                self.target = MonitorLoop._leg_price(self.entry * (1 + self.sign * target), up=not self.short)
+                self.stop = MonitorLoop._leg_price(self.entry * (1 - self.sign * stop), up=not self.short)
+                r.update(target=str(self.target), stop=str(self.stop))
+            r.update(entry=str(self.entry), entry_time=now.isoformat(),
                      entry_wait_seconds=(now-self.start).total_seconds())
             return
-        if stamp <= self.entered or self.triggered and stamp < self.triggered:
+        if stamp <= (self.amended or self.entered) or self.triggered and stamp < self.triggered:
             return
         r["max_book_gap_seconds"] = max(r["max_book_gap_seconds"], (now-self.previous).total_seconds())
         self.previous = now
@@ -121,11 +153,18 @@ class Path:
             reason = "stop"
         elif now >= self.session.exit_time:
             reason = "closing_minute"
+        elif self.policy == "close_only":
+            return
         elif self.sign * (trigger - self.stop) <= 0:
             reason = "stop"
         elif self.sign * (crossed - self.target) >= 0:
             reason, crossed = "target", self.target
+        elif (self.policy == "stalled" and now - self.entered >= timedelta(minutes=30)
+              and self.sign * (crossed - self.entry) <= 2 * FEE):
+            reason = "stalled"
         else:
+            if self.policy in ("trailing", "breakeven"):
+                self._tighten(now, exit_side, crossed)
             return
         net = self.sign * (crossed - self.entry) - 2 * FEE
         r.update(exit=reason, exit_price=str(crossed), exit_time=now.isoformat(),
@@ -138,7 +177,7 @@ class Path:
             r["status"] = "closed"
         elif self.entry:
             r["status"] = "unresolved" if done else "open"
-        elif asof >= self.session.market_open + OPENING_WINDOW:
+        elif self._entry_over(asof):
             r["status"] = "no_entry_book"
         else:
             r["status"] = "waiting"

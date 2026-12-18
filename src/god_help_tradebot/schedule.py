@@ -13,7 +13,7 @@ from .config import REGULAR_SCAN_LEAD_MINUTES
 EASTERN = ZoneInfo("America/New_York")
 OPENING_WINDOW = timedelta(minutes=3)
 REDUCED_WINDOW = timedelta(minutes=5)
-ENTRY_WINDOW_DESCRIPTION = "from 09:30 ET; cutoff 09:33, extended to 09:35 only after an entry share-limit rejection"
+ENTRY_WINDOW_DESCRIPTION = "from 09:30 ET; cutoff 09:33, extended to 09:35 only after an entry share-limit rejection; fallback from 09:45, mandatory from 11:00 until the closing minute"
 
 
 def equity_order_session(now: datetime) -> str:
@@ -92,6 +92,16 @@ def opening_entry(now: datetime, *, reduced: bool = False) -> bool:
     session = get_trading_session(local.date())
     duration = REDUCED_WINDOW if reduced else OPENING_WINDOW
     return session is not None and session.market_open <= local < session.market_open + duration
+
+
+def fallback_entry(now: datetime) -> bool:
+    local = now.astimezone(EASTERN)
+    session = get_trading_session(local.date())
+    return session is not None and session.market_open + timedelta(minutes=15) <= local < session.exit_time
+
+
+def entry_window_open(now: datetime, *, reduced: bool = False) -> bool:
+    return opening_entry(now, reduced=reduced) or fallback_entry(now)
 
 
 def opening_scan(now: datetime, lead_minutes: int) -> bool:

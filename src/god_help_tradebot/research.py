@@ -9,16 +9,15 @@ import tempfile
 import time
 from dataclasses import asdict, fields, replace
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
 
 from .backtest import ExecutionStress, _snapshot_from, load_timeline, merge_observations, research_strategy, run_research_backtest
 from .config import LAB_BOUNDS, LAB_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .execution_evidence import ENTRY_CHAIN_SECONDS, entry_book_symbols, entry_report_known, observed_borrow, observed_quote
-from .logger_evidence import MAIN_SIDES, main_by_side
+from .logger_evidence import LOGGER_RULES, MAIN_SIDES, MODELED_FEE_PER_SHARE, main_by_side, net_pnl
 from .risk import MAX_SHARE_REDUCTIONS, OPENING_CHUNK_LIMIT
-from .schedule import EASTERN, ENTRY_WINDOW_DESCRIPTION, opening_entry, order_window_open
+from .schedule import EASTERN, ENTRY_WINDOW_DESCRIPTION, entry_window_open, order_window_open
 from .screen import reach_ready
 from .selection_policy import SELECTION_POLICY_RULES
 from .state import replace_state_file
@@ -34,7 +33,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "joint-selection-execution-v31"
+EXECUTION_RULES = "joint-selection-execution-v32"
 MIN_MAIN_TRADES = 5  # one complete main logger batch per evaluation period
 MIN_SIDE_PERIODS = 2  # across the three walk-forward periods, holdout and prospective shadow
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
@@ -52,11 +51,17 @@ STRESS_SCENARIOS = (
     ExecutionStress(share_limit=99_999, capital_multiplier=10),
     ExecutionStress(entry_spread_multiplier=3, entry_partial_fraction=0.25, slippage_bps=10),
 )
-POLICY = {"version": 6, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
+POLICY = {"version": 7, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
           "minimum_trades": MINIMUMS, "requires_positive_net_pnl": True, "no_worse_drawdown": True,
           "execution_only": False, "requires_flat_promotion": True,
           "signal_bounds": {key: list(value) for key, value in SIGNAL_BOUNDS.items()},
-          "signal_rules": SELECTION_POLICY_RULES, "logger_target": {"wins": 4, "batch": 5, "all_three": True},
+          "signal_rules": SELECTION_POLICY_RULES, "logger_target": {
+              "rules": LOGGER_RULES, "wins": 4, "batch": 5, "all_four": True,
+              "main_entry_adaptation": {"distinct_main_sessions": 5, "min_net_wins": 4},
+              "fallback": {"net_wins": True, "positive_expectancy": True, "min_out_of_sample": 5,
+                           "min_periods": MIN_SIDE_PERIODS, "probation_trades": 5,
+                           "no_rate_or_expectancy_regression": True, "check_side_from_samples": 5,
+                           "modeled_fee_per_share": str(MODELED_FEE_PER_SHARE)}},
           "bracket": {"min_main_trades": MIN_MAIN_TRADES, "no_target_rate_regression": True,
                       "out_of_sample_per_side": {"min_main_trades": MIN_MAIN_TRADES, "min_periods": MIN_SIDE_PERIODS,
                                                  "positive_net": True, "realized_30pct": True,
@@ -140,11 +145,16 @@ def compatible_parameters(config: BotConfig, parameters: Any) -> bool:
 
 
 def entry_policy(config: BotConfig) -> dict[str, Any]:
+    from .exits import FALLBACK_STOP, FALLBACK_TARGET
+    from .fallback import FALLBACK_RULES
     from .screen import REACH_MIN_PREMARKET_RANGE, REACH_MIN_PRIOR_RANGE
     from .selection_signals import REACH_RULES
     from .topmovers import MOVER_RANK_RULES
     return {"strategy_epoch": STRATEGY_EPOCH, "min_price": config.min_symbol_price, "max_price": config.max_symbol_price,
             "entry_window": ENTRY_WINDOW_DESCRIPTION if config.timed_trailing_mode else "regular",
+            "fallback": {"rules": FALLBACK_RULES, "stop": float(FALLBACK_STOP), "target": float(FALLBACK_TARGET),
+                         "starts_et": "09:45", "relax_et": "10:30", "mandatory_et": "11:00"}
+            if config.timed_trailing_mode else None,
             "initial_chunk_limit": OPENING_CHUNK_LIMIT if config.timed_trailing_mode else None,
             "share_limit_reductions": MAX_SHARE_REDUCTIONS if config.timed_trailing_mode else 0,
             "main_reach_gate": {"rules": REACH_RULES, "min_prior_session_range": REACH_MIN_PRIOR_RANGE,
@@ -166,7 +176,10 @@ def fixed_fingerprint(config: BotConfig) -> str:
     fixed["selection_rules"] = SELECTION_RULES
     if config.timed_trailing_mode:
         from .exits import BRACKET_RULES
+        from .fallback import FALLBACK_RULES
         from .topmovers import MOVER_RANK_RULES
+        fixed["logger_rules"] = LOGGER_RULES
+        fixed["fallback_rules"] = FALLBACK_RULES
         fixed["bracket_rules"] = BRACKET_RULES
         fixed["reach_rules"] = REACH_RULES
         from .screen import REACH_MIN_PREMARKET_RANGE, REACH_MIN_PRIOR_RANGE
@@ -292,7 +305,7 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
     unmatched_quotes = missing_borrow = 0
     for step in steps:
         when = datetime.fromisoformat(step["time"]).astimezone(EASTERN)
-        entry_window = opening_entry(when) if config.timed_trailing_mode else order_window_open(when)
+        entry_window = entry_window_open(when) if config.timed_trailing_mode else order_window_open(when)
         roster = {s["symbol"] for s in step["snapshots"]}
         candidates = (entry_book_symbols(step["snapshots"], step["quotes"], when, config)
                       if config.timed_trailing_mode else roster)
@@ -383,7 +396,7 @@ def audit_dataset(directory: Path, now: datetime, config: BotConfig, *, webull: 
 
 
 def _verified_sides(result: dict[str, Any]) -> bool:
-    """Reconcile each main outcome to a single same-session trade and rebuild the directional totals."""
+    """Reconcile both tiers to a single same-session trade and rebuild the main directional totals."""
     try:
         rows = result["logger_evidence"]["rows"]
         days = [row["day"] for row in rows]
@@ -392,16 +405,16 @@ def _verified_sides(result: dict[str, Any]) -> bool:
             return False
         for row in rows:
             day = result["by_day"][row["day"]]
-            if day["trades"] != 1:
+            if (day["trades"] != 1 or type(row["net_pnl"]) not in (int, float)
+                    or not math.isfinite(row["net_pnl"]) or row["net_pnl"] != day["net_pnl"]):
                 return False
             if row["main"] and (row["direction"] not in MAIN_SIDES
                     or any(type(row[key]) is not bool for key in ("target", "realized_target", "stopped"))
-                    or (row["target"] and row["stopped"]) or (row["realized_target"] and not row["win"])
-                    or type(row["net_pnl"]) not in (int, float) or not math.isfinite(row["net_pnl"])
-                    or row["net_pnl"] != day["net_pnl"]):
+                    or (row["target"] and row["stopped"]) or (row["realized_target"] and not row["win"])):
                 return False
         sides = main_by_side(rows)
         return (sides == result["main_by_side"]
+                and result.get("fallback_trades", 0) == sum(not row["main"] for row in rows)
                 and sum(group["trades"] for group in sides.values()) == result["main_trades"]
                 and all(sum(group[key] for group in sides.values()) == result[key]
                         for key in ("target_exits", "realized_targets", "stop_exits")))
@@ -1134,11 +1147,11 @@ class ExecutionController:
                 equity = peak = 1.0
                 drawdown = 0.0
                 net = 0.0
-                # If five main picks take longer than eight trades, keep evaluating every intervening loss.
+                # If either tier needs more time, every intervening loss still counts.
                 observed = trades if "selection_profile" in active["parameters"] else (
                     trades[:size] if active.get("probation") else trades[-size:])
                 for trade in observed:
-                    pnl = float(trade["realized_pnl_usd"]) - 0.005 * (trade["entry_quantity"] + trade["exit_quantity"])
+                    pnl = float(net_pnl(trade))
                     net += pnl
                     equity *= 1 + pnl / float(trade["entry_notional"])
                     peak = max(peak, equity)
@@ -1146,14 +1159,21 @@ class ExecutionController:
                 logger_failed = False
                 logger_pending = False
                 if "selection_profile" in active["parameters"]:
-                    from .logger_evidence import live_logger_evidence, logger_targets
+                    from .logger_evidence import (fallback_passed, live_logger_evidence, logger_targets,
+                                                   realized_target, valid_evidence)
                     evidence = live_logger_evidence(trades, (ledger.data.get("top_movers") or {}).get("results", {}))
-                    logger_pending = (evidence["missing_boards"] > 0
-                                      or evidence["metrics"]["list"]["samples"] < MIN_MAIN_TRADES)
-                    realized_target = any(not trade.get("fallback")
-                                          and Decimal(trade["realized_pnl_usd"]) >= Decimal(trade["entry_notional"]) * Decimal("0.30")
-                                          for trade in trades)
-                    logger_failed = not logger_pending and (not logger_targets(evidence) or not realized_target)
+                    metrics = evidence["metrics"]
+                    fallback = metrics["fallback"]
+                    main_pending = evidence["missing_boards"] > 0 or metrics["list"]["samples"] < MIN_MAIN_TRADES
+                    logger_pending = main_pending or fallback["samples"] < 5
+                    realized_main = any(not trade.get("fallback") and trade.get("exit_notional") is not None
+                                        and realized_target(trade) for trade in trades)
+                    # A failed completed batch is final even if the other tier is still collecting evidence.
+                    logger_failed = (not valid_evidence(evidence)
+                                     or any(hits < 4 for hits in metrics["win_rate"]["batch_hits"])
+                                     or (fallback["samples"] >= 5 and not fallback_passed(fallback))
+                                     or (not main_pending and (not logger_targets(evidence, pool_fallback=True)
+                                                               or not realized_main)))
                     # Lack of usable outcomes cannot leave a selection experiment on probation indefinitely.
                     logger_failed = logger_failed or (logger_pending and len(trades) >= 30)
                 if net < 0 or drawdown > active["baseline_drawdown"] or logger_failed:
@@ -1299,13 +1319,14 @@ def main() -> None:
                     "recorded": {**{key: recorded.get(key) for key in (
                         "completed_days", "eligible_days", "required_eligible_days", "verified_days", "baseline_trades",
                         "trades_per_day", "pending_compaction", "directions", "unverifiable_window", "entry_evidence",
-                        "baseline_main_trades", "baseline_main_by_side", "reach_evidence")},
+                        "baseline_main_trades", "baseline_main_by_side", "baseline_fallback", "reach_evidence")},
                                  "unverifiable_days": len(recorded.get("unverifiable_days") or {})} if recorded else None,
                     "history_bundle": report.get("history_bundle"),
                     "feature_export": audit.get("feature_export"), "audit_reasons": audit.get("reasons"),
                     "trading_days": audit.get("trading_days", recorded.get("completed_days")),
                     "training_search": report.get("training_search"),
                     "directional_evidence": report.get("directional_evidence"),
+                    "fallback_evidence": report.get("fallback_evidence"),
                     "shadow_reason": report.get("shadow", {}).get("reason"), "companion_errors": companion_errors,
                 }, allow_nan=False))
             else:

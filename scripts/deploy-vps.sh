@@ -98,7 +98,7 @@ if [[ -d research/reports && ! -L research/reports ]]; then cp -a research/repor
 if [[ $archive_logs == 1 ]]; then
   mkdir "$release/logs"
   for log in bot.log win_rate.log peak_study.log top_mover.log top3_mover.log strategy_lab.log \
-      trade_accuracy.log main_peak.log fallback_peak.log; do
+      fallback.log trade_accuracy.log main_peak.log fallback_peak.log; do
     for file in "$log" "$log.1" "$log.2" "$log.3"; do
       if [[ -f $file && ! -L $file ]]; then mv -- "$file" "$release/logs/"; fi
     done
@@ -122,19 +122,20 @@ for attempt in {1..30}; do
   [[ $(systemctl show tradebot --no-pager -p InvocationID --value) == "$invocation" ]]
   logs=$(journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation" |
     sed -nE '/\[(account_ready|account_buying_power|regular_session_mode|fallback_policy|daily_reviews_ready|bracket_exit_ready|reach_gate_policy|trade_review_ready|selection_signal_policy|entry_universe|entry_chunk_policy|joint_research_ready)\]/p')
-  if [[ $logs == *"[account_ready]"* && $logs == *"[fallback_policy] enabled=True inverse=True starts=0m"* &&
-        $logs == *"no stop and no target; closing-minute market exit"* &&
+  if [[ $logs == *"[account_ready]"* && $logs == *"[fallback_policy] enabled=True inverse=False starts=15m"* &&
+        $logs == *"3% target and 2% stop; closing-minute market exit"* &&
         $logs == *"scan_until=eligible_pick_or_cutoff; market_only=True; pages_per_poll=3; stop_chunks=distinct"* &&
         $logs == *"scan starts 30 minutes before the open; CORE MARKET entries from 09:30 ET; cutoff 09:33, extended to 09:35 only after an entry share-limit rejection"* &&
         $logs == *"[entry_chunk_policy] initial_cap=199999; definite share-limit reductions=6;"* &&
         $logs == *"main = highest ranked confirmed LONG or SHORT with 30% range evidence (prior-session median range >= 25% and premarket range >= 30%)"* &&
-        $logs == *"fallback = absolute weakest read (bullish or bearish) traded inverse 0 minutes after the open"* &&
-        $logs == *"MAIN holds a broker CORE GTC +30% take-profit and 10% stop-loss on every filled chunk; FALLBACK has no stop and no target"* &&
+        $logs == *"fallback = two-sided reversal, continuation or breakout with mandatory participation from 11:00 ET"* &&
+        $logs == *"MAIN holds a broker CORE GTC +30% take-profit and 10% stop-loss on every filled chunk; FALLBACK holds +3% and 2% protection"* &&
         $logs == *"anything still open exits at MARKET in the closing minute (15:59 ET); no peak exit, no overnight carry"* &&
-        $logs == *"[daily_reviews_ready] strategy=bracket-directional-v2"* && $logs == *"paused=False"* &&
+        $logs == *"[daily_reviews_ready] strategy=dual-session-v3"* && $logs == *"paused=False"* &&
+        $logs == *"all four logger targets=4/5; positive fallback net expectancy"* &&
         $logs == *"[joint_research_ready] rules=joint-signal-blends-v2"* &&
         $logs == *'[entry_universe] $1-$20 inclusive; spread cap=disabled (both tiers)'* &&
-        $logs == *"[bracket_exit_ready] broker-bracket-30-target-10-stop-weakest-fallback-v1; main: CORE GTC +30% take-profit limit and 10% stop-loss per filled chunk"* &&
+        $logs == *"[bracket_exit_ready] dual-bracket-30-10-3-2-v2; main: CORE GTC +30% take-profit limit and 10% stop-loss per filled chunk"* &&
         $logs == *"[reach_gate_policy] rules=prior-rth-median-range-premarket-range-v1; main needs prior-session median range >= 25% and premarket range >= 30%"* &&
         $logs == *"[selection_signal_policy] rules=matched-m5-volume-market-strength-v1"* ]] &&
       grep -Eq 'startup buying power \$[0-9,.]*[1-9][0-9,.]* ' <<<"$logs"; then

@@ -1,17 +1,21 @@
-"""Fixed regular-hours exit policy shared by the monitor and research.
+"""Fixed per-fill broker brackets and end-of-session liquidation for both tiers."""
 
-Main picks: one broker-held bracket per filled chunk, a +30% take-profit and a 10% stop-loss, both
-priced from that chunk's own fills and never repriced. The first leg to execute ends the trade: the
-remaining legs are cancelled and any remainder is sold at market. Fallback picks carry no stop and no
-target. Anything still open is sold at market in the closing minute.
-"""
-
+from decimal import Decimal
 from datetime import datetime, timedelta
 
 from .schedule import EASTERN, get_trading_session
 
-BRACKET_RULES = "broker-bracket-30-target-10-stop-weakest-fallback-v1"
+BRACKET_RULES = "dual-bracket-30-10-3-2-v2"
+FALLBACK_STOP = Decimal("0.02")
+FALLBACK_TARGET = Decimal("0.03")
 MAX_QUOTE_AGE_SECONDS = 30
+
+
+def exit_fractions(config, fallback: bool = False) -> tuple[Decimal, Decimal]:
+    """Return stop and target fractions shared by placement, recovery and replay."""
+    if config.timed_trailing_mode and fallback:
+        return FALLBACK_STOP, FALLBACK_TARGET
+    return Decimal(str(config.stop_pct)), Decimal(str(config.target_pct))
 
 
 def core_seconds_between(start: datetime, end: datetime) -> float:

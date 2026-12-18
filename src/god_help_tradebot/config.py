@@ -6,10 +6,10 @@ from .peak import THRESHOLD_BOUNDS
 
 # Ledger epoch for the regular-session main + fallback strategy. A ledger carrying any other
 # label is archived and its win-rate reviews restarted once, so those loggers start from a clean slate.
-STRATEGY_EPOCH = "bracket-directional-v2"
+STRATEGY_EPOCH = "dual-session-v3"
 # Labels still found on recorded trades; Top Mover grading treats them like the current epoch.
 EARLIER_EPOCHS = ("regular-v1", "regular-close-v2", "regular-peak-v3", "regular-trailing-v1", "regular-band-trailing-v2",
-                  "regular-band-trailing-v3", "bracket-target-weakest-v1")
+                  "regular-band-trailing-v3", "bracket-target-weakest-v1", "bracket-directional-v2")
 REGULAR_SCAN_LEAD_MINUTES = 30
 BAND_MIN_PRICE = 1.0
 BAND_MAX_PRICE = 20.0
@@ -203,20 +203,15 @@ class BotConfig:
 def regular_session_strategy(config: BotConfig) -> BotConfig:
     """Pin the regular-session contract, even when upgrading an older VPS configuration.
 
-    Main and inverse fallback require affordable $1-$20 entries without a hard spread cap. Entries
-    are CORE market orders for the first three minutes, five after entry size rejection. A long or short main pick
-    must first show the range to reach +30% (`screen.reach_ready`); each of its filled chunks gets a
-    broker-held bracket, a +30% take-profit and a 10% stop-loss priced from that chunk's fills. The
-    first leg to execute ends the trade. The fallback trades the day's absolute weakest read the
-    opposite way with no stop and no target. Anything still open is sold or covered at market in
-    the session's closing minute (15:59, or the minute before an early close); there is no peak
-    exit, no trailing stop and no overnight carry.
+    Opening picks require measured range for a +30% move. After 15 minutes the
+    fallback competes on smaller long and short moves. Both use the full available
+    budget, native brackets per priced chunk and a closing-minute liquidation.
     """
     return replace(config, daily_peak_mode=True, timed_trailing_mode=True,
-                   scan_lead_minutes=REGULAR_SCAN_LEAD_MINUTES, fallback_after_minutes=0, account_price_priority=False,
+                   scan_lead_minutes=REGULAR_SCAN_LEAD_MINUTES, fallback_after_minutes=15, account_price_priority=False,
                    min_symbol_price=BAND_MIN_PRICE, max_symbol_price=BAND_MAX_PRICE,
                    max_spread_percent=5.0, fallback_max_spread_percent=5.0, spread_cap_enabled=False,
-                   highest_score_priority=True, full_account_allocation=True,
-                   allow_shorts=True, allow_fallback=True, paradox_fallback=True, stop_pct=0.10, target_pct=0.30,
+                   highest_score_priority=True, full_account_allocation=True, position_pct_of_account=1.0,
+                   allow_shorts=True, allow_fallback=True, paradox_fallback=False, stop_pct=0.10, target_pct=0.30,
                    native_stop_orders=True,
                    trade_review_enabled=True, research_enabled=True, max_trades_per_day=1)

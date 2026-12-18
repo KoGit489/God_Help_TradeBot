@@ -148,15 +148,15 @@ def test_regular_tiers_choose_by_read_then_affordability_and_refresh_balance(tmp
     config = regular_session_strategy(BotConfig(min_symbol_price=2, max_symbol_price=5))
     broker = PaperBroker(1000)
     broker.get_buying_power = lambda: broker.cash
-    loop = MonitorLoop(broker, config, now_provider=_opening_minute,
+    loop = MonitorLoop(broker, config, now_provider=_open_now if fallback else _opening_minute,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "test"))
     monkeypatch.setattr(loop, "_passes_confirmation", lambda *args, **kwargs: True)
     price = 6
     snapshots = []
-    for symbol, scale, volume in (("BEST", 2, 0.5 if fallback else 8),
-                                  ("NEXT", 1, 0.75 if fallback else 5),
-                                  ("CHEAPER", 0.25, 1 if fallback else 3),
-                                  ("PRICIER", 2.5, 1.25 if fallback else 2.5),
+    for symbol, scale, volume in (("BEST", 2, 8),
+                                  ("NEXT", 1, 5),
+                                  ("CHEAPER", 0.25, 3),
+                                  ("PRICIER", 2.5, 0.50 if fallback else 2.5),
                                   ("PENNY", 0.1, 0.1 if fallback else 15),
                                   ("EXPENSIVE", 4, 0.1 if fallback else 15)):
         value = price * scale
@@ -171,7 +171,7 @@ def test_regular_tiers_choose_by_read_then_affordability_and_refresh_balance(tmp
         broker.cash = Decimal(str(power))
         selected, is_fallback = loop._select_candidate(snapshots, LoopSummary())
         assert (selected.candidate.snapshot.symbol, is_fallback) == (expected, fallback)
-        assert selected.profile == (("fallback_loser" if bearish else "fallback") if fallback else ("loser" if bearish else "momentum"))
+        assert selected.profile == (("fallback_participation_short" if bearish else "fallback_participation_long") if fallback else ("loser" if bearish else "momentum"))
     for power in (Decimal("0"), Decimal("NaN"), None):
         broker.get_buying_power = lambda: power
         summary = LoopSummary()
@@ -188,11 +188,11 @@ def test_regular_tiers_skip_a_pick_whose_live_quote_became_unaffordable(tmp_path
 
     broker = PaperBroker(10)
     broker.get_buying_power = lambda: broker.cash
-    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_opening_minute,
+    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_open_now if fallback else _opening_minute,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "test"))
     monkeypatch.setattr(loop, "_passes_confirmation", lambda *args, **kwargs: True)
     snapshots = [
-        replace(_snapshot("BEST", 9, 6, 0.5 if fallback else 8, 8.4, 9), bid=9, ask=9),
+        replace(_snapshot("BEST", 9, 6, 8, 8.4, 9), bid=9, ask=9),
         replace(_snapshot("NEXT", 8, 6, 1 if fallback else 4, 7.5, 8), bid=8, ask=8),
     ]
     if not fallback:
@@ -216,7 +216,7 @@ def test_regular_entry_refreshes_funds_again_at_submission(tmp_path, monkeypatch
     quote = Quote("PICK", Decimal("10"), Decimal("10"), Decimal("10"))
     broker.last_quotes["PICK"] = quote
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "test")
-    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_opening_minute,
+    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_open_now if fallback else _opening_minute,
                        performance_store=ledger)
     monkeypatch.setattr(loop, "_passes_confirmation", lambda *args, **kwargs: True)
     snapshot = replace(_snapshot("PICK", 10, -6 if bearish else 6, 1 if fallback else 5,
@@ -226,7 +226,7 @@ def test_regular_entry_refreshes_funds_again_at_submission(tmp_path, monkeypatch
     assert chosen is not None and chosen[1] is fallback
     loop._enter(chosen, summary)
     (order,) = summary.entries
-    expected_short = fallback != bearish
+    expected_short = bearish
     assert (order.side, order.quantity, order.order_type) == (
         OrderSide.SHORT if expected_short else OrderSide.BUY, 1, OrderType.MARKET)
     assert ledger.data["orders"][ledger.key(order)].get("fallback", False) == fallback
@@ -258,11 +258,15 @@ def test_both_main_directions_require_the_same_reach_evidence(tmp_path, monkeypa
     read = replace(_snapshot("PICK", 6, -6 if bearish else 6, 8, 6 if bearish else 5.64, 6.36 if bearish else 6),
                    bid=6, ask=6)
     summary = LoopSummary()
-    chosen, is_fallback = loop._select_candidate([read if reach is None else _reach_ready(read, **reach)], summary)
+    result = loop._select_candidate([read if reach is None else _reach_ready(read, **reach)], summary)
     gate, = (event.detail for event in summary.events if event.kind == "reach_gate")
     assert gate.startswith(f"{int(reach == {})} of 1 candidates pass the 30% range screen (measured {int(reach is not None)};")
     assert gate.endswith(f"{int(main)} main contenders")
-    assert (is_fallback, chosen.profile) == ((False, "loser" if bearish else "momentum") if main else (True, "fallback_loser" if bearish else "fallback"))
+    if main:
+        chosen, is_fallback = result
+        assert (is_fallback, chosen.profile) == (False, "loser" if bearish else "momentum")
+    else:
+        assert result is None  # the observation window cannot invert a failed opening read
 
 
 @pytest.mark.parametrize("fallback, bearish", TIMED_TIERS)
@@ -274,7 +278,7 @@ def test_only_rejected_entry_gets_extra_time_and_restart_keeps_remaining_budget(
     from god_help_tradebot.runner import _poll_interval
     from god_help_tradebot.state import EquityPerformanceStore
 
-    now = _opening_minute().replace(minute=32, second=59)
+    now = (_open_now() if fallback else _opening_minute()).replace(minute=32, second=59)
     config = regular_session_strategy(BotConfig())
     broker = PaperBroker(410020)
     broker.get_buying_power = lambda: Decimal("410020")  # delayed balance, even after fills
@@ -304,7 +308,7 @@ def test_only_rejected_entry_gets_extra_time_and_restart_keeps_remaining_budget(
     assert chosen is not None and chosen[1] is fallback
     loop._enter(chosen, summary)
     first, = summary.entries
-    assert first.side is (OrderSide.SHORT if bearish != fallback else OrderSide.BUY)
+    assert first.side is (OrderSide.SHORT if bearish else OrderSide.BUY)
     assert attempts == [199999, 99999]
 
     broker.restore_tracked_order = lambda client_id, record: first
@@ -312,18 +316,20 @@ def test_only_rejected_entry_gets_extra_time_and_restart_keeps_remaining_budget(
     loop = MonitorLoop(broker, config, now_provider=lambda: now, allow_entries=True, performance_store=ledger)
     assert _poll_interval(loop, config, 30) == 2.5
     assert not loop.run_once().entries and first.status is OrderStatus.OPEN
-    # A main chunk steps one share below each working bracket leg size; the leg-free fallback does not need to.
-    for second, expected in ((50, 99999 if fallback else 99998), (59, 5012 if fallback else 5013)):
+    # Both tiers step below each working bracket leg size.
+    for second, expected in ((50, 99998), (59, 5013)):
         now = now.replace(minute=34, second=second)
         broker.process_quote(replace(quote, asof=now))
         follow, = loop.run_once().entries
         assert follow.quantity == expected and follow.side == first.side
         assert ledger.data["allocation"]["fallback"] is fallback
     assert _poll_interval(loop, config, 30) == 1
-    now = now.replace(minute=35, second=0)
+    now = now.replace(hour=15, minute=59, second=0) if fallback else now.replace(minute=35, second=0)
     assert not loop.run_once().entries and follow.status is OrderStatus.CANCELED
     assert ledger.data["allocation"] is None
     assert sum(stop.quantity for stop in loop._protection_orders("PICK")) == (0 if fallback else 2 * 199997)
+    if fallback:
+        assert loop.exit_plans["PICK"].liquidation_requested
 
 
 @pytest.mark.parametrize("bearish", [False, True])
@@ -610,15 +616,15 @@ def test_full_allocation_tries_next_eligible_fallback_or_stands_down(tmp_path, p
     ledger = EquityPerformanceStore(tmp_path / "ledger.json", "sandbox")
     loop = MonitorLoop(
         broker, regular_session_strategy(BotConfig()), performance_store=ledger,
-        snapshot_provider=_two_bullish_survivors, now_provider=_opening_minute, allow_entries=True,
+        snapshot_provider=_two_bullish_survivors, now_provider=_open_now, allow_entries=True,
     )
     summary = loop.run_once()
     if permitted is None:
         assert not summary.entries
-        assert any(e.kind == "fallback_no_pick" for e in summary.events)
+        assert any(e.kind == "quote_rejected" for e in summary.events)
     else:
         order, = summary.entries
-        assert (order.symbol, order.side, order.order_type) == (permitted, OrderSide.SHORT, OrderType.MARKET)
+        assert (order.symbol, order.side, order.order_type) == (permitted, OrderSide.BUY, OrderType.MARKET)
         assert ledger.data["orders"][ledger.key(order)]["fallback"] is True
 
 
@@ -658,7 +664,7 @@ def _tied_bullish_survivors() -> list[MarketSnapshot]:
 ])
 def test_loose_fallback_uses_the_tape_only_as_a_tiebreak(tmp_path, monkeypatch, rows, trends, expected):
     import god_help_tradebot.patterns as patterns
-    from god_help_tradebot.config import regular_session_strategy
+    from peak_scenarios import legacy_peak_config as regular_session_strategy
     from god_help_tradebot.monitor import LoopSummary
     from god_help_tradebot.state import EquityPerformanceStore
 
@@ -679,7 +685,7 @@ def test_loose_fallback_uses_the_tape_only_as_a_tiebreak(tmp_path, monkeypatch, 
 
 def test_fallback_keeps_searching_after_a_page_of_missing_quotes(tmp_path):
     from dataclasses import replace
-    from god_help_tradebot.config import regular_session_strategy
+    from peak_scenarios import legacy_peak_config as regular_session_strategy
     from god_help_tradebot.monitor import FALLBACK_EXAMINE_LIMIT, LoopSummary
     from god_help_tradebot.state import EquityPerformanceStore
 
@@ -695,7 +701,7 @@ def test_fallback_keeps_searching_after_a_page_of_missing_quotes(tmp_path):
 
 
 def _tightened_fallback_loop(tmp_path, monkeypatch, level, quotes, rows=_two_bullish_survivors):
-    from god_help_tradebot.config import regular_session_strategy
+    from peak_scenarios import legacy_peak_config as regular_session_strategy
     from god_help_tradebot.state import EquityPerformanceStore
 
     monkeypatch.setattr(EquityPerformanceStore, "fallback_tightening_level", property(lambda self: level))
@@ -721,7 +727,7 @@ def test_learned_fallback_tightening_only_breaks_ties_between_equally_weak_reads
                                      "TIE1": ("3.92", "4.08"), "TIE2": ("3.99", "4.01")}, rows)
     summary = loop.run_once()
     order, = summary.entries
-    assert (order.symbol, order.side, order.order_type) == (expected, OrderSide.SHORT, OrderType.MARKET)
+    assert (order.symbol, order.side, order.order_type) == (expected, OrderSide.SHORT, OrderType.LIMIT)
     assert not any(e.kind == "protective_bracket_submitted" for e in summary.events)
 
 
@@ -746,7 +752,7 @@ def test_fallback_examines_several_pages_in_one_poll_for_an_early_entry(tmp_path
     broker.get_buying_power = lambda: broker.cash
     last = rows[-1].symbol
     broker.last_quotes[last] = Quote(last, *map(Decimal, ("3.99", "4.01", "4")))
-    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_opening_minute, allow_entries=True,
+    loop = MonitorLoop(broker, regular_session_strategy(BotConfig()), now_provider=_open_now, allow_entries=True,
                        performance_store=EquityPerformanceStore(tmp_path / "ledger.json", "sandbox"),
                        snapshot_provider=lambda: rows)
     order, = loop.run_once().entries
@@ -783,6 +789,9 @@ def test_weakest_across_both_directions_survives_roster_change(tmp_path, monkeyp
     assert loop._loose_fallback(old, LoopSummary()) is None
     assert loop._fallback_quote_offset == FALLBACK_EXAMINE_LIMIT
     rows.extend(old)
-    summary = loop.run_once()
+    summary = LoopSummary()
+    chosen = loop._loose_fallback(rows, summary)
+    assert chosen and chosen[1]
+    loop._enter(chosen, summary)
     order, = summary.entries
     assert (order.symbol, order.side) == ("WEAK", expected)

@@ -48,7 +48,7 @@ from .peakstudies import STUDY_RULES, clean_peak_input, valid_bar
 from .risk import MAX_ORDER_QUANTITY
 from .screen import MarketSnapshot, ProfiledCandidate
 from .schedule import (EASTERN, OPENING_WINDOW, REDUCED_WINDOW, equity_order_session, extended_close, get_trading_session,
-                       opening_entry, opening_scan, order_window_open, replay_calendar, trading_period_day)
+                       entry_window_open, fallback_entry, order_window_open, replay_calendar, scan_window_open, trading_period_day)
 from .state import EquityPerformanceStore
 
 
@@ -595,7 +595,7 @@ class ResearchBroker(_ReplayBroker):
             # A sparse tape must not fill a resting entry with a post-window quote.
             session = get_trading_session(self.now.date())
             assert session is not None
-            if self.opening_only:
+            if self.opening_only and not fallback_entry(self.now):
                 reduced = self.reduced_entry is not None and self.reduced_entry(symbol, side)
                 cutoff = session.market_open + (REDUCED_WINDOW if reduced else OPENING_WINDOW)
                 self.extended_entries += int(self.now >= session.market_open + OPENING_WINDOW)
@@ -1064,7 +1064,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         if archive is not None:
             from .logger_evidence import review_closed_days
             review_closed_days(ledger, archive, when)
-        if config.timed_trailing_mode and opening_scan(when, config.scan_lead_minutes):
+        if config.timed_trailing_mode and scan_window_open(when, config.scan_lead_minutes):
             missing += int(bool(step.get("invalid_entry_snapshots")))
         for symbol, raw in step.get("peak_inputs", {}).items():
             observed = clean_peak_input(raw, when.timestamp())
@@ -1144,8 +1144,6 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         if config.timed_trailing_mode:
             from .exits import MAX_QUOTE_AGE_SECONDS, core_seconds_between
             for symbol, trade in ledger.data["active"].items():
-                if trade.get("fallback") is True:
-                    continue  # no stop or target to trigger: only the closing exit needs a book
                 previous = broker.quote_times.get(symbol, datetime.fromisoformat(trade["opened_at"]))
                 if core_seconds_between(previous, when) > MAX_QUOTE_AGE_SECONDS:
                     exit_quote_gaps += 1
@@ -1155,11 +1153,12 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             Decimal(str(stress.night_spread_multiplier)) if night else Decimal("1"))
         campaign = loop.performance_store.data.get("allocation") if loop.performance_store else None
         reduced = bool(campaign and campaign.get("entry_reduced") is True)
-        entry_window = opening_entry(when, reduced=reduced) if config.timed_trailing_mode else order_window_open(when)
+        entry_window = entry_window_open(when, reduced=reduced) if config.timed_trailing_mode else order_window_open(when)
         if config.timed_trailing_mode and step.get("rejected_sizes") and not entry_window:
             # A grouped retry can straddle cutoff. Never backdate its final book or assume a prior rejection.
             entry_quote_gaps += 1
-        if entry_window:
+        if entry_window and (not config.timed_trailing_mode or step.get("snapshots")
+                             or step.get("allocation_check") or campaign):
             spread_multiplier *= Decimal(str(stress.entry_spread_multiplier))
         for raw in step.get("quotes", []):
             quote = observed_quote(raw, when)
@@ -1242,7 +1241,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                 elif event.kind == "share_limit_retry":
                     share_limit_retries += 1
                 elif (config.timed_trailing_mode and event.kind == "quote_rejected"
-                      and (opening_scan(when, config.scan_lead_minutes) or (loop.allocation_check and entry_window))
+                      and (scan_window_open(when, config.scan_lead_minutes) or (loop.allocation_check and entry_window))
                       and (loop.selection_checks or {}).get(event.symbol) != "no_book"):
                     entry_quote_gaps += 1
         for symbol, trade in ledger.data["active"].items():
