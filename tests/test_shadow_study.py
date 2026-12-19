@@ -49,6 +49,13 @@ def test_same_historical_pair_replays_two_sources_independently(tmp_path, monkey
     assert report["parallel_research"] == lab["parallel_research"] == first
     for key in ("alternative_coverage", "locked_validation", "paper_paths", "opportunity_attribution"):
         assert first[key]["promotion_eligible"] is False
+    trials = first["finalist_research"]
+    assert trials["status"] == "collecting" and trials["promotion_eligible"] is False
+    assert set(trials["forward"]) == set(trials["historical"]) == {"main", "fallback"}
+    assert not first["main_research"]["forward_discovery"]["promotion_eligible"]
+    assert "main_finalists" not in first["main_research"]
+    assert "finalists" not in first["fallback_research"]
+    assert "finalists" not in first["fallback_research"]["historical"]
     assert first["opportunity_attribution"]["by_side"]["long"]["covered"] == 0
     assert not first["paper_paths"]["sessions"]
     assert lab["inventory"]["eligible_days"] == report["recorded"]["eligible_days"] == 0

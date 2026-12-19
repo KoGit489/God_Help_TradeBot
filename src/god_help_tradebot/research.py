@@ -1332,6 +1332,7 @@ def main() -> None:
             if args.worker_summary:
                 print("[execution_research]", json.dumps({
                     "status": report["status"], "tier": report.get("tier"), "reason": report.get("reason"),
+                    "finalist_research": parallel.get("finalist_research", {}).get("status"),
                     "parallel_research": {key: parallel.get(key) for key in
                                           ("status", "historical_pairs", "tape_status", "promotion_eligible")},
                     "progress": report.get("progress"), "work": report.get("work"),

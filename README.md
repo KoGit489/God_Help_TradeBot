@@ -268,6 +268,18 @@ The sandbox strategy (`dual-session-v4`) seeks one paper trade every trading day
   trades never increase the number of eligible days or change any of the four loggers.
   See [the research guide](DEPLOY.md#parallel-paper-research) for sandbox
   monitoring, optional historical data access and offline replay.
+- **Finalist research.** Both reports now show `parallel_research.finalist_research`.
+  A keeps the recorded order. B through G compare remaining movement, stop
+  survival, target probability, persistence, a profitable closing exit and
+  head-to-head selection. Main and fallback use separate long and short histories.
+  The top-three hit count measures how often a target appeared anywhere on the
+  list. Compare each method's single pick on the same completed dates.
+  `main_research.opening_discovery` tracks broader searches and eight bearish
+  patterns. `main_research.forward_discovery` checks subsequent sampled quotes,
+  borrow and squeeze evidence. These studies run outside order selection.
+  Missing forecasts remain blank until earlier independent periods provide
+  evidence. The [research guide](DEPLOY.md#parallel-paper-research) explains
+  the locks and how to interpret the results.
 - **Additional diagnostic comparisons.** Both reports include the same `parallel_research`
   results. The main bar study freezes inputs at 09:25 ET and ranks known tickers
   separately from the retrospective archive. Matched relative volume uses fully

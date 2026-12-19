@@ -330,6 +330,66 @@ after 30 trades triggers rollback.
 Inspect `research/shadow/summary.json` and the corresponding `parallel_research`
 sections of both reports. All the following comparisons are diagnostic only.
 
+- `finalist_research` is shared by the execution report and the strategy lab.
+  Read `historical` separately from `forward`. The first uses five-minute
+  bars after a 20-session warmup. Last marks are gross proxies at 15:55 ET
+  or 12:55 ET on early closes. The second uses fresh single-share quote
+  paths, slippage, fees and evidence of short availability. Missing paths,
+  recorder interruptions and unknown borrow cannot count as successes.
+  Full-allocation feasibility remains a separate execution test.
+- Each tier has `joint`, `long` and `short` groups. Main also has a separate
+  `bearish` comparison. Post-entry fallback observations are reported separately
+  and never train the forecasts. Rosters may overlap. A keeps the original
+  order on a common clock, using the expanded ranking as the historical proxy.
+  The recorded shortlist can differ from an actual submission after broker
+  checks. Rank one, any target among three, and actual paper fills answer
+  different questions. An unavailable choice keeps its slot.
+- B estimates unused movement from earlier range, directional extension,
+  matched volume when available and remaining session time for fallback.
+  C measures stop survival from adverse movement and available liquidity
+  indicators. D estimates the chance of reaching the target before the stop.
+  E measures persistence. F estimates a profitable closing exit among all
+  target misses, including stops in the denominator. G compares every pair,
+  prioritizing target probability, survival, then closing potential. A missing
+  required feature or estimate causes abstention. Ties retain the original
+  order. No arm places an order or supplies promotion evidence.
+- Forecasts train separately by tier, direction and data source, using only
+  prior periods of the original directional roster. Incomplete directional
+  paths exclude that day's training group. Each qualifying date shares one vote
+  among its names. Each estimate needs 20 qualifying dates and at least five
+  distinct tickers. Two fixed bands split at a mean score of 0.5. A band needs
+  five dates and five tickers. Both checks cap each name at 20% of weight.
+  Band means shrink toward ten days of overall evidence, with one additional
+  count per possible event. Predicted returns use bracket bounds in training.
+  Comparisons retain the observed net loss even when it exceeds the stop.
+  `forecast_checks` compares predictions with measured outcomes by date.
+  `close_return` uses closing exits only. `target_fraction` counts positive
+  progress on misses, with zero credit for stops. `giveback` requires a
+  previously positive executable mark after costs, on a missed target.
+- Keep `research/shadow/finalists/` with the existing locks. A separate
+  checksummed plan binds the methods and evidence rules to future 20-session
+  calendars. The journal records models, predictions, duels and results.
+  Each duel is [first rank, second rank, winning rank]. A new definition starts
+  a separate series. The first series begins after installation. Replays
+  seal only after close plus 20 minutes. A late correction produces
+  `source_changed` and leaves the original intact. Treat `invalid` as
+  unusable evidence. Investigate the underlying recordings and preserve the
+  journal. Missing dates stay on the calendar. Results appear after each
+  complete block. The adjusted paired sign diagnostic counts 42 comparisons
+  and spends 1/(k × (k + 1)) of the family allowance in period k. Serial
+  dependence can still affect this diagnostic. `repeated_for_review` requires
+  two consecutive blocks with every date paired, diverse picks, an adjusted
+  tail of at most 0.05, improved positive mean net return, no extra stops
+  and no worse drawdown. It grants no automatic approval.
+- `main_research.opening_discovery` compares 1, 3, 5, 10, 20 and all
+  nominations against the broader known in-band universe. It tracks
+  failed breakouts, lower highs, VWAP rejection, support breaks, selling
+  acceleration, gap exhaustion, failed recovery and market-relative weakness.
+  `main_research.forward_discovery` freezes the first recorded poll in each
+  group, observes 15 seconds of market data, then requires a newer source
+  quote. It separates reach controls, failed bounces, weakening bids and
+  potential squeezes using dated interest. Sparse samples can leave these
+  patterns unknown. No extra market subscriptions are required.
 - `main_research.opening_comparison` ranks prior-sighting names with a 09:20 ET
   bar available at 09:25. The movement score combines range and volume intensity.
   The movement probability estimates a 30% touch in either direction, including a

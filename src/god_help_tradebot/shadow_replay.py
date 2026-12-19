@@ -109,10 +109,17 @@ def _events(path, symbols, session, asof, *, sidecar=False, delayed=False):
             break
         if sidecar and (row.get("source") != "webull_sandbox_stream" or row.get("delayed") is not delayed):
             continue
+        # Keep any parent-record quality flags available to the stricter
+        # finalist audit without changing the established replay's inputs.
+        flags = {}
+        if (any(row.get(k, False) is not False for k in ("synthetic", "inferred", "delayed"))
+                or row.get("delay_minutes", 0)
+                or "available_at" in row and not fresh(source_time(row["available_at"]), now, 86400)):
+            flags["unverified_record"] = True
         if not sidecar:
             for symbol, borrow in (row.get("borrow") or {}).items():
                 if symbol in symbols and isinstance(borrow, dict):
-                    yield {**borrow, "symbol": symbol, "time": now, "type": "borrow"}
+                    yield {**borrow, **flags, "symbol": symbol, "time": now, "type": "borrow"}
         for kind in ("trades", "quotes"):
             for item in row.get(kind, []):
                 if not isinstance(item, dict) or item.get("symbol") not in symbols:
@@ -122,7 +129,7 @@ def _events(path, symbols, session, asof, *, sidecar=False, delayed=False):
                     continue
                 if delayed and not timedelta(seconds=30) < now-stamp <= timedelta(minutes=20):
                     continue
-                yield {**item, "time": stamp if delayed else now, "type": kind[:-1]}
+                yield {**item, **flags, "time": stamp if delayed else now, "type": kind[:-1]}
 
 
 DELAYS = (5, 15, 30)
@@ -201,6 +208,7 @@ def delay_study(rows):
 
 @replay_calendar()
 def replay(data: Path, day: date, asof: datetime) -> dict:
+    from .forward_finalists import REPLAY_ERRORS, Review, invalid
     from .opportunity import decision_context
 
     session = get_trading_session(day)
@@ -213,9 +221,18 @@ def replay(data: Path, day: date, asof: datetime) -> dict:
     symbols = {r["symbol"] for r in candidates}
     result = dict(day=day.isoformat(), promotion_eligible=False, rows=[], delayed=[])
     result["decision_context"] = decision_context(_rows(path), session, asof)
+    # Run the delayed, forward-only contest once on closed sessions. Keep the
+    # ordinary first-book paths and all archived or delayed replays separate.
+    contest = None
     if symbols:
         events = merge(_events(path, symbols, session, asof),
                        _events(sidecar, symbols, session, asof, sidecar=True), key=lambda e: e["time"])
+        if asof >= session.market_close and sidecar.is_file():
+            try:
+                contest = Review(candidates, session, _rows(path), data / "fundamentals" / path.name)
+                events = contest.events(events)
+            except REPLAY_ERRORS:
+                result["decision_context"]["forward_finalists"] = invalid()
         result["rows"] = simulate_delays(candidates, events, asof)
         if late.is_file():
             # The delayed tape is only an alternative reconstruction. Never splice
@@ -226,6 +243,11 @@ def replay(data: Path, day: date, asof: datetime) -> dict:
     # A recorder interruption can remove a stop or target even when the remaining
     # quotes appear continuous. Retain the observations but censor every trial.
     result["impaired"] = impaired(data, day)
+    if contest:
+        try:
+            result["decision_context"]["forward_finalists"] = contest.result(asof, result["impaired"])
+        except REPLAY_ERRORS:
+            result["decision_context"]["forward_finalists"] = invalid()
     for row in result["rows"] + result["delayed"]:
         for trial in (row, *row.get("entry_delays", {}).values()):
             trial["impaired"] = result["impaired"]

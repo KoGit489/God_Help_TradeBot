@@ -7,6 +7,7 @@ from math import isfinite, sqrt
 from statistics import median
 from typing import NamedTuple
 
+from .finalist_models import activity_discount
 from .config import BotConfig
 from .screen import (
     FADE_MAX_RANGE_POSITION, FADE_MIN_CHANGE_PERCENT, PREPOP_MAX_CHANGE_PERCENT, PREPOP_MAX_RANGE_POSITION,
@@ -279,4 +280,106 @@ def alternate_setups(values: dict[str, float], config: BotConfig) -> list[Read]:
             result.append(Read("short_exhaustion", _score(values, "short")))
         if values.get("below_support") == 1 and values.get("turnover_share", 0) > .5:
             result.append(Read("short_support_break", _score(values, "short")))
+    return result
+
+
+# Keep the additional short hypotheses out of SETUPS and alternate_setups.
+# Those feed the existing, prospectively locked comparison.
+BEARISH = ("failed_breakout", "lower_highs", "vwap_rejection", "support_break",
+           "selling_acceleration", "gap_exhaustion", "failed_recovery", "relative_weakness")
+
+
+def bearish_evidence(prints: dict[float, Print], cutoff: datetime, previous_close: float | None,
+                     market_15m: float | None) -> dict[str, bool]:
+    """Independent pre-open hypotheses. Absent means the test was unavailable, not a negative vote."""
+    end = int(cutoff.timestamp())
+
+    def window(stop):
+        stamps = range(stop - 900, stop, 300)
+        if all(t in prints and prints[t][4] > 0 for t in stamps):
+            return [prints[t] for t in stamps]
+        return []
+
+    last = window(end)
+    if not last:
+        return {}
+    a, b, c = last
+    result = {
+        "lower_highs": a[1] > b[1] > c[1] and c[3] < a[3],
+        # A bounce between the selloff and the new low must close in a distinct bar.
+        "failed_recovery": a[3] < b[3] < a[0] and c[3] < a[3],
+    }
+    if market_15m is not None and isfinite(market_15m):
+        result["relative_weakness"] = c[3] / a[0] - 1 < min(market_15m, 0.)
+    if previous_close is not None and isfinite(previous_close) and previous_close > 0:
+        # The premium over the prior close contracts during the last 15 minutes.
+        result["gap_exhaustion"] = a[0] > previous_close and c[3] < b[3] < a[0]
+    first = window(end - 900)
+    if not first:
+        return result
+    resistance = max(bar[1] for bar in first)
+    support = min(bar[2] for bar in first)
+    # Use a completed reference window. The rejection candle cannot move its own VWAP.
+    vwap = sum((h + l + close) / 3 * v for _, h, l, close, v in first) / sum(r[4] for r in first)
+
+    def down_volume(rows):
+        # Down-candle volume is a proxy. M5 prints do not establish aggressor side.
+        return sum(v for opening, _, _, close, v in rows if close < opening)
+
+    result.update(
+        failed_breakout=max(a[1], b[1]) > resistance and c[3] < min(resistance, first[-1][3]),
+        vwap_rejection=c[3] < b[3] < vwap <= c[1],
+        support_break=c[3] < b[3] < support,
+        selling_acceleration=down_volume(last) > down_volume(first) and c[3] < a[0],
+    )
+    return result
+
+
+def bearish_strength(values: dict[str, float]) -> float:
+    """Use the same fixed family vote for all new shorts. Overlapping tests confer no bonus."""
+    return _score(values, "short")
+
+
+def finalist_inputs(prints: dict[float, Print], cutoff: datetime, values: dict[str, float],
+                    config: BotConfig) -> dict[str, dict[str, float | None]]:
+    """Bounded M5 proxies, signed before any regular-session prices are read."""
+    end = int(cutoff.timestamp())
+    stamps = range(end - 900, end, 300)
+    if not all(t in prints and prints[t][4] > 0 for t in stamps):
+        return {}
+    bars = [prints[t] for t in stamps]
+    high, low = max(r[1] for r in bars), min(r[2] for r in bars)
+    price = bars[-1][3]
+    prior = values.get("prior_session_range")
+    result = {}
+    for side, sign in (("long", 1), ("short", -1)):
+        distance = price - low if sign == 1 else high - price
+        remaining = None
+        if prior is not None:
+            unused = max(0., prior / 100 - distance / price)
+            ratio = values.get("same_time_volume_ratio", values.get("matched_interval_volume_ratio"))
+            unused *= activity_discount(ratio)
+            remaining = unused / (unused + config.target_pct)
+        # A high and a low in the same bar have no known order. Anchor adverse
+        # excursions only to an earlier completed close or the initial open.
+        reference = previous = bars[0][0]
+        adverse = 0.
+        advances = 0
+        for _, top, bottom, close, _ in bars:
+            extreme = bottom if sign == 1 else top
+            adverse = max(adverse, sign * (1 - extreme / reference))
+            if sign * (close - reference) > 0:
+                reference = close
+            advances += sign * (close - previous) > 0
+            previous = close
+        signed = values.get("signed_volume_15m")
+        persistence = None if signed is None else (advances / len(bars) + (1 + sign * signed) / 2) / 2
+        vwap = values.get("vs_vwap_15m")
+        retention = None
+        if high > low and vwap is not None:
+            relative = sign * vwap
+            vwap_score = .5 + .5 * relative / (abs(relative) + config.stop_pct)
+            retention = (distance / (high - low) + vwap_score) / 2
+        result[side] = dict(remaining=remaining, safety=1 / (1 + adverse / config.stop_pct),
+                            persistence=persistence, retention=retention)
     return result

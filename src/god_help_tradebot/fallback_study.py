@@ -19,7 +19,8 @@ from .execution_evidence import entry_report_known, fresh, observed_borrow, obse
 from .exits import BRACKET_RULES, FALLBACK_TARGET
 from .fallback import FALLBACK_RULES, shadow_slots
 from .fallback_capital import BUDGET, BudgetPath
-from .fallback_comparison import annotate, compare, forward_rows, signature_inputs
+from .fallback_comparison import annotate, compare, finalists, forward_rows, signature_inputs
+from .fallback_features import FEATURE_RULES, features
 from .research import read_json, write_json
 from .schedule import EASTERN, get_trading_session, replay_calendar
 from .shadow_replay import DELAYS, metrics
@@ -87,6 +88,12 @@ class _Trial:
         if candidate["clock"] == "after_10":
             self.position.row["arm"] = "after_10"
         if candidate.get("ranks") and arm == "bracket":
+            # Freeze feature inputs before admitting even the first executable book.
+            self.position.row["finalist"] = features(
+                candidate["side"], candidate["evidence"], self.position.start, self.position.session,
+                price=candidate.get("signal_price"), low=candidate.get("signal_low"), high=candidate.get("signal_high"),
+                volume=candidate.get("signal_volume"), spread_pct=candidate.get("scan_spread_pct"),
+                seed=candidate["evidence"].get("seed_range") if post_entry else None)
             self.position.row.update(ranks=candidate["ranks"], signal_volume=candidate.get("signal_volume"),
                                      evidence={k: v for k, v in candidate.get("evidence", {}).items()
                                                if k in ("target_score", "close_score", "coverage", "target_room",
@@ -231,7 +238,7 @@ def _compare(rows):
 def _signature(path, session):
     stat = path.stat()
     return (f"{RULES}|{BUDGET}|{SLIP}|{FEE}|{session}|{stat.st_size}|{stat.st_mtime_ns}|{stat.st_ctime_ns}"
-            f"|{signature_inputs(path)}")
+            f"|{signature_inputs(path)}|{FEATURE_RULES}")
 
 
 def _checksum(rows):
@@ -297,7 +304,7 @@ def build(root: Path, data: Path, now: datetime, *, seconds: float = 30, campaig
     post = [r for r in audited if r["post_entry"]]
     return dict(status=status, rules=RULES, promotion_eligible=False, days=days, pending_days=pending,
                 invalid_days=invalid, impaired_days=gaps, reference_budget_usd=float(BUDGET),
-                target=float(FALLBACK_TARGET), forward_rows=forward_rows(audited),
+                target=float(FALLBACK_TARGET), forward_rows=forward_rows(audited), finalists=finalists(audited),
                 strategies=_compare(pre), post_entry_strategies=_compare(post),
                 competition=compare(pre, campaigns or {}), post_entry_competition=compare(post, {}),
                 method="First observed leader per strategy and direction. A fresh 10am comparison requires "

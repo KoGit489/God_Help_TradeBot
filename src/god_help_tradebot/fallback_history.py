@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from statistics import mean
 
 from .exits import FALLBACK_STOP, FALLBACK_TARGET
 from .fallback import FallbackEngine, FALLBACK_RULES
+from .fallback_features import FEATURE_RULES, FIELDS, features
 from .reach_study import _prints
+from .schedule import get_trading_session
 from .screen import MarketSnapshot
 from .selection_signals import BENCHMARKS, INTERVAL, LOOKBACK, MAX_HISTORY, MIN_HISTORY, REACH_RULES, SELECTION_RULES
 
@@ -74,6 +76,7 @@ class StockHistory:
         if known:
             self.days.append(day)
         prefixes = {}
+        prefix = []
         volume = 0
         high, low = 0., float("inf")
         engine = FallbackEngine()
@@ -82,6 +85,7 @@ class StockHistory:
             bar = path.get((when - INTERVAL).timestamp())
             if not bar or when >= end:
                 break
+            prefix.append(bar)
             volume += bar[4]
             high, low = max(high, bar[1]), min(low, bar[2])
             if minutes in CLOCKS:
@@ -115,9 +119,11 @@ class StockHistory:
             if not picks:
                 continue
             pick = picks[0]
+            inputs = features(pick.side, pick.evidence, when, get_trading_session(bell.date()),
+                              price=price, low=low, high=high, volume=volume, prefix=prefix)
             outcome, mark = _label(path, when, end, pick.side, config)
             self.records.append(dict(day=day, symbol=symbol, side=pick.side, strategy=pick.strategy,
-                                     minutes=minutes, score=pick.score, volume=volume,
+                                     minutes=minutes, score=pick.score, volume=volume, finalist=inputs,
                                      outcome="stop" if outcome == "ambiguous_stop" else outcome,
                                      ambiguous_stop=outcome == "ambiguous_stop", last_mark=mark))
         self.history.append((bell, prefixes))
@@ -150,7 +156,7 @@ def compare(records, days, tracked_through, warmup=20):
     for row in records:
         by_day[row["day"], row["minutes"]].append(row)
     dates = sorted(set(days))
-    forward, clocks, first = [], {}, {}
+    forward, clocks, first, finalists = [], {}, {}, []
     for model in ("competition", "expanded"):
         first[model] = {}
         for side in SIDES:
@@ -167,11 +173,24 @@ def compare(records, days, tracked_through, warmup=20):
             first[model][side] = _summary([daily.get(day, []) for day in dates[warmup:]])
             if side == "joint":
                 for day, picks in daily.items():
-                    forward.extend(dict(r, model=model, rank=i) for i, r in enumerate(picks[:3], 1))
+                    # Leave the complete row shape in the original sealed plan unchanged.
+                    for i, r in enumerate(picks[:3], 1):
+                        legacy = dict(r, model=model, rank=i)
+                        legacy.pop("finalist", None)
+                        forward.append(legacy)
+            if model == "expanded":
+                for day, picks in daily.items():
+                    bell = get_trading_session(date.fromisoformat(day)).market_open
+                    at = bell + timedelta(minutes=picks[0]["minutes"])
+                    for i, r in enumerate(picks[:3], 1):
+                        finalists.append(dict(day=day, group=side, rank=i, symbol=r["symbol"], side=r["side"],
+                                              time=at.isoformat(), outcome=r["outcome"], gave_back=None,
+                                              net_return=r["last_mark"] if r["outcome"] == "neither" else None,
+                                              **r.get("finalist", dict.fromkeys(FIELDS))))
     return dict(rules=RULES, promotion_eligible=False, session_days=dates, tracked_through=tracked_through,
                 status="measured" if len(dates) > warmup else "waiting_for_history",
                 sessions=len(dates), out_of_sample_sessions=max(0, len(dates)-warmup), forward_rows=forward,
-                first_signal=first, by_minutes_after_open=clocks,
+                first_signal=first, by_minutes_after_open=clocks, finalists=finalists,
                 method="Prior sightings only. Compare first signal with volume ranking on the same roster. "
                        "Independent fixed clocks overlap. Require uninterrupted completed bars from the open "
                        "and a prior close. Use matched cumulative volume from 3 to 5 previous sessions. "

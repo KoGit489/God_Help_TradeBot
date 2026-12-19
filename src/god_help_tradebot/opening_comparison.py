@@ -162,8 +162,8 @@ def _attribute(counts, roster, ranked, nominees):
             result[category] += 1
 
 
-def compare(rows, minimum=20, diversity=5, *, tracked_through=None):
-    """Evaluate only prior-sighting names, never backfill a missing path with the runner-up."""
+def known_days(rows):
+    """All opening studies share the same point-in-time candidate roster."""
     days = defaultdict(dict)
     for row in rows:
         if not row.after_sighting:
@@ -171,6 +171,12 @@ def compare(rows, minimum=20, diversity=5, *, tracked_through=None):
         if row.symbol in days[row.day] and days[row.day][row.symbol] != row:
             raise ValueError("conflicting opening observations")
         days[row.day][row.symbol] = row
+    return days
+
+
+def compare(rows, minimum=20, diversity=5, *, tracked_through=None):
+    """Evaluate only prior-sighting names, never backfill a missing path with the runner-up."""
+    days = known_days(rows)
     predictions, forecasts = _forecast(days, minimum, diversity)
     output, records = [], defaultdict(dict)
     tested = set(sorted(days)[minimum:])

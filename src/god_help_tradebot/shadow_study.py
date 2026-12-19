@@ -14,6 +14,7 @@ from time import monotonic, sleep
 from . import preopen_history, recent_ticks, tick_history
 from .alternative_capture import gap_path, impaired, report as alternative_report
 from .excursions import paper_history
+from .float_evidence import fingerprint as share_fingerprint
 from .history_backfill import off_hours
 from .research import read_json, write_json
 from .schedule import EASTERN, get_trading_session, replay_calendar
@@ -22,7 +23,7 @@ from .shadow_sim import RULES, candidate_inputs, simulate
 
 
 def _signature(paths, config):
-    digest = sha256((RULES + "/decision-paths-v3/" + str(config)).encode())
+    digest = sha256((RULES + "/decision-paths-v4/" + str(config)).encode())
     for path in paths:
         if path.exists():
             stat = path.stat()
@@ -53,15 +54,23 @@ def _history(root, data, now, deadline, contexts=None):
         target = root / "shadow" / "days" / (name + ".json")
         paths = [base / (name + ".jsonl") for base in (data, data/"shadow", data/"shadow"/"delayed")]
         paths.append(gap_path(data, day))
-        key = _signature(paths, session)
+        def signature():
+            try:
+                shares = share_fingerprint(data / "fundamentals" / (name + ".jsonl"))
+            except (OSError, ValueError):
+                # Optional short-interest data cannot veto ordinary quote replays.
+                shares = "unavailable"
+            return _signature(paths, (session, shares))
+
         try:
+            key = signature()
             info = read_json(target, {})
             if info.get("signature") != key:
                 if monotonic() >= deadline:
                     missing.append(name)
                     continue
                 info = replay(data, day, now)
-                if _signature(paths, session) != key:
+                if signature() != key:
                     missing.append(name)
                     continue
                 info["signature"] = key
@@ -192,6 +201,23 @@ def refresh(root: Path, data: Path, now: datetime, *, seconds: float = 90):
             root, history, now, forward, bad.union(fallback.get("impaired_days", [])), tier="fallback")
     else:
         fallback["locked_validation"] = dict(status="waiting_for_inputs", promotion_eligible=False)
+    # Keep research-only slates out of both the legacy locks and execution evidence.
+    from . import finalists, forward_finalists
+    main = payload["main_research"]
+    invalid = {day for day, ctx in contexts.items() if ctx.get("forward_finalists", {}).get("status") == "invalid"}
+    main["forward_discovery"] = forward_finalists.discovery(contexts, bad)
+    observed = [r for context in contexts.values() for r in
+                context.get("forward_finalists", {}).get("finalists", [])]
+    pending = set()
+    if gaps:
+        pending.add("main")
+    if fallback.get("pending_days") or fallback.get("invalid_days") or fallback.get("status") == "processing":
+        pending.add("fallback")
+    payload["finalist_research"] = finalists.audit(
+        root, now, {"main": main.pop("main_finalists", []), "fallback": history.pop("finalists", [])},
+        {"main": observed, "fallback": fallback.pop("finalists", [])},
+        {"main": bad.union(invalid), "fallback": bad.union(fallback.get("impaired_days", []))}, pending,
+        schedules={"main": opening.get("session_days"), "fallback": history.get("session_days")})
     fallback["historical"] = ({k: v for k, v in history.items() if k != "forward_rows"} or
                               dict(status="waiting_for_history", promotion_eligible=False))
     # Preserve full inputs in the audit journal, keep both public reports compact.

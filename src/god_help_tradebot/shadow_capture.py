@@ -7,6 +7,7 @@ its own sandbox market-data session and never receives a broker or ledger.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from itertools import zip_longest
@@ -33,6 +34,7 @@ from .paper import Quote, WEBULL_DEPTH_BASIS
 from .recorder import SessionRecorder
 from .schedule import EASTERN, OPENING_WINDOW, get_trading_session, opening_entry
 from .screen import rank_opening_profiles, reach_ready
+from .selection_signals import validate_reach
 
 LOG = logging.getLogger("god_help_tradebot")
 WATCH_LIMIT = 20
@@ -55,6 +57,7 @@ def _ranked(main, snapshots, config):
     controls = rank_opening_profiles(snapshots, config, require_reach=False)
     for selected, candidates in ((True, main), (False, controls)):
         sides = {"long": [], "short": []}
+        joint = set()
         for rank, item in enumerate(candidates, 1):
             snap = item.candidate.snapshot
             side = "short" if item.profile in ("fade", "loser") else "long"
@@ -62,11 +65,19 @@ def _ranked(main, snapshots, config):
                     or not selected and reach_ready(snap)):
                 continue
             seen.add((snap.symbol, side))
+            # Preserve original profile ranks. Separate distinct-symbol slots
+            # let offline comparisons detect a missing nomination after dedup.
+            joint_slot = 0 if snap.symbol in joint else len(joint) + 1
+            joint.add(snap.symbol)
             sides[side].append(dict(symbol=snap.symbol, side=side, profile=item.profile, rank=rank,
+                                    joint_slot=joint_slot, side_slot=len(sides[side]) + 1,
                                     main=selected, reach_ready=reach_ready(snap), score=item.candidate.score,
                                     snapshot=SessionRecorder._snapshot_to_dict(snap)))
         for pair in zip_longest(*sides.values()):
-            yield from (row for row in pair if row is not None)
+            for row in pair:
+                if row is not None:
+                    row.update(joint_size=len(joint), side_size=len(sides[row["side"]]))
+                    yield row
 
 
 class CaptureDay:
@@ -182,6 +193,8 @@ class CaptureDay:
             self.fast_until = when + timedelta(seconds=120)
         roster = [dict(symbol=p.symbol, side=p.side, strategy=p.strategy, score=p.score,
                        evidence=p.evidence, signal_volume=p.snapshot.volume,
+                       signal_price=p.snapshot.price, signal_high=p.snapshot.day_high, signal_low=p.snapshot.day_low,
+                       scan_spread_pct=p.snapshot.spread_percent if p.snapshot.live_quote_available else None,
                        anchor=p.price_anchor() if p.strategy != "paradox" else None)
                   for p in picks if valid_symbol(p.symbol) and len(p.symbol) <= 20]
         selected = shadow_slots(roster, when, self.session, self.fallback_seen)
@@ -462,9 +475,20 @@ class _PostEntry:
     def _run(self, strategy, writer):
         try:
             engine = FallbackEngine()
+            ranges = {}
             next_scan = self.session.market_open + OPENING_WINDOW
             for observed, batch in sorted(self.seeds.values(), key=lambda item: item[0]):
                 engine.observe(batch, observed)
+                # The post-entry worker has no history fetches. Retain only the
+                # prior-session scale already known to the same day's recorder.
+                for snapshot in batch:
+                    if snapshot.prior_session_range is not None:
+                        try:
+                            validate_reach(snapshot, observed)
+                        except (ValueError, TypeError, OverflowError):
+                            continue
+                        ranges[snapshot.symbol] = dict(observed_at=observed.isoformat(),
+                                                       prior_session_range=snapshot.prior_session_range)
                 next_scan = max(next_scan, observed + timedelta(minutes=1))
             self.seeds.clear()
             feed, offset = None, 0
@@ -493,7 +517,11 @@ class _PostEntry:
                     if self.profiles:
                         self.profiles.offer(received, [s.symbol for s in scan.snapshots])
                     if engine.shadow:
-                        self.events.put_nowait(("fallback", received, start, tuple(engine.shadow), True))
+                        # Attach diagnostics to copies *after* the engine chooses
+                        # and numbers the nominations. Original scores stay intact.
+                        picks = tuple(replace(p, evidence=dict(p.evidence, seed_range=ranges[p.symbol]))
+                                      if p.symbol in ranges else p for p in engine.shadow)
+                        self.events.put_nowait(("fallback", received, start, picks, True))
                 except Exception as error:
                     backoff = 5 if is_rate_limit_error(error) else 1
                     next_scan = datetime.now(EASTERN) + timedelta(minutes=backoff)

@@ -12,6 +12,7 @@ from .exits import FALLBACK_TARGET
 from .float_evidence import ShareEvidence, fingerprint
 from .observed_specialists import _tags
 from .shadow_replay import DELAYS, _rows
+from .shadow_sim import gave_back
 from .target_objective import summarize_tier
 
 MODELS = ("competition", "competition_long", "competition_short")
@@ -162,20 +163,42 @@ def _objectives(rows, capital=False):
     return summarize_tier(valid, False)
 
 
+def _outcome(row):
+    if _coverage(row) != "covered":
+        return "unmeasured"
+    return row["exit"] if row["exit"] in ("target", "stop") else "neither"
+
+
 def forward_rows(rows):
     """Retain the entire ranking, including unavailable first choices."""
     frozen = []
     for r in rows:
         for model, rank in r.get("ranks", {}).items():
-            measured = _coverage(r) == "covered"
+            outcome = _outcome(r)
+            measured = outcome != "unmeasured"
             reason = r.get("exit") if measured else None
-            outcome = ("unmeasured" if not measured else
-                       reason if reason in ("target", "stop") else "neither")
             frozen.append(dict(day=r["time"][:10], symbol=r["symbol"], side=r["side"], time=r["time"],
                                post_entry=r["post_entry"], rank=rank, model=model, outcome=outcome, exit=reason,
                                ambiguous_stop=False, net_return=_rate(r) if measured else None,
                                positive_close=reason == "closing_minute" and _rate(r) > 0 if measured else None))
     return sorted(frozen, key=lambda r: (r["day"], r["model"], r["rank"]))
+
+
+def finalists(rows):
+    """First 4% bracket roster only. Unavailable and unverified choices keep their original slots."""
+    frozen = []
+    for r in rows:
+        if not r.get("ranks"):
+            continue
+        outcome = _outcome(r)
+        measured = outcome != "unmeasured"
+        for model, rank in r["ranks"].items():
+            group = "joint" if model == "competition" else model.removeprefix("competition_")
+            frozen.append(dict(day=r["time"][:10], group=("post_" if r["post_entry"] else "") + group,
+                               rank=rank, symbol=r["symbol"], side=r["side"], time=r["time"], outcome=outcome,
+                               net_return=_rate(r) if measured else None,
+                               gave_back=gave_back(r) if measured else None, **r["finalist"]))
+    return sorted(frozen, key=lambda r: (r["day"], r["group"], r["rank"]))
 
 
 def _paired(matches):

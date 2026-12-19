@@ -56,6 +56,8 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
         "limits": [
             "Execution paths measure sampled bid and ask excursions through the first exit. Hypothetical paths, "
             "paired alternatives and sealed validation blocks cannot change orders, logger results or promotion.",
+            "Finalist A-G trials in parallel_research use matched top-three rosters. Only original production "
+            "execution replays count here. No bar proxy or one-share trial satisfies a full-size execution gate.",
             "fixed policy audit, not a search for another target, stop percentage or closing exit",
             "observed quotes and the production monitor; a market exit can consume only fresh unused book depth "
             "when data ends; missing closing books or insufficient depth can leave an unresolved exit",
@@ -91,6 +93,9 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
     parallel = shadow_summary(root)
     if parallel:
         report["parallel_research"] = parallel
+        trials = parallel.get("finalist_research", {})
+        if trials:
+            log("finalist_research", f"{trials['status']} | A-G predeclared comparisons excluded from promotions")
         log("parallel_research", f"{parallel['status']} | independent paper candidates excluded from promotions")
     log("lab_start", f"{BRACKET_RULES}; {len(days)} recorded days; fixed policy, no peak studies")
     try:

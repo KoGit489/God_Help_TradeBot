@@ -30,6 +30,20 @@ FALLBACK_EXITS = ("bracket", "legacy_bracket", "breakeven", "trailing", "stalled
 LEGACY_FALLBACK_TARGET = Decimal("0.03")  # Fixed paired control on the same new signal.
 
 
+def gave_back(row: dict) -> bool | None:
+    """Did a covered path lose a positive executable mark after both legs' costs?"""
+    marks = row.get("excursions") or {}
+    if (row.get("status") != "closed" or row.get("path_gap") or row.get("impaired")
+            or row.get("borrow") not in ("confirmed", "not_required")
+            or marks.get("best_pct") is None or marks.get("max_gap_seconds", 31) > 30):
+        return None
+    sign = -1 if row["side"] == "short" else 1
+    basis = Decimal(row["entry"])
+    price = basis * (1 + sign * Decimal(str(marks["best_pct"])) / 100)
+    best_net = sign * (price * (1 - sign * SLIP) - basis) - 2 * FEE
+    return row["net_per_share"] <= 0 if best_net > 0 else None
+
+
 def _number(value):
     try:
         x = Decimal(str(value))
