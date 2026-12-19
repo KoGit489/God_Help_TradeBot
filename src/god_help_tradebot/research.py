@@ -33,7 +33,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "joint-selection-execution-v32"
+EXECUTION_RULES = "joint-selection-execution-v33"
 MIN_MAIN_TRADES = 5  # one complete main logger batch per evaluation period
 MIN_SIDE_PERIODS = 2  # across the three walk-forward periods, holdout and prospective shadow
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
@@ -46,12 +46,13 @@ STRESS_SCENARIOS = (
     ExecutionStress(reject_stops=True, slippage_bps=10),
     # Webull may refuse the take-profit/stop-loss combo; the bot must degrade to a plain broker stop.
     ExecutionStress(reject_brackets=True, slippage_bps=10),
+    ExecutionStress(throttle_brackets=2),
     ExecutionStress(share_limit=4_999),
     # The usual $100k cannot reach the 199,999-share ceiling on in-band stocks.
     ExecutionStress(share_limit=99_999, capital_multiplier=10),
     ExecutionStress(entry_spread_multiplier=3, entry_partial_fraction=0.25, slippage_bps=10),
 )
-POLICY = {"version": 7, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
+POLICY = {"version": 8, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
           "minimum_trades": MINIMUMS, "requires_positive_net_pnl": True, "no_worse_drawdown": True,
           "execution_only": False, "requires_flat_promotion": True,
           "signal_bounds": {key: list(value) for key, value in SIGNAL_BOUNDS.items()},
@@ -60,14 +61,15 @@ POLICY = {"version": 7, "approved": True, "bounds": {key: list(value) for key, v
               "main_entry_adaptation": {"distinct_main_sessions": 5, "min_net_wins": 4},
               "fallback": {"net_wins": True, "positive_expectancy": True, "min_out_of_sample": 5,
                            "min_periods": MIN_SIDE_PERIODS, "probation_trades": 5,
-                           "no_rate_or_expectancy_regression": True, "check_side_from_samples": 5,
+                           "no_rate_or_expectancy_regression": True, "min_per_direction": 5, "min_periods_per_direction": MIN_SIDE_PERIODS,
                            "modeled_fee_per_share": str(MODELED_FEE_PER_SHARE)}},
           "bracket": {"min_main_trades": MIN_MAIN_TRADES, "no_target_rate_regression": True,
                       "out_of_sample_per_side": {"min_main_trades": MIN_MAIN_TRADES, "min_periods": MIN_SIDE_PERIODS,
                                                  "positive_net": True, "realized_30pct": True,
                                                  "no_target_rate_or_sample_regression": True},
                       "require_realized_30pct_in_training_and_shadow": True, "require_same_session_exit": True},
-          "recorded": {"minimum_trades": RECORDED_MINIMUMS, **RECORDED_GATES, "folds": 3, "borrow_required_for_shorts": True}}
+          "recorded": {"minimum_trades": RECORDED_MINIMUMS, **RECORDED_GATES, "folds": 3, "borrow_required_for_shorts": True,
+                       "baseline_decisions_must_match": True, "require_stage_books": True}}
 
 
 def execution_grid(config: BotConfig) -> tuple:
@@ -155,6 +157,8 @@ def entry_policy(config: BotConfig) -> dict[str, Any]:
             "fallback": {"rules": FALLBACK_RULES, "stop": float(FALLBACK_STOP), "target": float(FALLBACK_TARGET),
                          "starts_et": "09:45", "relax_et": "10:30", "mandatory_et": "11:00"}
             if config.timed_trailing_mode else None,
+            "chunk_at_opposing_depth": config.timed_trailing_mode,
+            "decision_trace_version": 1 if config.timed_trailing_mode else None,
             "initial_chunk_limit": OPENING_CHUNK_LIMIT if config.timed_trailing_mode else None,
             "share_limit_reductions": MAX_SHARE_REDUCTIONS if config.timed_trailing_mode else 0,
             "main_reach_gate": {"rules": REACH_RULES, "min_prior_session_range": REACH_MIN_PRIOR_RANGE,
@@ -440,8 +444,11 @@ def target_comparison(baseline: dict[str, Any], candidate: dict[str, Any], *, im
 
 
 def acceptable(baseline: dict[str, Any], candidate: dict[str, Any], minimum: int, *, improvement: bool = True,
-               logger_targets: bool = False) -> bool:
+               logger_targets: bool = False, stressed: bool = False) -> bool:
     if logger_targets:
+        from .decision_trace import reliable
+        if not reliable(baseline, baseline=not stressed) or not reliable(candidate):
+            return False
         from .logger_evidence import logger_comparison
         if (not logger_comparison(baseline, candidate)
                 or not target_comparison(baseline, candidate, improvement=improvement)

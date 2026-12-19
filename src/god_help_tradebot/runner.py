@@ -95,6 +95,8 @@ def _poll_interval(loop, config: BotConfig, poll_seconds: float) -> float:
     if not config.daily_peak_mode:
         return poll_seconds
     fast = min(poll_seconds, FAST_POLL_SECONDS)
+    if getattr(loop, "protection_urgent", False):
+        return loop.protection_poll(fast)
     now = loop._now().astimezone(EASTERN)
     if config.timed_trailing_mode:
         store = getattr(loop, "performance_store", None)
@@ -154,7 +156,9 @@ def _log_events(logger: logging.Logger, summary: LoopSummary, seen: int,
     """Log new events since the last cycle; returns the new count."""
     for event in summary.events[seen:]:
         log = logger.warning if event.kind in {"service_unavailable_backoff", "exit_delayed", "bracket_degraded",
-                                               "bracket_target_lost"} else logger.info
+                                               "bracket_target_lost", "rate_limit_backoff"} else logger.info
+        if event.kind in {"protection_gap", "placement_unverified", "order_submission_uncertain"}:
+            log = logger.critical
         log("[%s] %s: %s", event.kind, event.symbol, event.detail)
         if review_loggers:
             if event.kind.startswith("fallback_") and "fallback" in review_loggers:
@@ -506,11 +510,11 @@ def run_bot(
             if stop_requested["flag"] or (stop_flag and stop_flag()):
                 logger.info("stopping after %s polls", summary.polls)
                 break
-            defer_background = False
+            defer_background = getattr(loop, "protection_urgent", False)
             if config.timed_trailing_mode:
                 now = loop._now().astimezone(EASTERN)
                 session = get_trading_session(now.date())
-                defer_background = session is not None and (
+                defer_background = defer_background or session is not None and (
                     session.market_open - timedelta(minutes=1) <= now < session.market_open + REDUCED_WINDOW
                     or session.exit_time - timedelta(minutes=1) <= now < session.market_close)
             if execution_controller is not None and not loop._account_recovery_required and not defer_background:
@@ -528,7 +532,9 @@ def run_bot(
                 except Exception as error:
                     logger.warning("[research_wait] %s: strategy-lab sync error; account execution continues", type(error).__name__)
             loop.run_once(summary)
-            if shadow is not None:
+            urgent = getattr(loop, "protection_urgent", False)
+            defer_background = defer_background or urgent
+            if shadow is not None and not urgent:
                 try:
                     moment = loop._now().astimezone(EASTERN)
                     shadow.tick(moment)
@@ -542,7 +548,7 @@ def run_bot(
                 except Exception as error:
                     logger.warning("[shadow_gap] recorder unavailable (%s)", type(error).__name__)
             if (config.timed_trailing_mode and loop.recorder is not None and isinstance(broker, WebullSandboxBroker)
-                    and not loop._account_recovery_required and not loop._consecutive_errors):
+                    and not loop._account_recovery_required and not loop._consecutive_errors and not urgent):
                 try:
                     loop.recorder.follow_candidates(broker, loop._now(), loop._now)
                 except Exception as error:
@@ -568,8 +574,9 @@ def run_bot(
                 break
             if not defer_background:
                 _maybe_run_study(logger, config, data_dir, study_state_file, config_file)
-            backoff = (loop._consecutive_errors or getattr(loop, "_rate_limit_backoff_active", False)
-                       or getattr(loop, "_service_unavailable_backoff_active", False))
+            backoff = (loop._consecutive_errors or (not getattr(loop, "_account_retry_at", 0) and (
+                       getattr(loop, "_rate_limit_backoff_active", False)
+                       or getattr(loop, "_service_unavailable_backoff_active", False))))
             interval = _poll_interval(loop, config, poll_seconds)
             if use_events and not backoff:
                 loop.wait_for_poll(interval)

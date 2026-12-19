@@ -11,6 +11,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Iterable
 
 from .backtest import ExecutionStress
+from .borrow_evidence import availability
 from .config import BotConfig, regular_session_strategy
 from .execution_evidence import fresh, observed_borrow, observed_quote, source_time
 from .exits import FALLBACK_STOP, FALLBACK_TARGET, MAX_QUOTE_AGE_SECONDS
@@ -59,6 +60,9 @@ class Path:
                         max_book_gap_seconds=0.0)
         self.entry = self.last_book = self.last_arrival = self.last_trade = None
         self.locate = self.triggered = self.amended = None
+        self.instrument = candidate.get("short_evidence") if self.short else None
+        if self.short:
+            self.row["instrument_status"] = availability(self.instrument, candidate["symbol"], self.start)
 
     def _entry_over(self, now):
         return now >= self.deadline or self.policy and not fresh(self.start, now, MAX_QUOTE_AGE_SECONDS)
@@ -130,6 +134,15 @@ class Path:
                 return
             if self.short:
                 locate = observed_borrow(self.locate, now)
+                if locate is None and self.locate is None:
+                    profile = availability(self.instrument, r["symbol"], now)
+                    if profile == "easy_to_borrow" and r["instrument_status"] == profile:
+                        locate = True
+                        r["borrow_basis"] = "dated_instrument_etb"
+                    elif profile == "unavailable" and r["instrument_status"] == profile:
+                        locate = False
+                elif locate is not None:
+                    r["borrow_basis"] = "observed_borrow"
                 r["borrow"] = "confirmed" if locate else "denied" if locate is False else "unknown"
             self.entry = (q.bid if self.short else q.ask) * (1 + self.sign * SLIP)
             self.entered = self.previous = now

@@ -47,6 +47,10 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
   across restarts. A small remainder or a protective-order reduction alone does not extend
   entry time. Timeouts and uncertain submissions are never retried automatically.
   Both tiers step below a matching working bracket-leg size to avoid duplicate orders.
+  Each entry order is also capped at the displayed shares at the ask for buys or the bid
+  for shorts. The next order waits for a newer book, confirmed fills and protection.
+  The 100% buying-power budget stays fixed across chunks. The funding buffer, whole shares,
+  depth and deadlines can leave cash unused. Watch for `entry_depth_slice`.
 - **Main exits: a broker-held bracket on every filled chunk.** As each main chunk fills, the
   bot places a CORE GTC **+30% take-profit LIMIT** and a **10% stop-loss STOP-MARKET** for
   exactly that chunk's shares. Long SELL orders use 130% and 90% of average fill, rounded
@@ -56,8 +60,11 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
   closes any residual position at market after reconciliation. In either direction,
   one target or stop closes the whole position (`broker_target_fill` / `broker_stop_fill`).
   If Webull refuses the pair, that chunk degrades to a plain GTC stop-loss while the bot
-  stops adding shares and watches that chunk's +30% target itself (`bracket_degraded`); an HTTP 429 rate-limit refusal is
-  retried after a back-off instead. An uncertain bracket submission stops every new order
+  stops adding shares and watches that chunk's +30% target itself (`bracket_degraded`).
+  A definite HTTP 429 pauses placements. The same order owner keeps monitoring prices
+  and fills, remembers an exit signal even if the price recovers, then reconciles open
+  orders before retrying. A `protection_gap` warning means coverage is unconfirmed.
+  An uncertain bracket submission stops every new order
   (`order_submission_uncertain`) until it is reconciled. The legs stay at the broker through
   a bot outage. A long's protective SELL legs appear right after its fills; they are not
   immediate market sells.
@@ -66,7 +73,11 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
   opening-range breaks in both directions. It uses observed price changes, volume
   acceleration, a sampled volume-weighted price, relative strength when available
   and the cost and depth of up to three fresh executable books. The pattern and
-  volume requirements ease from 10:30 until 11:00.
+  volume requirements ease from 10:30 until 11:00. Ranking considers the fraction
+  of the budget covered at the touch and crossing costs relative to the 3% target.
+  Confirmed setups lose eligibility if the entire book crosses back through their
+  price boundary. Validation repeats at submission and on later chunks, even after a restart.
+  The mandatory participation choice has no pattern requirement.
   From 11:00, if still flat, the bot keeps trying eligible names every cycle,
   including a participation choice when no pattern qualifies. A neutral tie
   prefers long. There is no confidence veto or position discount at this stage.
@@ -127,7 +138,7 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
 - **Additional studies.** The scanner can request two groups of 20 tickers per
   premarket scan and one group of 20 during regular trading. It rotates both
   directions, reuses same-day range evidence and rejects malformed series.
-  The main study measures 88 price, volume and context features and six directional
+  The main study measures 88 price, volume and context features and ten directional
   setups, including pre-pop and pre-drop. It reports missing paths, missed targets,
   redundant inputs, market conditions and chronological calibration. Sparse features
   cannot cast extra votes. The main movement thresholds stay fixed.
@@ -139,7 +150,7 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
   reconstructed outcomes can count toward promotions or daily reviews.
 - **Review epoch (`dual-session-v3`).** Actual fills stay in the ledger and previous
   reviews stay in the state archive. All four batches, adaptive levels and execution
-  refinements restart on this release.
+  refinements stay in place for this update.
   Both tiers' actual wins and losses count even if the market fill slipped outside
   the entry band. The two mover reviews grade main trades against Webull's returned
   gainer/loser rows, keeping the rows whose move **started** at $1-$20 (board price /
@@ -156,10 +167,10 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
   filled chunk) and fallback bracket (+3% target and 2% stop) with the closing-minute market exit, continuously
   across days. It reports trades split into main and fallback, how many main trades reached
   the +30% target (`target_exits` / `target_rate`) and how many stopped out, P&L, drawdown,
-  the same-session exit rate and eight execution stresses: wider spreads, slippage, partial
+  the same-session exit rate and nine stress scenarios covering wider spreads, slippage, partial
   fills, rejected orders, outages without borrow, refused stops, a **refused
   take-profit/stop-loss pair** (the bot must degrade to a plain stop plus the software
-  target), a modeled 4,999-share order cap and thin entry books.
+  target), two consecutive bracket throttles, a modeled 4,999-share order cap and thin entry books.
   One stress uses 10 times the simulated starting capital and a 99,999-share cap on the
   same observed depth so that large orders can actually encounter the sizing rule.
   The Lab reports simulated results and never publishes parameters. The 30% target,
@@ -178,7 +189,11 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
   signal quorum, double confirmation, sizing, stops and fills run through the production
   monitor, not an end-of-day winner picker. Books, confirmations, trend checks and observed
   entry size refusals are grouped by decision. Ranking uses the original discovery spread.
-  Fresh books determine executable fallback ranking and modeled fills.
+  The recorder preserves separate ranking, validation, submission and allocation
+  books. Replaying a check never creates another fill opportunity. Both backtesters
+  report `decision_audit`. The unchanged policy must reproduce each paper entry's
+  symbol, direction and tier on the same poll. Differences in quantity from normalized
+  capital are reported separately. Missing checks block promotion.
   A missing trend check is not a neutral tape.
   Completed historical observations seed the
   actual starting logger/adaptive state. Final lists grade outcomes, and influence later
@@ -193,8 +208,9 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
   with a 5 bps effect and a positive day-clustered bootstrap bound, and then improves over at least 8 more
   paired trading days after candidate selection. Different selected tickers are paired by
   market day. Every complete fallback batch needs four net wins and positive expectancy.
-  Each arm needs at least five distinct fallback sessions across two or more out-of-sample
-  periods. Replaying stress scenarios adds no sessions. The other three targets require
+  Each strategy needs at least five distinct fallback sessions **per direction** across
+  two or more out-of-sample periods per side. Each proposed side needs at least 80% net
+  wins, positive expectancy and no regression in either measure. Replaying stress scenarios adds no sessions. The other three targets require
   at least five observations per logger, at least 80% hits overall and 4/5 in every complete
   five-trade batch, with no loss of main-trade coverage or logger hit rates against baseline.
   Each contiguous period expands until it includes at least five baseline main trades.
@@ -231,6 +247,18 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
   trades never increase the number of eligible days or change any of the four loggers.
   See [the research guide](DEPLOY.md#parallel-paper-research) for sandbox
   monitoring, optional historical data access and offline replay.
+- **Additional diagnostic comparisons.** Both reports include the same `parallel_research`
+  results. The main bar study freezes inputs at 09:25 ET and ranks known tickers
+  separately from the retrospective archive. Matched relative volume uses fully
+  observed, equal-length windows. Missed runners, stopped rallies and nonrunners
+  are separate groups. Forecasts for movement, direction and stop survival train on
+  earlier sessions only. The specialist comparisons cover price and volume patterns,
+  news, changing book liquidity and potential squeezes with dated short interest.
+  Missing evidence stays unknown. A one-share delay study requires fresh books 5, 15
+  and 30 seconds after the original executable book. Fallback comparisons also replay
+  independent $100,000 budgets and report capital deployed, residual cash and net
+  returns by time window, separating observations after entry. No simulated candidate
+  counts as a paper trade or authorizes a new signal.
 - **Collection and retained history.** The recorder stores confirmation components and their
   observed thresholds for a bounded three-read main cohort before selection (the live check
   reuses those same-poll reports), plus a daily isolated review-state seed. After position management,

@@ -42,10 +42,13 @@ class SessionRecorder:
 
     def record_selection(self, when: datetime, quotes: list[Quote], checks: dict[str, str],
                          rejected_sizes: dict[str, int], *, allocation: bool = False,
-                         submitted: PaperOrder | None = None, borrow_denied: set[str] | None = None) -> None:
+                         submitted: PaperOrder | None = None, borrow_denied: set[str] | None = None,
+                         decision_trace: dict | None = None) -> None:
         """Close the current roster with the books and symbol trends actually consulted."""
         row = {"time": when.isoformat(), "quotes": [self._quote_to_dict(q) for q in quotes],
                "selection_checks": checks, "rejected_sizes": rejected_sizes, "allocation_check": allocation}
+        if decision_trace is not None:
+            row["decision_trace"] = decision_trace
         if submitted is not None:
             # Reserve the first slot for the actual pick, including a fallback outside the main cohort.
             self._watch_day = when.date()
@@ -58,6 +61,15 @@ class SessionRecorder:
             row["borrow"] = {symbol: {"shortable": False, "asof": when.isoformat(),
                                       "source": "webull_sandbox_borrow_denial"} for symbol in sorted(borrow_denied)}
             self._shadow_borrow(when, row["borrow"])
+        # Descriptive stock flags must not replace an order's actual fill limits in replay.
+        if self.shadow is not None and hasattr(self.shadow, "short_evidence"):
+            try:
+                evidence = self.shadow.short_evidence(when, [q.symbol for q in quotes])
+                if evidence:
+                    row["short_evidence"] = evidence
+            except Exception as error:
+                import logging
+                logging.getLogger("god_help_tradebot").warning("[shadow_gap] stock profiles: %s", type(error).__name__)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         with self._path_for(when).open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row, allow_nan=False) + "\n")

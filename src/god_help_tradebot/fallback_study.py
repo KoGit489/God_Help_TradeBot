@@ -1,4 +1,4 @@
-"""Forward-only, one-share fallback comparisons for the two research reports.
+"""Forward-only fallback comparisons for the two research reports.
 
 No account, submission, selection, promotion or logger state is read or changed.
 Only the independently captured fallback tape supplies picks and market events.
@@ -11,15 +11,17 @@ import json
 from pathlib import Path
 from time import monotonic
 
+from .borrow_evidence import summary as short_summary
 from .execution_evidence import entry_report_known, fresh, source_time
 from .exits import BRACKET_RULES
 from .fallback import FALLBACK_RULES, shadow_slots
+from .fallback_capital import BUDGET, BudgetPath
 from .research import read_json, write_json
 from .schedule import EASTERN, get_trading_session, replay_calendar
 from .shadow_replay import metrics
 from .shadow_sim import FALLBACK_EXITS, FEE, SLIP, SIDES, Path as Simulation
 
-RULES = f"{FALLBACK_RULES}-{BRACKET_RULES}-one-share-v1"
+RULES = f"{FALLBACK_RULES}-{BRACKET_RULES}-capital-v2"
 SOURCE = "forward_fallback"
 _INPUTS = {"webull_sandbox_scan", "webull_sandbox_stream", "webull_sandbox_rest"}
 
@@ -54,6 +56,20 @@ def _events(row, when):
                 yield dict(obs, type=kind)
 
 
+def _window(when):
+    """Fixed decision-time cohorts in US Eastern, never chosen by performance."""
+    minutes = when.hour * 60 + when.minute
+    if minutes < 585:
+        return "09:30-09:45"
+    if minutes < 600:
+        return "09:45-10:00"
+    if minutes < 630:
+        return "10:00-10:30"
+    if minutes < 660:
+        return "10:30-11:00"
+    return "11:00-close"
+
+
 def _replay(path, session, deadline):
     seen, paths = {}, defaultdict(list)
     last_roster = session.market_open
@@ -74,20 +90,40 @@ def _replay(path, session, deadline):
                         continue
                     candidate = dict(pick, time=when.isoformat(), observed_at=observed.isoformat())
                     position = Simulation(candidate, SOURCE, fallback_exit=arm)
-                    position.row.update(strategy=strategy, arm="after_10" if late else arm,
+                    position.row.update(strategy=strategy, arm="after_10" if late else arm, window=_window(when),
                                         post_entry=row.get("post_entry") is True)
-                    paths[pick["symbol"]].append(position)
+                    paths[pick["symbol"]].append((position, BudgetPath(position)))
         for event in _events(row, when):
             event["time"] = when
-            for position in paths.get(event["symbol"], ()):
+            for position, capital in paths.get(event["symbol"], ()):
                 position.observe(event)
-    return [position.result(session.market_close) for cohort in paths.values() for position in cohort]
+                capital.observe(event)
+    return [dict(position.result(session.market_close), capital=capital.result())
+            for cohort in paths.values() for position, capital in cohort]
 
 
 def _covered(rows, side):
     return {r["time"][:10]: r["net_per_share"] for r in rows
             if r["side"] == side and r["status"] == "closed" and not r["path_gap"]
             and r["borrow"] in ("confirmed", "not_required")}
+
+
+def _capital_days(rows):
+    return {r["time"][:10]: r["capital"] for r in rows if r["capital"]["status"] == "closed"
+            and not r["capital"]["path_gap"] and r["borrow"] in ("confirmed", "not_required")}
+
+
+def _capital(rows):
+    covered = list(_capital_days(rows).values())
+    opened = [r["capital"] for r in rows if r["capital"]["entry_shares"]]
+    result = dict(candidates=len(rows), entries=len(opened), covered_sessions=len(covered),
+                  unresolved=sum(c["status"] != "closed" for c in opened),
+                  gapped=sum(c["path_gap"] for c in opened),
+                  unverified_or_denied=sum(r["borrow"] not in ("confirmed", "not_required") for r in rows),
+                  net_win_rate=sum(c["net_usd"] > 0 for c in covered) / len(covered) if covered else None)
+    for key in ("net_per_dollar", "net_per_deployed_dollar", "net_usd", "allocated_fraction"):
+        result["mean_" + key] = sum(c[key] for c in covered) / len(covered) if covered else None
+    return result
 
 
 def _compare(rows):
@@ -102,21 +138,33 @@ def _compare(rows):
             report = metrics(sample)
             for side in SIDES:
                 net = _covered(sample, side)
-                report[side]["post_entry_scans"] = sum(r["side"] == side and r.get("post_entry") is True
-                                                      for r in sample)
+                picks = [r for r in sample if r["side"] == side]
+                report[side]["post_entry_scans"] = sum(r["post_entry"] for r in picks)
+                report[side]["capital"] = _capital(picks)
+                report[side]["capital_by_time_et"] = {
+                    slot: _capital([r for r in picks if r["window"] == slot])
+                    for slot in sorted({r["window"] for r in picks})}
+                if side == "short":
+                    report[side]["short_evidence"] = short_summary(picks)
                 report[side]["net_win_rate"] = sum(v > 0 for v in net.values()) / len(net) if net else None
                 if arm != "bracket":
-                    base = _covered(variants["bracket"], side)
+                    baseline = [r for r in variants.get("bracket", ()) if r["side"] == side]
+                    base = _covered(baseline, side)
                     paired = base.keys() & net.keys()
                     report[side].update(paired_sessions=len(paired), paired_net_delta_per_share=(
                         sum(net[d] - base[d] for d in sorted(paired)) / len(paired) if paired else None))
+                    other, initial = _capital_days(picks), _capital_days(baseline)
+                    paired = sorted(other.keys() & initial.keys())
+                    report[side]["capital"].update(paired_sessions=len(paired), paired_net_delta_per_dollar=(
+                        sum(other[d]["net_per_dollar"] - initial[d]["net_per_dollar"] for d in paired)
+                        / len(paired) if paired else None))
             result[strategy][arm] = report
     return result
 
 
 def _signature(path, session):
     stat = path.stat()
-    return f"{RULES}|{SLIP}|{FEE}|{session}|{stat.st_size}|{stat.st_mtime_ns}|{stat.st_ctime_ns}"
+    return f"{RULES}|{BUDGET}|{SLIP}|{FEE}|{session}|{stat.st_size}|{stat.st_mtime_ns}|{stat.st_ctime_ns}"
 
 
 @replay_calendar()
@@ -161,10 +209,16 @@ def build(root: Path, data: Path, now: datetime, *, seconds: float = 30) -> dict
             invalid.append(path.stem)
     status = ("incomplete" if invalid else "processing" if pending else
               "audited" if rows else "waiting_for_data")
+    audited = rows if status == "audited" else []
     return dict(status=status, rules=RULES, promotion_eligible=False, days=days, pending_days=pending,
-                invalid_days=invalid, strategies=_compare(rows) if status == "audited" else {},
+                invalid_days=invalid, reference_budget_usd=float(BUDGET),
+                strategies=_compare([r for r in audited if not r["post_entry"]]),
+                post_entry_strategies=_compare([r for r in audited if r["post_entry"]]),
                 method="First observed leader per strategy and direction. A fresh 10am comparison requires "
-                       "an earlier leader. One share, 30s entry deadline, sampled sides, 2 bps slippage and "
-                       "$0.005 fee per leg. Rates exclude gaps and unverified borrow. Exit alternatives use "
+                       "an earlier leader. Decisions after an entry are separate. One-share rates and independent "
+                       "full-budget simulations use a 30s first-book deadline, sampled depth, 2 bps slippage and "
+                       "$0.005 per share per leg. Capital includes idle cash in net per dollar. Chunks use fresh "
+                       "displayed depth, not guaranteed liquidity or a locate for that size. Fixed Eastern time "
+                       "windows use decision times. Rates exclude gaps and unverified borrow. Exit alternatives use "
                        "the same first entry. Paired deltas compare with the 3%/2% bracket on shared days. "
                        "No alternate path contributes an eligible session, logger result or promotion.")

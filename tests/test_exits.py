@@ -70,7 +70,7 @@ def test_opening_share_refusals_reduce_same_pick_and_protect_actual_fills(tmp_pa
                        confirmation=lambda _: SimpleNamespace(score=.9, passed=True, signals_present=4,
                                                               threshold=.5, base_threshold=.5))
     for _ in range(5):
-        broker.process_quote(Quote(symbol, *[Decimal(price)] * 3, Decimal(100000), Decimal(100000), asof=clock[0]))
+        broker.process_quote(Quote(symbol, *[Decimal(price)] * 3, Decimal(300000), Decimal(300000), asof=clock[0]))
         result = loop.run_once()
         assert not any(e.kind in {"error", "entry_blocked", "protection_failure_exit"} for e in result.events)
         if result.entries:
@@ -782,7 +782,10 @@ def test_real_recording_replays_the_bracket_target_and_lab_stresses_without_peak
     assert limited["target_exits"] == limited["main_trades"] == 1
     refused = next(item["result"] for item in report["stress"] if item["scenario"]["reject_brackets"])
     assert refused["target_exits"] == refused["trades"] == 1 and not refused["errors"] and not refused["open_exposure"]
-    assert set(report["blockers"]) == {"review_seed_gaps", "missing_final_boards"}
+    assert set(report["blockers"]) == {"review_seed_gaps", "missing_final_boards", "decision_reproduction"}
+    throttled = next(item["result"] for item in report["stress"] if item["scenario"]["throttle_brackets"])
+    assert throttled["protection_throttles"] == 2 and throttled["protection_gap_alerts"]
+    assert throttled["trades"] == 1 and not throttled["open_exposure"]
     assert report["published"] == {} and read_json(root / "lab-findings.json")["parameters"] == {}
     assert report["work"] == {"replays": 1 + len(STRESS_SCENARIOS), "cache_hits": 0, "skipped": 0}
     again = run_strategy_lab(root, config, data_dir=data, now=datetime(2026, 12, 10, 9, tzinfo=EASTERN))

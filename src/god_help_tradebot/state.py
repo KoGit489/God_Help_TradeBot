@@ -283,6 +283,12 @@ class EquityPerformanceStore:
                             or not allocation.get("started_at"))
                     ):
                         raise ValueError("invalid allocation share-limit reduction")
+                    if "last_depth_at" in allocation and datetime.fromisoformat(allocation["last_depth_at"]).utcoffset() is None:
+                        raise ValueError("undated allocation book")
+                    if "fallback_anchor" in allocation:
+                        anchor = Decimal(str(allocation["fallback_anchor"]))
+                        if not allocation.get("fallback") or not anchor.is_finite() or anchor <= 0:
+                            raise ValueError("invalid fallback price boundary")
                     budget = Decimal(str(allocation["budget"]))
                     if not budget.is_finite() or budget <= 0:
                         raise ValueError("invalid allocation budget")

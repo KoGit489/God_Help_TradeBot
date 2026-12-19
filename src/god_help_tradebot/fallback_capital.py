@@ -1,0 +1,155 @@
+"""Independent fallback budgets on observed executable depth. No broker or account access."""
+
+from datetime import timedelta
+from decimal import Decimal
+
+from .execution_evidence import fresh, observed_quote, source_time
+from .exits import FALLBACK_STOP, FALLBACK_TARGET, MAX_QUOTE_AGE_SECONDS
+from .monitor import MonitorLoop
+from .paper import WEBULL_DEPTH_BASIS
+from .risk import OPENING_CHUNK_LIMIT, allocation_quantity, depth_chunk
+from .shadow_sim import CONFIG, FEE, SLIP, _number
+
+
+BUDGET = Decimal("100000")  # Same reference capital as the execution backtester.
+ZERO = Decimal("0")
+
+
+class BudgetPath:
+    """One independent campaign per comparison. New chunks require distinct fresh books.
+
+    Limit fills consume the target chunk first. After an exit starts, any remainder
+    needs subsequent observed market depth. No fills can use the next session.
+    """
+
+    def __init__(self, sample):
+        self.sample = sample
+        self.sign = sample.sign
+        self.entries = self.exits = self.chunks = self.exit_books = 0
+        self.spent = self.returned = ZERO
+        self.sizes = set()
+        self.target = self.stop = None
+        self.target_size = 0
+        self.last_book = self.last_receipt = self.previous = self.last_trade = None
+        self.reason = self.triggered = None
+        self.gap = self.adding_done = False
+
+    def _entry(self, q, now):
+        # The one-share path decides whether there was an admissible first book.
+        if self.adding_done or now >= self.sample.session.exit_time or not all(
+                CONFIG.accepts_price(float(x)) for x in (q.last, q.ask, q.bid)):
+            return
+        short = self.sample.short
+        price = (q.bid if short else q.ask) * (1 + self.sign * SLIP)
+        remaining = BUDGET - self.spent
+        funded = allocation_quantity(remaining, max(q.ask, price), remaining)
+        if not funded:
+            self.adding_done = True
+            return
+        size = depth_chunk(min(OPENING_CHUNK_LIMIT, funded), q.bid_volume if short else q.ask_volume)
+        while size in self.sizes:
+            size -= 1
+        if not size:
+            return
+        self.sizes.add(size)
+        self.entries += size
+        self.chunks += 1
+        self.spent += size * price
+        self.last_change = now
+        if self.sample.policy != "close_only":
+            target = MonitorLoop._leg_price(price * (1 + self.sign * FALLBACK_TARGET), up=not short)
+            stop = MonitorLoop._leg_price(price * (1 - self.sign * FALLBACK_STOP), up=not short)
+            # Only the first reachable leg matters. Earlier fills retain their own brackets.
+            if self.target is None or self.sign * (target - self.target) < 0:
+                self.target, self.target_size = target, size
+            elif target == self.target:
+                self.target_size += size
+            if self.stop is None or self.sign * (stop - self.stop) > 0:
+                self.stop = stop
+
+    def _guard(self, now, q, touch, crossed):
+        if now >= self.sample.session.exit_time:
+            return "closing_minute"
+        if self.sample.policy == "close_only":
+            return None
+        trigger = touch if q.reference_price_basis == WEBULL_DEPTH_BASIS else q.last
+        if self.sign * (trigger - self.stop) <= 0:
+            return "stop"
+        if self.sign * (crossed - self.target) >= 0:
+            return "target"
+        if self.sample.policy == "bracket":
+            return None
+        basis = self.spent / self.entries
+        gain = self.sign * (crossed - basis)
+        if self.sample.policy == "stalled":
+            if now - self.sample.entered >= timedelta(minutes=30) and gain <= 2 * FEE:
+                return "stalled"
+        elif gain >= basis * FALLBACK_TARGET / 2:
+            raw = ((basis + self.sign * 2 * FEE) / (1 - self.sign * SLIP)
+                   if self.sample.policy == "breakeven" else touch * (1 - self.sign * FALLBACK_STOP))
+            stop = MonitorLoop._leg_price(raw, up=not self.sample.short)
+            if self.sign * (stop - self.stop) > 0 and self.sign * (touch - stop) > 0:
+                self.stop, self.last_change = stop, now
+        return None
+
+    def observe(self, event):
+        if not self.sample.entry or self.entries and self.exits == self.entries:
+            return
+        now, stamp = event["time"], source_time(event.get("asof"))
+        if (not fresh(stamp, now, MAX_QUOTE_AGE_SECONDS)
+                or not self.sample.start <= stamp <= now < self.sample.session.market_close
+                or self.last_receipt and now < self.last_receipt
+                or self.entries and stamp <= self.last_change
+                or self.triggered and stamp < self.triggered):
+            return
+        self.last_receipt = now
+        if event["type"] == "trade" and self.stop is not None and not self.reason:
+            if (self.last_trade and stamp < self.last_trade or now >= self.sample.session.exit_time
+                    or any(event.get(k, False) is not False for k in ("synthetic", "inferred"))):
+                return
+            price = _number(event.get("price"))
+            if price and _number(event.get("volume")):
+                self.last_trade = stamp
+                if self.sign * (price - self.stop) <= 0:
+                    self.reason, self.triggered = "stop", now
+            return
+        if event["type"] != "quote" or self.last_book and stamp <= self.last_book:
+            return
+        q = observed_quote(event, now)
+        if not q:
+            return
+        self.last_book = stamp
+        if self.previous:
+            self.gap |= not fresh(self.previous, now, MAX_QUOTE_AGE_SECONDS)
+        self.previous = now
+        if self.entries == 0:
+            self._entry(q, now)
+            return
+        touch = q.ask if self.sample.short else q.bid
+        crossed = touch * (1 - self.sign * SLIP)
+        if not self.reason:
+            self.reason = self._guard(now, q, touch, crossed)
+            if self.reason:
+                self.triggered = now
+        if not self.reason:
+            self._entry(q, now)
+            return
+        remaining = self.entries - self.exits
+        if self.reason == "target" and not self.exits:
+            remaining, crossed = min(remaining, self.target_size), self.target
+        size = depth_chunk(min(OPENING_CHUNK_LIMIT, remaining), q.ask_volume if self.sample.short else q.bid_volume)
+        if size:
+            self.returned += size * crossed
+            self.exits += size
+            self.exit_books += 1
+
+    def result(self):
+        row = dict(budget_usd=float(BUDGET), entry_shares=self.entries, exit_shares=self.exits,
+                   entry_chunks=self.chunks, exit_books=self.exit_books, exit=self.reason,
+                   allocated_fraction=float(self.spent / BUDGET), path_gap=self.gap,
+                   status="unresolved" if self.entries else "no_entry_book")
+        if self.entries and self.entries == self.exits:
+            net = self.sign * (self.returned - self.spent) - 2 * FEE * self.entries
+            row.update(status="closed", net_usd=float(net), net_per_dollar=float(net / BUDGET),
+                       net_per_deployed_dollar=float(net / self.spent))
+        return row

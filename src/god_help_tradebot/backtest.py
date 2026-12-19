@@ -42,6 +42,7 @@ from .config import BotConfig, regular_session_strategy
 from .execution_evidence import (ENTRY_CHAIN_SECONDS, align_observations, entry_report_known, executable, fresh,
                                  observed_borrow, observed_quote, source_time)
 from .monitor import FORCED_EXIT_TRIGGERS, LoopEvent, LoopSummary, MonitorLoop
+from .decision_trace import DecisionTrace, audit_counts, compare
 from .paper import OrderSide, OrderStatus, OrderType, PaperOrder, PaperBroker, Position, Quote
 from .peak import PeakBar
 from .peakstudies import STUDY_RULES, clean_peak_input, valid_bar
@@ -325,6 +326,7 @@ class ExecutionStress:
     reject_stops: bool = False
     # Webull refuses the take-profit/stop-loss position bracket: protection degrades to a plain stop.
     reject_brackets: bool = False
+    throttle_brackets: int = 0
     share_limit: int = MAX_ORDER_QUANTITY
     capital_multiplier: int = 1
 
@@ -539,6 +541,7 @@ class ResearchBroker(_ReplayBroker):
         self.order_attempts = 0
         self.rejected_sizes: dict[str, int] = {}
         self.share_limit_rejections = 0
+        self.protection_throttles = 0
         self.max_entry_request = 0
         self.extended_entries = 0
         self.reduced_entry: Callable[[str, OrderSide], bool] | None = None
@@ -612,6 +615,9 @@ class ResearchBroker(_ReplayBroker):
         if quantity > min(self.stress.share_limit, MAX_ORDER_QUANTITY):
             self.share_limit_rejections += 1
             raise RuntimeError("OPENAPI_SIM_REJECTION: OPENAPI_ORDER_RISK_RULE_SHARES")
+        if self.protection_throttles < self.stress.throttle_brackets:
+            self.protection_throttles += 1
+            raise RuntimeError("HTTP 429, Code: TOO_MANY_REQUESTS")
         if self.stress.reject_brackets or self.stress.reject_stops:
             raise RuntimeError("OPENAPI_SIM_REJECTION: modeled position bracket rejection")
         if self.stress.reject_every and self.order_attempts % self.stress.reject_every == 0 and not self.settling:
@@ -766,6 +772,12 @@ class _RecordedMonitor(MonitorLoop):
     recorded_decisions = False
     trend_gaps = 0
     roster_observed_at: datetime | None = None
+    trace: DecisionTrace | None = None
+
+    def _stage_quote(self, symbol, stage, cohort_quote):
+        if self.trace is not None:
+            return self.trace.take(stage, symbol, self._now())
+        return super()._stage_quote(symbol, stage, cohort_quote)
 
     def _snapshot_time(self) -> datetime:
         return self.roster_observed_at or self._now()
@@ -1002,6 +1014,8 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     exit_quote_gaps = 0
     entry_quote_gaps = 0
     share_limit_retries = 0
+    audit = audit_counts()
+    depth_slices = protection_gaps = 0
     flat_by_day: dict[str, bool] = {}
 
     def confirmation(symbol: str, direction: str = "bullish") -> Any:
@@ -1095,7 +1109,10 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         if isinstance(outcome, dict):
             symbol = outcome.get("symbol")
             previous = outcome.get("prior_fills", [])
-            if isinstance(symbol, str) and symbol not in loop.known_borrow and isinstance(previous, list):
+            # A positive borrow observation cannot expand an order-specific fill.
+            # An explicit denial still prevents the replay from borrowing.
+            if (isinstance(symbol, str) and loop.known_borrow.get(symbol) is not False
+                    and isinstance(previous, list)):
                 fills: list[tuple[datetime, int]] = []
                 for fill in [*previous, outcome]:
                     if not isinstance(fill, dict):
@@ -1213,6 +1230,9 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         loop.selection_checks = (dict(step.get("selection_checks", {})) if checks
                                  and (loop.recorded_decisions or "selection_checks" in step) else None)
         broker.rejected_sizes = step.get("rejected_sizes", {}) if checks else {}
+        loop.trace = (DecisionTrace(step["decision_trace"], when, loop.roster_observed_at, spread_multiplier,
+                                    allocation=loop.allocation_check, final_books=step.get("quotes", []))
+                      if checks and "decision_trace" in step else None)
         if loop.selection_checks is not None:
             # An earlier poll's cached book cannot stand in for this comparison.
             for symbol in {s.symbol for s in snapshots} | set(loop.selection_checks):
@@ -1230,11 +1250,20 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             # A watcher book between scans must not consume a consecutive confirmation pass.
             poll = (loop.run_once() if loop.decision_poll or ledger.data["active"] or ledger.data["orders"]
                     or ledger.data.get("allocation") or loop.exit_plans else LoopSummary())
+            replayed = []
             for entry in poll.entries:
                 record = ledger.data["orders"][ledger.key(entry)]
+                replayed.append(dict(symbol=entry.symbol, side=entry.side.value, quantity=entry.quantity,
+                                     fallback=bool(record.get("fallback"))))
                 entries.append((entry, "fallback" if record.get("fallback") else "main"))
+            if checks and (loop.recorded_decisions or "decision_trace" in step):
+                compare(audit, loop.trace, replayed, allocation=loop.allocation_check)
             for event in poll.events:
-                if event.kind == "entry":
+                if event.kind == "entry_depth_slice":
+                    depth_slices += 1
+                elif event.kind == "protection_gap":
+                    protection_gaps += 1
+                elif event.kind == "entry":
                     intent_times[event.symbol] = when.isoformat()
                 elif event.kind == "error":
                     errors += 1
@@ -1309,7 +1338,9 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         {"main": True, "direction": trade["direction"], **main_outcomes(trade, fee)} for trade in main_completed])
     realized_targets = sum(group["realized_targets"] for group in sides.values())
     return {**({"logger_evidence": evidence, "review_seed_gaps": seed_gap} if evidence is not None else {}),
-            "borrow_gaps": loop.borrow_gaps, "main_by_side": sides,
+            "borrow_gaps": loop.borrow_gaps, "main_by_side": sides, "decision_audit": audit,
+            "entry_depth_slices": depth_slices, "protection_throttles": broker.protection_throttles,
+            "protection_gap_alerts": protection_gaps,
             "trades": len(completed), "net_pnl": float(gross - broker.costs + income), "drawdown": float(drawdown),
             "main_trades": len(main_completed), "fallback_trades": len(completed) - len(main_completed),
             "target_exits": target_exits,

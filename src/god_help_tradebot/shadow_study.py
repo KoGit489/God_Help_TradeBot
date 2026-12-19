@@ -15,12 +15,12 @@ from . import preopen_history, recent_ticks, tick_history
 from .history_backfill import off_hours
 from .research import read_json, write_json
 from .schedule import EASTERN, get_trading_session, replay_calendar
-from .shadow_replay import metrics, profiles, replay, requests
+from .shadow_replay import delay_study, metrics, profiles, replay, requests
 from .shadow_sim import RULES, candidate_inputs, simulate
 
 
 def _signature(paths, config):
-    digest = sha256((RULES + str(config)).encode())
+    digest = sha256((RULES + "/entry-delays-v1/" + str(config)).encode())
     for path in paths:
         if path.exists():
             stat = path.stat()
@@ -157,6 +157,13 @@ def refresh(root: Path, data: Path, now: datetime, *, seconds: float = 90):
     else:
         payload["main_research"] = {"status": "waiting_for_history", "promotion_eligible": False}
     payload["fallback_research"] = fallback_study.build(root, data, now, seconds=min(30, max(0, deadline - monotonic())))
+    from .borrow_evidence import report as short_report
+    from .observed_specialists import observed_specialists
+    payload["short_evidence"] = short_report(root, data, now, recorded)
+    payload["entry_delays"] = {group: delay_study([r for r in recorded if r["cohort"] == group])
+                               for group in ("forward", "archived_scan")}
+    payload["observed_specialists"] = observed_specialists(root, count, recorded, data,
+                                                         seconds=min(10, max(0, deadline - monotonic())))
     payload["fingerprint"] = sha256(json.dumps({k: v for k, v in payload.items() if k != "generated_at"},
                                                 sort_keys=True).encode()).hexdigest()
     write_json(directory / "summary.json", payload)

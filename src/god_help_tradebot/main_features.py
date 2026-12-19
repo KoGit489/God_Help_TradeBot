@@ -25,6 +25,8 @@ CONTEXT = ("gap", "premarket_volume", "premarket_location", "premarket_range", "
            "same_time_volume_ratio", "premarket_print_fraction", "relative_strength")
 FIELDS = (*CONTEXT, *(f"{name}_{window}m" for window in WINDOWS for group in FAMILIES.values() for name in group))
 SPECIALISTS = {"long": ("prepop", "up_continuation", "rebound"), "short": ("predrop", "down_continuation", "fade")}
+ADDITIONAL = {"long": ("breakout", "turnover_expansion"), "short": ("breakdown", "turnover_contraction")}
+SETUPS = {side: (*names, *ADDITIONAL[side]) for side, names in SPECIALISTS.items()}
 Print = tuple[float, float, float, float, float]
 
 
@@ -78,9 +80,10 @@ def _window(rows: list[Print]) -> dict[str, float]:
 
 def features(prints: dict[float, Print], bell: datetime, previous_close: float | None, prior: float | None,
              previous_volumes: list[float], market_return: float | None) -> dict[str, float]:
-    """Use only completed positive-volume bars, never later gap fills or session extrema."""
+    """The supplied cutoff may precede the bell. Only completed positive-volume bars count."""
     end = int(bell.timestamp())
     start = int(bell.replace(hour=4, minute=0).timestamp())
+    expected = (end - start) // 300
     rows = {t: row for t, row in prints.items() if start <= t <= end - 300 and t % 300 == 0 and row[4] > 0}
     if end - 300 not in rows:
         return {}
@@ -89,7 +92,7 @@ def features(prints: dict[float, Print], bell: datetime, previous_close: float |
     result = {
         "premarket_volume": sum(r[4] for r in rows.values()),
         "premarket_range": (high / low - 1) * 100,
-        "premarket_print_fraction": len(rows) / 66,
+        "premarket_print_fraction": len(rows) / expected,
     }
     if previous_close:
         result["gap"] = (last / previous_close - 1) * 100
@@ -97,7 +100,7 @@ def features(prints: dict[float, Print], bell: datetime, previous_close: float |
         result["prior_session_range"] = prior
     if high > low:
         result["premarket_location"] = (last - low) / (high - low)
-    if len(rows) == 66:
+    if len(rows) == expected:
         if len(previous_volumes) >= 3:
             result["same_time_volume_ratio"] = result["premarket_volume"] / (sum(previous_volumes) / len(previous_volumes))
         if market_return is not None:
@@ -108,6 +111,57 @@ def features(prints: dict[float, Print], bell: datetime, previous_close: float |
             break
         local = _window([rows[t] for t in stamps])
         result.update({f"{k}_{minutes}m": v for k, v in local.items() if isfinite(v)})
+    return result
+
+
+def interval_volumes(prints: dict[float, Print], cutoff: datetime) -> dict[int, float]:
+    """Complete, clock-aligned five-minute intervals ending at the same local time each day."""
+    end = int(cutoff.timestamp())
+    totals, volume = {}, 0.
+    for minutes in range(5, WINDOWS[-1] + 1, 5):
+        row = prints.get(end - minutes * 60)
+        if row is None or row[4] <= 0:
+            break
+        volume += row[4]
+        if minutes in WINDOWS:
+            totals[minutes] = volume
+    return totals
+
+
+def matched_volume(current, history, minimum: int = 3) -> tuple[int, int, float] | None:
+    """Prefer the longest observable window, independently of the ratio or any later move."""
+    for minutes in reversed(WINDOWS):
+        if minutes not in current:
+            continue
+        previous = [day[minutes] for day in history if minutes in day]
+        if len(previous) >= minimum:
+            return minutes, len(previous), current[minutes] / median(previous)
+    return None
+
+
+def context(prints: dict[float, Print], cutoff: datetime) -> dict[str, float]:
+    """Comparisons from adjacent complete windows. No fabricated zeros for missing bars."""
+    end = int(cutoff.timestamp())
+    result = {}
+    stamps = range(end - 1800, end, 300)
+    if not all(t in prints and prints[t][4] > 0 for t in stamps):
+        return result
+    bars = [prints[t] for t in stamps]
+    first, last = bars[:3], bars[3:]
+
+    def dollar_volume(block):
+        return sum((h+l+c)/3*v for _, h, l, c, v in block)
+
+    def width(block):
+        return max(r[1] for r in block) - min(r[2] for r in block)
+
+    result["volume_share"] = sum(r[4] for r in last) / sum(r[4] for r in bars)
+    result["turnover_share"] = dollar_volume(last) / dollar_volume(bars)
+    if width(first) + width(last):
+        result["range_share"] = width(last) / (width(first) + width(last))
+    # Require the close to break a pre-existing range, not just an intrabar wick.
+    result["break"] = (1 if bars[-1][3] > max(r[1] for r in bars[:-1]) else
+                       -1 if bars[-1][3] < min(r[2] for r in bars[:-1]) else 0)
     return result
 
 
@@ -134,6 +188,11 @@ def detect(values: dict[str, float], side: str, config: BotConfig) -> Read | Non
         return None
     if sign * values["signed_volume_15m"] <= 0 or sign * values["return_15m"] <= 0:
         return None
+    return Read(model, _score(values, side, quiet=model == quiet))
+
+
+def _score(values: dict[str, float], side: str, *, quiet: bool = False) -> float:
+    sign = 1 if side == "long" else -1
 
     # Median across horizons, then an equal-weight vote per family. The remaining
     # indicators are measured for coverage/redundancy auditing, never searched for
@@ -145,7 +204,23 @@ def detect(values: dict[str, float], side: str, config: BotConfig) -> Read | Non
     trend = (aligned("efficiency"), aligned("above_mean"), aligned("return"))
     pressure = (aligned("signed_volume"), aligned("money_flow"), aligned("body_balance"))
     activity = (aligned("volume_lift", 1, 1), aligned("volume_trend", 0, 1),
-                values.get("same_time_volume_ratio", 0) > 1)
+                values.get("same_time_volume_ratio", values.get("matched_interval_volume_ratio", 0)) > 1)
     structure = (aligned("vs_vwap"), aligned("location", .5),
-                 aligned("range_expansion", 1, -1 if model == quiet else 1))
-    return Read(model, sum(sum(votes) / len(votes) for votes in (trend, pressure, activity, structure)) / 4)
+                 aligned("range_expansion", 1, -1 if quiet else 1))
+    return sum(sum(votes) / len(votes) for votes in (trend, pressure, activity, structure)) / 4
+
+
+def nominees(values: dict[str, float], side: str, config: BotConfig) -> list[Read]:
+    """A ticker may qualify for several setups. Turnover is observed volume, never book depth."""
+    base = detect(values, side, config)
+    results = [base] if base else []
+    sign = 1 if side == "long" else -1
+    if (values.get("premarket_volume", 0) < config.min_average_volume
+            or sign * values.get("return_15m", 0) <= 0 or sign * values.get("signed_volume_15m", 0) <= 0):
+        return results
+    breakout, turnover = ADDITIONAL[side]
+    if values.get("break") == sign and values.get("volume_share", 0) > .5:
+        results.append(Read(breakout, _score(values, side)))
+    if sign * (values.get("turnover_share", .5) - .5) > 0:
+        results.append(Read(turnover, _score(values, side)))
+    return results

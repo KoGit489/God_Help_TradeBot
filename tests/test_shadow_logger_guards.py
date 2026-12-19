@@ -70,7 +70,7 @@ def test_diagnostic_markers_and_inconsistent_wins_block_joint_search(kind):
 
 
 def test_persisted_promotion_cannot_substitute_training_days_or_reshuffle_logger_batches(tmp_path):
-    days = rd.trading_days(77)
+    days = rd.trading_days(89)
     data, root = tmp_path / "data", tmp_path / "research"
     for day in days[:68]:
         rd.write_day(data, day)
@@ -98,7 +98,7 @@ def test_persisted_promotion_cannot_substitute_training_days_or_reshuffle_logger
     trial = copy.deepcopy(p)
     trial["evidence"]["shadow"]["promotion_eligible"] = False
     assert not valid_promotion(trial)
-    # A ninth day after the earliest sufficient prefix cannot be added to a persisted test.
+    # An extra day after the earliest sufficient prefix cannot be added to a persisted test.
     trial = copy.deepcopy(p)
     shadow = trial["evidence"]["shadow"]
     extra = next_trading_day(days[-1]).isoformat()

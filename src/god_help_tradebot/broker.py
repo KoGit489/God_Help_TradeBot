@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import uuid
 from collections import deque
 from dataclasses import dataclass, replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from time import monotonic
@@ -13,6 +14,7 @@ from typing import Any, Mapping, Protocol, runtime_checkable
 
 from .paper import (STOP_LOSS_LEG, TAKE_PROFIT_LEG, WEBULL_DEPTH_BASIS, OrderSide, OrderStatus, OrderType,
                     PaperOrder, Position, Quote, reserved_covers)
+from .placement import retry_delay
 
 
 @dataclass(frozen=True)
@@ -418,6 +420,7 @@ class WebullSandboxBroker:
         response = self.session.trade_client.order_v3.place_order(
             self._resolve_account_id(), [payload]
         )
+        _check_order_throttle(response)
         status = getattr(response, "status_code", None)
         if status != 200:
             error = response.json()
@@ -595,6 +598,7 @@ class WebullSandboxBroker:
         response = self.session.trade_client.order_v3.place_order(
             self._resolve_account_id(), [target, stop], client_combo_order_id=combo
         )
+        _check_order_throttle(response)
         status = getattr(response, "status_code", None)
         if status != 200:
             try:
@@ -696,6 +700,7 @@ class WebullSandboxBroker:
         self._require_session()
         self._short_snapshot = None
         response = self.session.trade_client.account_v2.get_account_position(self._resolve_account_id())
+        _check_order_throttle(response)
         positions: dict[str, Position] = {}
         short_equities: dict[str, int] = {}
         for record in _payload_records(response, strict=True):
@@ -738,9 +743,11 @@ class WebullSandboxBroker:
         except Exception as error:
             if not getattr(self, "opening_strategy", False) or not is_rate_limit_error(error):
                 raise
-            self._depth_retry_at = monotonic() + 60
+            delay = max(60, retry_delay(error, 1, datetime.now(timezone.utc)))
+            self._depth_retry_at = monotonic() + delay
             logging.getLogger("god_help_tradebot").warning(
-                "[depth_wait] depth endpoint throttled; pausing book requests for 60s, continuing order reconciliation")
+                "[depth_wait] depth endpoint throttled; pausing book requests for %gs, continuing order reconciliation",
+                delay)
             return None
 
     def reset_depth_budget(self) -> None:
@@ -778,6 +785,7 @@ class WebullSandboxBroker:
         response = self.session.data_client.market_data.get_quotes(
             ticker, US_STOCK_CATEGORY, depth=1, overnight_required=session == "NIGHT",
         )
+        _check_order_throttle(response)
         if response.status_code != 200:
             raise RuntimeError(f"Webull quote request failed; HTTP Status: {response.status_code}")
         payload = response.json()
@@ -909,6 +917,7 @@ class WebullSandboxBroker:
         response = self.session.trade_client.order_v3.cancel_order(
             self._resolve_account_id(), client_order_id
         )
+        _check_order_throttle(response)
         status = getattr(response, "status_code", None)
         if status != 200:
             if status == 417:
@@ -954,6 +963,7 @@ class WebullSandboxBroker:
         response = self.session.trade_client.order_v3.get_order_detail(
             self._resolve_account_id(), client_order_id
         )
+        _check_order_throttle(response)
         if response.status_code != 200:
             raise RuntimeError(f"Webull order detail failed; HTTP Status: {response.status_code}")
         payload = response.json()
@@ -983,6 +993,7 @@ class WebullSandboxBroker:
         if getattr(self, "opening_strategy", False) and len(self.open_orders()) > 1:
             # One batch for working chunks. Disappearance is NOT a fill or a cancellation.
             response = self.session.trade_client.order_v3.get_order_open(self._resolve_account_id(), page_size=100)
+            _check_order_throttle(response)
             if response.status_code != 200:
                 raise RuntimeError(f"Webull open orders failed; HTTP Status: {response.status_code}")
             records = response.json()
@@ -1166,6 +1177,7 @@ class WebullSandboxBroker:
             if cursor is not None:
                 params["last_client_order_id"] = cursor
             response = self.session.trade_client.order_v3.get_order_open(account_id, **params)
+            _check_order_throttle(response)
             if response.status_code != 200:
                 if is_service_unavailable_error(response):
                     raise ServiceUnavailableError("Webull open-order verification returned HTTP 503")
@@ -1249,8 +1261,36 @@ class ServiceUnavailableError(RuntimeError):
     status_code = 503
 
 
+class OrderRateLimit(RuntimeError):
+    """Definite HTTP throttle, including non-JSON responses. Retain no sensitive headers."""
+
+    status_code = 429
+
+    def __init__(self, headers: Any):
+        super().__init__("Webull API returned HTTP 429")
+        self.retry_after = ((headers.get("Retry-After") or headers.get("retry-after"))
+                            if hasattr(headers, "get") else None)
+
+
+def _check_order_throttle(response: Any) -> None:
+    if str(getattr(response, "status_code", "")) == "429":
+        raise OrderRateLimit(getattr(response, "headers", None))
+
+
+def is_placement_throttle(error: Exception) -> bool:
+    """Never treat an ambiguous transport error as an unprocessed placement."""
+    if isinstance(error, (TimeoutError, ConnectionError)):
+        return False
+    for source in (error, getattr(error, "response", None)):
+        status = getattr(source, "http_status", None) or getattr(source, "status_code", None)
+        if status is not None:
+            return str(status) == "429"
+    match = re.search(r"HTTP(?: STATUS)?:?\s*(\d{3})", str(error).upper())
+    return match.group(1) == "429" if match else is_rate_limit_error(error)
+
+
 def is_rate_limit_error(error: Exception) -> bool:
-    status = getattr(error, "http_status", getattr(error, "status_code", None))
+    status = getattr(error, "http_status", None) or getattr(error, "status_code", None)
     if status is not None and str(status) == "429":
         return True
     code = getattr(error, "error_code", getattr(error, "code", ""))

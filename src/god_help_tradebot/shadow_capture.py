@@ -22,6 +22,7 @@ from uuid import uuid4
 
 from .autoscreen import discover_market_snapshots
 from .broker import US_STOCK_CATEGORY, WEBULL_REGION, WEBULL_SANDBOX_ENDPOINT, WebullSessionConfig, is_rate_limit_error
+from .borrow_evidence import ProfileReader
 from .execution_evidence import executable, fresh, observed_borrow, source_time
 from .fallback import FALLBACK_RULES, FallbackEngine, shadow_slots
 from .historical_inputs import valid_symbol
@@ -63,8 +64,9 @@ def _ranked(main, snapshots, config):
 class CaptureDay:
     """Single writer. Preserve the first view per symbol and direction across restarts."""
 
-    def __init__(self, directory: Path, session):
+    def __init__(self, directory: Path, session, profiles=None):
         self.session = session
+        self.profiles = profiles
         self.seen = set()
         self.watched = {}
         self.fallback_seen = {}
@@ -162,6 +164,11 @@ class CaptureDay:
                        evidence=p.evidence) for p in picks if valid_symbol(p.symbol) and len(p.symbol) <= 20]
         selected = shadow_slots(roster, when, self.session, self.fallback_seen)
         if selected:
+            if self.profiles:
+                facts = self.profiles.latest(when, [p["symbol"] for p in selected if p["side"] == "short"])
+                for pick in selected:
+                    if pick["side"] == "short" and pick["symbol"] in facts:
+                        pick["short_evidence"] = facts[pick["symbol"]]
             self._write(dict(time=when.isoformat(), observed_at=observed.isoformat(), rules=FALLBACK_RULES,
                              picks=selected, source="webull_sandbox_scan", post_entry=post_entry), fallback=True)
             for pick in selected:
@@ -204,6 +211,10 @@ class CaptureDay:
             if key in self.seen:
                 continue
             watched = symbol in self.watched or len(self.watched) < WATCH_LIMIT
+            if self.profiles and row["side"] == "short":
+                facts = self.profiles.latest(when, [symbol])
+                if symbol in facts:
+                    row["short_evidence"] = facts[symbol]
             try:
                 self._write(dict(row, time=when.isoformat(), observed_at=observed.isoformat(), watched=watched))
             except (ValueError, TypeError):
@@ -371,8 +382,9 @@ def _market_only(config):
 class _PostEntry:
     """Continue sampling the same screener after a confirmed trade, without consuming depth requests."""
 
-    def __init__(self, config, session, events, stop):
+    def __init__(self, config, session, events, stop, profiles=None):
         self.config, self.session, self.events, self.stop = config, session, events, stop
+        self.profiles = profiles
         self.cutoff = min(session.exit_time, session.market_open + timedelta(minutes=95))
         self.seeds = {}
         self.worker = None
@@ -423,6 +435,8 @@ class _PostEntry:
                         next_scan = received + timedelta(minutes=1)
                         continue
                     engine.rank(scan.snapshots, received, strategy)
+                    if self.profiles:
+                        self.profiles.offer(received, [s.symbol for s in scan.snapshots])
                     if engine.shadow:
                         self.events.put_nowait(("fallback", received, start, tuple(engine.shadow), True))
                 except Exception as error:
@@ -446,6 +460,7 @@ class ShadowCapture:
         self.stop = Event()
         self.events = Queue(maxsize=512)
         self.survey = None
+        self.profiles = None
 
     def tick(self, when):
         local = when.astimezone(EASTERN)
@@ -455,13 +470,22 @@ class ShadowCapture:
         if session and session.market_open - timedelta(minutes=1) <= local < session.market_close + MAX_DELAY:
             self.day = local.date()
             self.events = Queue(maxsize=512)
-            self.survey = _PostEntry(self.config, session, self.events, self.stop)
+            self.profiles = ProfileReader(self.config, session, self.stop)
+            self.survey = _PostEntry(self.config, session, self.events, self.stop, self.profiles)
             self.writer = Thread(target=self._run, args=(session, self.events), daemon=True, name="shadow-writer")
             self.writer.start()
 
+    def prefetch(self, when, snapshots):
+        self.tick(when)
+        if self.profiles and not self.stop.is_set():
+            self.profiles.offer(when.astimezone(EASTERN), [s.symbol for s in snapshots])
+
+    def short_evidence(self, when, symbols):
+        return self.profiles.latest(when, symbols) if self.profiles else {}
+
     def seed(self, when, snapshots):
         """Carry the pre-entry observations across the handoff, never any account or order data."""
-        self.tick(when)
+        self.prefetch(when, snapshots)
         if self.survey and not self.stop.is_set():
             self.survey.seed(when.astimezone(EASTERN), snapshots)
 
@@ -496,7 +520,7 @@ class ShadowCapture:
     def _run(self, session, events):
         stream = None
         try:
-            day = CaptureDay(self.data_dir, session)
+            day = CaptureDay(self.data_dir, session, self.profiles)
             stream = _Stream(self.config, day, events)
             while not self.stop.is_set() and datetime.now(EASTERN) < session.market_close + MAX_DELAY:
                 stream.update()

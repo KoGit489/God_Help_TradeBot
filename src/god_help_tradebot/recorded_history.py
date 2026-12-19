@@ -37,7 +37,7 @@ from .schedule import EASTERN, REDUCED_WINDOW, get_trading_session, opening_entr
 from .selection_signals import completed_backfill, validate
 from .state import replace_state_file
 
-COMPACT_VERSION = 13
+COMPACT_VERSION = 14
 CAPTURE_BEFORE_OPEN = timedelta(minutes=60)
 CAPTURE_AFTER_CLOSE = timedelta(minutes=5)
 MAX_LINE_BYTES = 4 * 1024 * 1024
@@ -120,7 +120,7 @@ class _Group:
     """One replay step in the making: the lines of a single entry attempt, or a single hold-poll quote."""
 
     __slots__ = ("start", "time", "snapshots", "quotes", "confirmations", "selection_checks", "rejected_sizes",
-                 "short_token")
+                 "short_token", "decision_trace")
 
     def __init__(self, when: datetime, snapshots: list[Any], quotes: list[dict[str, Any]]) -> None:
         self.start = self.time = when
@@ -130,6 +130,7 @@ class _Group:
         self.selection_checks: dict[str, str] | None = None
         self.rejected_sizes: dict[str, int] = {}
         self.short_token: str | None = None
+        self.decision_trace = None
 
 
 class _DayBuilder:
@@ -270,6 +271,15 @@ class _DayBuilder:
                 self.drop("bad_selection_checks")
                 return
             group.selection_checks = checks
+            if "decision_trace" in row:
+                from .decision_trace import DecisionTrace
+                trace = DecisionTrace(row["decision_trace"], when, None if allocation else group.start,
+                                      allocation=allocation, final_books=quotes)
+                if trace.gaps:
+                    self.drop("bad_decision_trace")
+                    group.decision_trace = {}
+                else:
+                    group.decision_trace = row["decision_trace"]
             request = row.get("short_request")
             if isinstance(request, dict):
                 token, symbol, quantity = request.get("token"), request.get("symbol"), request.get("quantity")
@@ -448,6 +458,8 @@ class _DayBuilder:
             if rows and group.start != when:
                 step["roster_observed_at"] = group.start.isoformat()
             step["selection_checks"] = group.selection_checks
+            if group.decision_trace is not None:
+                step["decision_trace"] = group.decision_trace
             step["rejected_sizes"] = group.rejected_sizes
             if group.short_token:
                 step["short_token"] = group.short_token

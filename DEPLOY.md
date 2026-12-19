@@ -2,6 +2,19 @@
 
 Runs the bot 24/7 without your home PC. Sandbox-only; live trading stays off.
 
+## Paper order protection
+
+A definite placement throttle pauses new orders across the paper account. Retry
+delays start at 5 seconds and double to 60 seconds, respecting a longer `Retry-After`.
+The deadline survives restart. The monitor continues reading holdings, fills and
+fresh books when available. It latches software exit signals during the pause.
+A separate account-read delay permits observation only. The single order owner
+must verify open orders and positions before sending another order.
+
+Inspect `protection_gap`, `placement_unverified`, `placement_reconciled` and
+`protection_restored` in the service log. A gap can leave shares temporarily
+without broker protection. A requested exit can be delayed while writes are blocked.
+
 ## Webull Account Outages
 
 HTTP 503 during startup account verification or the main positions read pauses
@@ -81,6 +94,10 @@ installed bot.
   or a rejected protective order does not grant extra entry time. No blind retry after a
   timeout or uncertain write. Both tiers step below matching bracket-leg sizes to avoid duplicate orders.
   Split exits reconcile before the next order.
+  Each entry order is also capped at the displayed shares at the ask for buys or the bid
+  for shorts. The next order waits for a newer book, confirmed fills and protection.
+  The 100% buying-power budget stays fixed across chunks. The funding buffer, whole shares,
+  depth and deadlines can leave cash unused. Watch for `entry_depth_slice`.
 - **Entries and exits are CORE MARKET orders.** Main and fallback require an affordable
   $1-$20 stock and a valid in-band last, bid and ask. **Neither tier has a hard spread cap**,
   including the final fresh quote check before submission. Reviews cannot restore a cap.
@@ -110,7 +127,11 @@ installed bot.
   opening-range breaks in both directions. It uses observed price changes, volume
   acceleration, a sampled volume-weighted price, relative strength when available
   and the cost and depth of up to three fresh executable books. The pattern and
-  volume requirements ease from 10:30 until 11:00.
+  volume requirements ease from 10:30 until 11:00. Ranking considers the fraction
+  of the budget covered at the touch and crossing costs relative to the 3% target.
+  Confirmed setups lose eligibility if the entire book crosses back through their
+  price boundary. Validation repeats at submission and on later chunks, even after a restart.
+  The mandatory participation choice has no pattern requirement.
   From 11:00, if still flat, the bot keeps trying eligible names every cycle,
   including a participation choice when no pattern qualifies. A neutral tie
   prefers long. There is no confidence veto or position discount at this stage.
@@ -148,7 +169,7 @@ installed bot.
 - **Additional studies.** The scanner can request two groups of 20 tickers per
   premarket scan and one group of 20 during regular trading. It rotates both
   directions, reuses same-day range evidence and rejects malformed series.
-  The main study measures 88 price, volume and context features and six directional
+  The main study measures 88 price, volume and context features and ten directional
   setups, including pre-pop and pre-drop. It reports missing paths, missed targets,
   redundant inputs, market conditions and chronological calibration. Sparse features
   cannot cast extra votes. The main movement thresholds stay fixed.
@@ -170,7 +191,7 @@ installed bot.
   rate (`exit_metric=before_entry_session_close`). The Strategy Lab (`execution_lab`) reports
   this joint evidence with a fixed-exit audit (`lab_execution ... +30% targets hit=N/M;
   stops=...; same-session exits=...`, `[lab_decision] ... fixed +30% / -10% broker bracket
-  ... no peak-settings promotion`): it measures the policy and eight stress scenarios,
+  ... no peak-settings promotion`): it measures the policy and nine stress scenarios,
   including refused brackets (`reject_brackets`) and a 4,999-share order cap, and never
   publishes parameters. A Lab report from the trailing policy is archived as
   `research/reports/strategy-lab-before-brackets.json`.
@@ -197,8 +218,8 @@ at least eight later day-paired trades. A different ticker on the same session i
 selection comparison. No holdout result is used to choose another candidate.
 
 Every complete fallback batch must meet the net-win and expectancy targets.
-Both arms need five distinct fallback sessions across at least two out-of-sample
-periods. Inspect `fallback_evidence` for sample counts and regression checks.
+Both arms need five distinct fallback sessions per direction across at least
+two out-of-sample periods on each side. Inspect `fallback_evidence` for sample counts and regression checks.
 The win-rate and two mover loggers each require
 at least five samples each, >=80% hits overall and >=4 wins in every complete
 five-trade batch. Main coverage, logger rates, target-trigger rates and whole-position gross
@@ -237,13 +258,19 @@ An observed unknown trend is distinct from a missing check (`trend_gaps`, includ
 in `missing_signals`). `rejected_sizes` applies to that decision, symbol and side;
 it cannot establish that any smaller size filled. A grouped rejection whose only
 book is past its allowed window cannot be backdated and counts as an entry quote gap.
-The eight stresses include a 4,999-share ceiling and a separate 99,999-share
+The nine stresses include two successive bracket throttles, a 4,999-share ceiling and a separate 99,999-share
 ceiling with 10x simulated starting capital and unchanged historical depth.
 Check `max_entry_request`, `share_limit_rejections`, `share_limit_retries`,
 `extended_entries`, `entry_limits` and blockers together; none are live broker acknowledgments.
 `entry_evidence` distinguishes days with a recorded review seed and an in-band
 decision from raw book coverage, and counts refusal steps and 09:33-09:35 allocation
 checks. Those counts are not proof of a fill, a clean replay or an improvement.
+Review `decision_audit` in both reports. The unchanged policy must match the
+original entry symbol, side and tier at each decision. Each stage has its own
+book in the v14 compact history. Missing or inconsistent checks prevent promotion.
+Stressed runs and challengers can make different choices with recorded inputs.
+The ledger, prior logs and raw history remain in place across this release.
+
 New joint windows start with the first seeded session of this strategy when available.
 Older sessions remain available for diagnostics. Every subsequent day, including sessions
 with gaps, stays in the window.
@@ -259,14 +286,35 @@ unmeasured. Bars alone cannot authorize a promotion.
 
 Startup must include `[joint_research_ready] rules=joint-signal-blends-v2`.
 `research/report.json` explains the current blocker; `strategy-lab.json` includes
-logger metrics and joint-search progress. Research rules v32 and compaction version 13
-invalidate prior replay results. This release archives the earlier application logs and
+logger metrics and joint-search progress. Research rules v33 and compaction version 14
+invalidate prior replay results. This release preserves the existing application logs and
 review batches. It preserves the account ledger and raw market data. Accepted promotions apply
 only while flat, survive restart, and roll back on live P&L/drawdown or logger
 failure; probation cannot be confirmed without enough graded main picks and is
 rolled back after 30 trades if logger evidence remains insufficient.
 
 ### Parallel paper research
+
+Inspect `research/shadow/summary.json` and the corresponding `parallel_research`
+sections of both reports. All the following comparisons are diagnostic only.
+
+- `main_research.point_in_time` restricts each ranking to names seen before that
+  day. `matched_volume` compares complete windows ending at 09:25 ET across at
+  least three prior sessions. `missed_runners` separates stop-first rallies from
+  missed targets. Conditional forecasts require 20 training dates and five symbols.
+- `observed_specialists` uses dated news and fresh books. Squeeze labels require
+  an independently observed short interest of at least 10% of float. Optional
+  `short_interest` maps each symbol to a record with `symbol`, `source`, `asof`,
+  `available_at`, `shares_short` and `float_shares`. No short-interest feed is
+  included. A shortability flag never supplies short interest.
+- `short_evidence` distinguishes dated instrument flags, explicit denials and
+  priced paper fills. Only independent, dated evidence in the execution recording
+  can qualify a short for promotion. A positive instrument flag alone cannot.
+- `entry_delays` compares matched paths after 5, 15 and 30 seconds of delay.
+  `fallback_research` includes independent $100,000 depth-limited simulations.
+  Compare idle capital and unresolved paths alongside net returns. Post-entry
+  observations stay separate from the pre-entry opportunity set.
+
 
 The Webull **sandbox** keeps the original one-pick policy, depth budget,
 account ledger and logger batches. Check for `[shadow_ready]` at startup and
@@ -346,7 +394,7 @@ can improve exit coverage. It cannot add an entry or another eligible day.
 No simulated path, delayed sample or reconstructed tick tape reaches the ledger
 or promotion gates. Four separate 4-of-5 rules cover wins, main mover-list
 placement, main top-three placement and fallback net wins. The separate paired prospective trial,
-walk-forward folds, holdout and all eight stresses still apply. Duplicate sessions,
+walk-forward folds, holdout and all nine stresses still apply. Duplicate sessions,
 reordered logger batches and substituted stress days cannot earn promotion.
 
 ### Expanded price history

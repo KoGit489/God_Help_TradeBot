@@ -67,6 +67,10 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
             "a submission alone never counts and simulated shorts cannot exceed shares confirmed by the quote time",
             "only observed decision polls are replayed; no end-of-day winner list or inferred depth; "
             "the best eligible affordable read is decided by the production monitor using simulated buying power",
+            "the baseline must reproduce each paper selection using its separate ranking, validation and submission "
+            "books. Quantity differences from normalized capital are reported separately",
+            "a placement stress refuses two consecutive bracket requests. Depth limits apply to each entry chunk",
+            "five distinct fallback sessions in each direction across two or more periods are required for promotion",
             "missing held-price paths and positions still open at the data boundary are unresolved",
             "joint selection/execution promotions require all four logger targets, training, three folds, holdout, "
             "stresses and prospective shadow. The lab audit cannot bypass those gates",
@@ -91,7 +95,10 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
         if days:
             base = pipeline.replay_window(days, config, starting_cash=starting_cash)
             report["baseline"] = base
+            from .decision_trace import reliable
             blockers = [key for key in BLOCKERS if base.get(key)]
+            if not reliable(base, baseline=True):
+                blockers.append("decision_reproduction")
             if base.get("logger_evidence", {}).get("missing_boards"):
                 blockers.append("missing_final_boards")
             report["blockers"] = blockers
@@ -99,8 +106,10 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
             report["stress"] = []
             for scenario in STRESS_SCENARIOS:
                 result = pipeline.replay_window(days, config, scenario, starting_cash=starting_cash)
-                report["stress"].append({"scenario": asdict(scenario), "result": result,
-                                         "blockers": [key for key in BLOCKERS if result.get(key)]})
+                issues = [key for key in BLOCKERS if result.get(key)]
+                if not reliable(result):
+                    issues.append("decision_inputs")
+                report["stress"].append({"scenario": asdict(scenario), "result": result, "blockers": issues})
             log("lab_execution", f"simulated trades={base['trades']} (main={base.get('main_trades', 0)}, "
                                  f"fallback={base.get('fallback_trades', 0)}); +30% targets hit="
                                  f"{base.get('target_exits', 0)}/{base.get('main_trades', 0)}; "

@@ -21,7 +21,9 @@ from .config import BotConfig, regular_session_strategy
 from .historical_inputs import valid_symbol
 from .historical_study import _intact, _stamp, collection
 from .history_backfill import roster_hash
-from .main_features import FAMILIES, FIELDS, SPECIALISTS, WINDOWS, detect, features
+from . import main_diagnostics
+from .main_features import (FAMILIES, FIELDS, SETUPS, SPECIALISTS, WINDOWS, context, features,
+                            interval_volumes, matched_volume, nominees)
 from .reach_study import _bounds, _outcome, _prints
 from .research import read_json, write_json
 from .schedule import EASTERN, replay_calendar
@@ -30,7 +32,7 @@ from .selection_signals import (
     BENCHMARKS, INTERVAL, LOOKBACK, MAX_HISTORY, MIN_HISTORY, REACH_MIN_SESSION_FRACTION, SelectionArchive,
 )
 
-RULES = "causal-opening-families-v1"
+RULES = "causal-opening-families-v2"
 MIN_TRAIN_DAYS = 20
 MIN_TRAIN_SYMBOLS = 5
 
@@ -46,6 +48,8 @@ class Observation(NamedTuple):
     regime: str
     long: str
     short: str
+    move: str | None = None
+    setups: tuple[tuple[str, float], ...] = ()
 
 
 def _moments(stats, values):
@@ -76,7 +80,7 @@ def _market(archive, bell):
     returns = []
     for symbol in BENCHMARKS:
         prints = _prints(*archive._load(symbol), start, bell)
-        if len(prints) != 66:
+        if len(prints) != (bell - start) / INTERVAL:
             return None
         returns.append(prints[(bell-INTERVAL).timestamp()][3] / prints[start.timestamp()][0] - 1)
     return sum(returns) / len(returns)
@@ -85,7 +89,7 @@ def _market(archive, bell):
 def _reason(last, readings, gate, side):
     """First reason a complete-path target would miss the pre-open range proxy."""
     if not last:
-        return "missing_0925"
+        return "missing_0920"
     if not readings:
         return "preopen_out_of_band"
     if "gap" not in readings:
@@ -104,6 +108,7 @@ def _stock(archive, symbol, first_seen, config, markets):
     times, values = archive._load(symbol)
     coverage, available, missing = Counter(), Counter(), Counter()
     stats, observations = {}, []
+    contrasts, matched = Counter(), Counter()
     prior = deque(maxlen=MAX_HISTORY)
     volumes = deque(maxlen=MAX_HISTORY)
     i = 0
@@ -115,19 +120,38 @@ def _stock(archive, symbol, first_seen, config, markets):
         if not (bounds := _bounds(day)):
             continue
         bell, end, previous = bounds
-        pre = _prints(times, values, bell.replace(hour=4, minute=0), bell)
-        last = pre.get((bell - INTERVAL).timestamp())
+        # The 09:25 candle closes at 09:30. Its final price is not available before the bell.
+        cutoff = bell - INTERVAL
+        pre = _prints(times, values, bell.replace(hour=4, minute=0), cutoff)
+        last = pre.get((cutoff - INTERVAL).timestamp())
+        known = bool(first_seen and day.isoformat() > first_seen)
         close = _prints(times, values, previous, previous + INTERVAL).get(previous.timestamp())
         ranges = [v for t, v in prior if v is not None and t >= bell - LOOKBACK]
         readings = {}
         decision = gate = None
+        entries = []
+        intervals = interval_volumes(pre, cutoff)
         regime = "unknown"
         if last and config.accepts_price(last[3]):
-            if bell not in markets:
-                markets[bell] = _market(archive, bell)
-            readings = features(pre, bell, close[3] if close else None,
+            if cutoff not in markets:
+                markets[cutoff] = _market(archive, cutoff)
+            prior_volume = [(v, windows) for t, v, windows in volumes if t >= bell - LOOKBACK]
+            readings = features(pre, cutoff, close[3] if close else None,
                                 median(ranges) if len(ranges) >= MIN_HISTORY else None,
-                                [v for t, v in volumes if t >= bell - LOOKBACK], markets[bell])
+                                [v for v, _ in prior_volume if v is not None], markets[cutoff])
+            readings.update(context(pre, cutoff))
+            matched["eligible"] += 1
+            matched["full_premarket"] += int("same_time_volume_ratio" in readings)
+            paired = matched_volume(intervals, [windows for _, windows in prior_volume], MIN_HISTORY)
+            if paired:
+                minutes, days, ratio = paired
+                readings["matched_interval_volume_ratio"] = ratio
+                matched["interval"] += 1
+                matched[f"window_{minutes}m"] += 1
+                matched[f"prior_days_{days}"] += 1
+                matched["additional"] += int("same_time_volume_ratio" not in readings)
+            else:
+                matched["missing_interval"] += 1
             coverage["preopen_in_band"] += 1
             available.update(readings.keys())
             _moments(stats, readings)
@@ -137,35 +161,45 @@ def _stock(archive, symbol, first_seen, config, markets):
                         and readings["premarket_range"] >= REACH_MIN_PREMARKET_RANGE and gap):
                     gate = "long" if gap > 0 else "short"
                 regime = "up_gap" if gap > 4 else "down_gap" if gap < -4 else "quiet"
-                decision = detect(readings, "long", config) or detect(readings, "short", config)
+            for side, models in SPECIALISTS.items():
+                for candidate in nominees(readings, side, config):
+                    entries.append((candidate.model, candidate.score))
+                    if candidate.model in models:
+                        decision = candidate
 
         # Current-day OHLC cannot influence eligibility, ranking or feature availability above.
         path = _prints(times, values, bell, end)
         opening = path.get(bell.timestamp())
         expected = (end - bell) / INTERVAL
-        if len(pre) == 66:
-            volumes.append((bell, sum(r[4] for r in pre.values())))
         if pre or path or _prints(times, values, end, end + INTERVAL):
+            total = sum(r[4] for r in pre.values()) if len(pre) == 65 else None
+            volumes.append((bell, total, intervals))
             spread = None
             if opening and len(path) >= expected * REACH_MIN_SESSION_FRACTION:
                 spread = (max(r[1] for r in path.values()) - min(r[2] for r in path.values())) / opening[0] * 100
             prior.append((bell, spread))
 
         outcomes = {"long": "unmeasured", "short": "unmeasured"}
+        move = None
         if opening and config.accepts_price(opening[0]):
             coverage["in_band_opens"] += 1
             if len(path) == expected:
                 coverage["complete_paths"] += 1
+                move, up, down = main_diagnostics.first_move(path, opening[0], config)
                 for side in outcomes:
                     outcomes[side] = _outcome(path, opening[0], config, short=side == "short")
-                    if outcomes[side] != "target":
-                        continue
-                    missing[side + "/" + _reason(last, readings, gate, side)] += 1
+                    reason = _reason(last, readings, gate, side)
+                    main_diagnostics.observe(contrasts, side, outcomes[side], up if side == "long" else down,
+                                             reason, readings, known)
+                    if outcomes[side] == "target":
+                        missing[side + "/" + reason] += 1
         if readings:
-            observations.append(Observation(day.isoformat(), symbol, bool(first_seen and day.isoformat() > first_seen),
+            observations.append(Observation(day.isoformat(), symbol, known,
                                             decision.model if decision else None, decision.score if decision else 0.,
-                                            readings["premarket_volume"], gate, regime, outcomes["long"], outcomes["short"]))
-    return dict(coverage=coverage, available=available, attribution=missing, moments=stats, rows=observations)
+                                             readings["premarket_volume"], gate, regime, outcomes["long"], outcomes["short"],
+                                             move, tuple(entries)))
+    return dict(coverage=coverage, available=available, attribution=missing, moments=stats, rows=observations,
+                contrasts=contrasts, matched=matched)
 
 
 def _results(rows, side):
@@ -181,20 +215,30 @@ def _best(observations, side, model):
     """Frozen tie-breaks, with no access to outcomes. Missing paths never promote a runner-up."""
     best = {}
     for row in observations:
+        value = 0.
         if model == "range":
             if row.gate != side:
                 continue
-        elif row.model not in SPECIALISTS[side] or model not in ("combined", "combined_with_range", row.model):
-            continue
-        elif model == "combined_with_range" and row.gate is None:
-            continue
-        score = (row.score if model != "range" else 0., row.volume, row.symbol)
+        elif model in SPECIALISTS[side] or model in ("combined", "combined_with_range"):
+            if row.model not in SPECIALISTS[side] or model not in ("combined", "combined_with_range", row.model):
+                continue
+            if model == "combined_with_range" and row.gate is None:
+                continue
+            value = row.score
+        else:
+            # Multiple specialists can nominate one name. Never count the same session twice.
+            values = [score for name, score in row.setups if name in SETUPS[side]
+                      and (model == "competition" or name == model)]
+            if not values:
+                continue
+            value = max(values)
+        score = (value, row.volume, row.symbol)
         if row.day not in best or score > best[row.day][0]:
             best[row.day] = (score, row)
     return {d: pair[1] for d, pair in best.items()}
 
 
-def _validate(picks, baseline, side, folds):
+def _validate(picks, baseline, side, folds, *, known_picks=None):
     """Expanding early-day folds, then one locked final block; estimates frozen throughout each block."""
     periods, forecasts, withheld = [], [], 0
     held = []
@@ -219,9 +263,16 @@ def _validate(picks, baseline, side, folds):
         periods.append(dict(period=label, start=start, end=stop, training_days=len(train), training_symbols=fit["symbols"],
                             predicted_rate=estimate, evaluation=_results(test, side),
                             paired=_results(paired, side), paired_range=_results([baseline[r.day] for r in paired], side)))
+        periods[-1]["stages"] = main_diagnostics.forecasts(train, test, side, MIN_TRAIN_DAYS, MIN_TRAIN_SYMBOLS)
     n = len(forecasts)
-    return dict(all_days=_results(list(picks.values()), side), out_of_sample=_results(held, side), folds=periods,
-                out_of_sample_after_sighting=_results([r for r in held if r.after_sighting], side),
+    if known_picks is None:
+        known_picks = picks
+    known = [row for d, row in known_picks.items() if any(start <= d <= stop for _, start, stop in folds)]
+    all_rows = list(picks.values())
+    return dict(all_days=_results(all_rows, side), out_of_sample=_results(held, side), folds=periods,
+                 out_of_sample_after_sighting=_results(known, side),
+                 stages=main_diagnostics.calibration(periods),
+                 stage_counts=main_diagnostics.stage_counts(all_rows, side),
                 regimes={k: _results([r for r in held if r.regime == k], side) for k in sorted({r.regime for r in held})},
                 calibration=dict(predictions=n, withheld=withheld,
                                  predicted=sum(p for p, _ in forecasts)/n if n else None,
@@ -229,7 +280,12 @@ def _validate(picks, baseline, side, folds):
                                  brier=sum((p-y)**2 for p, y in forecasts)/n if n else None))
 
 
-def _study(rows):
+def _study(rows, *, known_only=False):
+    # First-seen dates carry no reliable intraday timestamp. Admit a name on the following
+    # session at the earliest. Unknown or future names cannot displace a historical winner.
+    known = [row for row in rows if row.after_sighting]
+    if known_only:
+        rows = known
     dates = sorted({r.day for r in rows})
     # All symbols and both directions on a date stay together. Holdout = final fifth of dates.
     folds = []
@@ -238,12 +294,14 @@ def _study(rows):
         if left >= MIN_TRAIN_DAYS and right > left:
             folds.append(("holdout" if index == 4 else f"fold_{index}", dates[left], dates[right-1]))
     results = {}
-    for side, specialists in SPECIALISTS.items():
+    for side, specialists in SETUPS.items():
         baseline = _best(rows, side, "range")
         models = {"range": baseline}
-        for model in (*specialists, "combined", "combined_with_range"):
+        for model in (*specialists, "combined", "combined_with_range", "competition"):
             models[model] = _best(rows, side, model)
-        results[side] = {model: _validate(picks, baseline, side, folds) for model, picks in models.items()}
+        results[side] = {model: _validate(picks, baseline, side, folds,
+                                          known_picks=picks if known_only else _best(known, side, model))
+                         for model, picks in models.items()}
     return results
 
 
@@ -291,6 +349,7 @@ def _build(webull: Path, seconds: float) -> dict:
              f"{calendar}|{benchmark_stamps}|")
     signatures, markets, stats, rows = {}, {}, {}, []
     available, coverage, attribution = Counter(), Counter(), Counter()
+    contrasts, matched = Counter(), Counter()
     for name in symbols:
         if monotonic() >= deadline:
             return report
@@ -303,7 +362,8 @@ def _build(webull: Path, seconds: float) -> dict:
             item = {}
         if (not isinstance(item, dict) or item.get("signature") != rules + signature
                 or not isinstance(item.get("rows"), list)
-                or not all(isinstance(item.get(k), dict) for k in ("coverage", "available", "attribution", "moments"))):
+                or not all(isinstance(item.get(k), dict) for k in (
+                    "coverage", "available", "attribution", "moments", "contrasts", "matched"))):
             item = _stock(archive, name, seen.get(name), config, markets)
             if _stamp(roots, name, seen.get(name)) != signature:
                 return report
@@ -314,6 +374,8 @@ def _build(webull: Path, seconds: float) -> dict:
         rows.extend(Observation(*r) for r in item["rows"])
         coverage.update(item["coverage"])
         attribution.update(item["attribution"])
+        contrasts.update(item["contrasts"])
+        matched.update(item["matched"])
         available.update(item["available"])
         for pair, values in item["moments"].items():
             stats[pair] = [a+b for a, b in zip(stats.get(pair, [0.]*6), values)]
@@ -321,11 +383,36 @@ def _build(webull: Path, seconds: float) -> dict:
     if (info != collection(webull) or symbols != names()
             or any(_stamp(roots, n, seen.get(n)) != signatures[n] for n in symbols)):
         return report
+    known_days = {r.day for r in rows if r.after_sighting}
     report.update(status="measured", coverage=dict(coverage), feature_count=len(FIELDS), horizons_minutes=list(WINDOWS),
                   availability={k: available[k] for k in FIELDS}, target_attribution=dict(attribution),
+                  matched_volume={**dict(matched), "method": "Longest fully printed 15/30/60/120 minute window "
+                                  "ending at 09:25 ET versus the median of 3–5 prior matched sessions. Missing "
+                                  "bars stay missing. Full premarket relative volume takes precedence."},
+                  missed_runners=main_diagnostics.summarize(contrasts),
                   correlated_15m_within_family=_redundant(stats), sides=_study(rows),
-                  method="Research only. Selected archival universe, one pick per side, model and day. "
-                         "Range comparator uses existing movement thresholds and 09:25 direction with volume tie-break. "
+                  point_in_time=dict(sides=_study(rows, known_only=True), days=len(known_days),
+                                     symbols=len({r.symbol for r in rows if r.after_sighting}),
+                                     promotion_eligible=False, min_training_days=MIN_TRAIN_DAYS,
+                                     min_training_symbols=MIN_TRAIN_SYMBOLS, cutoff_et="09:25",
+                                     setup_labels={"prepop": "bullish accumulation", "predrop": "bearish distribution",
+                                                   "rebound": "oversold reversal", "fade": "overextended reversal",
+                                                   "up_continuation": "bullish continuation",
+                                                   "down_continuation": "bearish continuation",
+                                                   "breakout": "break above range", "breakdown": "break below range",
+                                                   "turnover_expansion": "expanding dollar volume",
+                                                   "turnover_contraction": "contracting dollar volume"},
+                                     unavailable=["catalysts", "short_squeeze", "failed_squeeze", "book_liquidity"],
+                                     method="Filter by first sighting before ranking. Unknown names and same-day "
+                                            "sightings are excluded. The archive remains a selected sample. "
+                                            "Each setup nominates independently. Competition compares five setups "
+                                            "per side using family votes and volume ties. Turnover measures traded "
+                                            "value only. Forecasts use earlier distinct dates for a 30% move, its "
+                                            "first direction given a move, and survival of a 10% stop given correct "
+                                            "direction. Same-bar opposing moves have unknown direction."),
+                  method="Research only. The sides section uses a retrospective universe. One pick per side, model "
+                         "and day. Inputs end at 09:25 ET, before the 09:25 candle begins. "
+                         "Range comparator uses fixed movement thresholds and gap direction with volume tie-break. "
                          "Combined_with_range retains both thresholds and nonflat gap, assigning side by detector. "
                          "Fixed family votes, no threshold search. Same dates grouped across tickers, expanding fifths "
                          "with final fifth held out. Forecasts require 20 measured days and five tickers. "

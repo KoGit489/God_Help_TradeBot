@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from decimal import Decimal
 from math import isfinite
 
 from .config import BotConfig
@@ -98,7 +99,24 @@ class FallbackPick:
         """Side is already the intended position, including on the diagnostic inverse."""
         return f"fallback_{self.strategy}_{self.side}"
 
-    def execution_score(self, quote: Quote) -> float:
+    def price_anchor(self) -> float | None:
+        """One durable boundary per setup, also used after a restart during allocation."""
+        if self.strategy == "participation":
+            return None
+        short = self.side == "short"
+        anchors = [self.evidence.get("previous"), self.evidence.get("interval_vwap_proxy")]
+        if self.strategy == "breakout":
+            anchors.append(self.evidence.get("opening_low" if short else "opening_high"))
+        return (min if short else max)((v for v in anchors if v is not None and isfinite(v) and v > 0),
+                                       default=None)
+
+    def still_valid(self, quote: Quote) -> bool:
+        """Reject a broken pattern only if the entire new book has crossed its anchor."""
+        value = self.price_anchor()
+        return value is None or (quote.bid <= Decimal(str(value)) if self.side == "short"
+                                 else quote.ask >= Decimal(str(value)))
+
+    def execution_score(self, quote: Quote, *, budget: Decimal | None = None) -> float:
         """Re-rank the monitor's fresh, executable books. No spread veto or sizing changes."""
         bid, ask = float(quote.bid), float(quote.ask)
         if quote.symbol != self.symbol or not 0 < bid <= ask or not isfinite(ask):
@@ -109,6 +127,10 @@ class FallbackPick:
         sizes = (float(quote.bid_volume or 0), float(quote.ask_volume or 0))
         depth_value = min(sizes) * midpoint if all(isfinite(x) and x >= 1 for x in sizes) else 0
         liquidity = depth_value / (depth_value + FALLBACK_MIN_VOLUME)
+        if budget is not None and budget > 0:
+            # Also compare displayed entry-side dollars against this campaign's actual budget.
+            opposing = sizes[0] * bid if self.side == "short" else sizes[1] * ask
+            liquidity = (liquidity + _unit(opposing / float(budget))) / 2
         distance = abs(midpoint / self.snapshot.price - 1)
         return round((self.score * 3 + liquidity + _unit(1 - friction / _TARGET)
                       + _unit(1 - distance / _STOP)) / 6, 8)

@@ -72,6 +72,15 @@ def affordable_buy_limit(ask: Decimal, *, buffer_percent: float, buying_power: D
     return funded if funded >= ask else None
 
 
+def depth_chunk(requested: int, displayed: Decimal | None) -> int:
+    """Size a single entry at the opposing touch. Leave the campaign budget unchanged."""
+    if displayed is None:
+        return requested  # Legacy simulators without a displayed book.
+    if not displayed.is_finite() or displayed < 1:
+        return 0
+    return int(min(requested, displayed))
+
+
 def allocation_quantity(buying_power: Decimal, price: Decimal, remaining_budget: Decimal,
                         order_type: OrderType = OrderType.MARKET) -> int:
     if any(not value.is_finite() for value in (buying_power, price, remaining_budget)) or price <= 0:

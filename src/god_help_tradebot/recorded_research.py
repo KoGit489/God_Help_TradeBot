@@ -30,6 +30,7 @@ from datetime import datetime
 from typing import Any
 
 from .config import BotConfig
+from .decision_trace import reliable
 from .backtest import research_strategy
 from .logger_evidence import MAIN_SIDES, fallback_metrics, fallback_passed, main_by_side
 from .recorded_history import combine_days, paired_bootstrap, plan_window, window_fingerprint
@@ -309,10 +310,10 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
             "joint signal blends and exit retry cadence are searched; price band, stops and closing exit are fixed",
             "every full batch in all four loggers needs four wins in training, each fold, holdout, stress and "
             "prospective shadow. Fallback counts wins after fees and requires positive net expectancy",
-            "fallback outcomes also pool across distinct out-of-sample days. Each arm needs at least five "
-            "fallback trades across two periods. Replaying stress scenarios adds no days",
-            "a fallback direction with five observations must meet the net win and expectancy targets. "
-            "Established directions must retain five samples and match or improve both metrics",
+            "each fallback direction needs five distinct out-of-sample days across at least two periods for "
+            "both strategies. Each must meet net win and expectancy targets and avoid regression",
+            "the unchanged strategy must reproduce recorded symbol, direction and tier at the same decision. "
+            "Historical sessions without separate decision books are diagnostic only",
             "each period needs five main trades, no target rate regression and no missed closes; "
             "training and shadow require a whole-trade +30% gross return",
             "each main direction requires five trades across two or more out-of-sample periods including the "
@@ -412,6 +413,9 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
         recorded["baseline_fallback"] = base.get("logger_evidence", {}).get("metrics", {}).get("fallback")
         problems = [key for key in ("errors", "missing_signals", "open_exposure", "entry_quote_gaps", "exit_quote_gaps",
                                     "truncated_exit_replay", "borrow_gaps", "review_seed_gaps") if base.get(key)]
+        recorded["decision_audit"] = base.get("decision_audit")
+        if not reliable(base, baseline=True):
+            problems.append("decision_reproduction")
         if base.get("logger_evidence", {}).get("missing_boards"):
             problems.append("missing_final_boards")
         if problems:
@@ -624,7 +628,7 @@ def _stress(pipeline: Any, state: dict[str, Any], config: BotConfig, candidate: 
         base = evaluate(pipeline, days, config, scenario)
         cand = evaluate(pipeline, days, candidate, scenario, baseline=config)
         results.append({"scenario": asdict(scenario), "baseline": base, "candidate": cand})
-        if not acceptable(base, cand, 1, improvement=False, logger_targets=config.timed_trailing_mode):
+        if not acceptable(base, cand, 1, improvement=False, logger_targets=config.timed_trailing_mode, stressed=True):
             return _reject(pipeline, state, "rejected_stress",
                            f"stress scenario {index + 1} {asdict(scenario)} failed: " + failed_gate(base, cand, 1, improvement=False))
         pipeline.save(state, "validating_stress", reason=f"stress scenario {index + 1} of {len(STRESS_SCENARIOS)} passed", progress=None)
@@ -672,6 +676,11 @@ def fallback_evidence(parts: list[dict[str, Any]]) -> dict[str, Any]:
         days = [row["day"] for row in rows]
         metric = fallback_metrics(rows)
         metric["periods"] = sum(any(not row["main"] for row in period) for period in periods)
+        for side in MAIN_SIDES:
+            group = metric["by_direction"].setdefault(side, {"samples": 0})
+            group["periods"] = sum(any(not r["main"] and r["direction"] == side for r in period)
+                                   for period in periods)
+            sufficient &= group["samples"] >= 5 and group["periods"] >= MIN_SIDE_PERIODS
         report[arm] = metric
         sufficient &= (days == sorted(set(days)) and metric["samples"] >= 5
                        and metric["periods"] >= MIN_SIDE_PERIODS)
@@ -682,11 +691,12 @@ def fallback_evidence(parts: list[dict[str, Any]]) -> dict[str, Any]:
     for side in MAIN_SIDES:
         old = before["by_direction"].get(side, {"samples": 0})
         new = after["by_direction"].get(side, {"samples": 0})
-        if max(old["samples"], new["samples"]) < 5:
+        if (min(old["samples"], new["samples"]) < 5
+                or min(old["periods"], new["periods"]) < MIN_SIDE_PERIODS):
             report["side_checks"][side] = "insufficient"
             continue
-        passed = (new["samples"] >= 5 and new["rate"] >= 0.8 and new["expectancy"] > 0
-                  and (old["samples"] < 5 or (new["rate"] >= old["rate"] and new["expectancy"] >= old["expectancy"])))
+        passed = (new["rate"] >= 0.8 and new["expectancy"] > 0
+                  and new["rate"] >= old["rate"] and new["expectancy"] >= old["expectancy"])
         report["side_checks"][side] = "passed" if passed else "failed"
     report["passed"] = (sufficient and "failed" not in report["side_checks"].values()
                         and fallback_passed(after) and after["rate"] >= before["rate"]
@@ -783,9 +793,10 @@ def _shadow_stage(pipeline: Any, state: dict[str, Any], config: BotConfig, candi
                                      _rate(have, len(shadow["days"])), "evaluates the first complete shadow"))
         fallback = state["fallback_evidence"]
         if not fallback["sufficient"]:
-            have = min(fallback[arm]["samples"] for arm in ("baseline", "candidate"))
-            reason = (f"out-of-sample periods have at least {have} distinct fallback trades per strategy. "
-                      f"Each needs five across at least {MIN_SIDE_PERIODS} periods")
+            have = min(fallback[arm]["by_direction"][side]["samples"]
+                       for arm in ("baseline", "candidate") for side in MAIN_SIDES)
+            reason = (f"out-of-sample periods have at least {have} distinct fallback trades per strategy and side. "
+                      f"Each needs five per side across at least {MIN_SIDE_PERIODS} periods")
             if after >= gates["max_shadow_days"]:
                 _reject(pipeline, state, "rejected_shadow", reason)
                 return state
@@ -915,7 +926,7 @@ def valid_recorded_promotion(promotion: Any) -> bool:
         stress = evidence["stress"]
         if (len(stress) != len(STRESS_SCENARIOS)
                 or not all(item.get("scenario") == asdict(scenario)
-                           and acceptable(item["baseline"], item["candidate"], 1, improvement=False, logger_targets=joint)
+                           and acceptable(item["baseline"], item["candidate"], 1, improvement=False, logger_targets=joint, stressed=True)
                            for item, scenario in zip(stress, STRESS_SCENARIOS))):
             return False
         shadow = evidence["shadow"]

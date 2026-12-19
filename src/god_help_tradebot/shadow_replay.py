@@ -14,7 +14,7 @@ from .execution_evidence import fresh, source_time
 from .historical_inputs import valid_symbol
 from .schedule import EASTERN, OPENING_WINDOW, get_trading_session, replay_calendar
 from .screen import rank_opening_profiles, reach_ready
-from .shadow_sim import CONFIG, SIDES, simulate
+from .shadow_sim import CONFIG, SIDES, Path as ShadowPath, simulate
 
 
 def _rows(path: Path, *, sidecar=False):
@@ -123,6 +123,79 @@ def _events(path, symbols, session, asof, *, sidecar=False, delayed=False):
                 yield {**item, "time": stamp if delayed else now, "type": kind[:-1]}
 
 
+DELAYS = (5, 15, 30)
+
+
+def simulate_delays(candidates, events, asof):
+    """Delay each entry from its first executable book. Require a new source tick after the delay."""
+    positions = defaultdict(dict)
+    for candidate in candidates:
+        symbol, side = candidate["symbol"], candidate["side"]
+        if source_time(candidate["time"]) > asof:
+            continue
+        if side in positions[symbol]:
+            raise ValueError("duplicate shadow candidate")
+        positions[symbol][side] = (candidate, ShadowPath(candidate, "recorded_books"), {})
+    for event in events:
+        stamp = source_time(event.get("time"))
+        if not stamp or stamp > asof:
+            continue
+        for candidate, original, trials in positions.get(event.get("symbol"), {}).values():
+            original.observe(event)
+            if original.entry and not trials:
+                for delay in DELAYS:
+                    start = original.entered + timedelta(seconds=delay)
+                    if start >= original.deadline:
+                        trials[delay] = None
+                        continue
+                    trial = ShadowPath({**candidate, "time": start.isoformat()}, "recorded_books")
+                    trial.locate = original.locate
+                    trials[delay] = trial
+            for trial in trials.values():
+                if trial is None:
+                    continue
+                if event["type"] == "borrow" and stamp < trial.start:
+                    # A newer observed denial while waiting supersedes an earlier approval.
+                    if trial.short:
+                        trial.locate = event
+                else:
+                    trial.observe(event)
+    results = []
+    for group in positions.values():
+        for candidate, original, trials in group.values():
+            row = original.result(asof)
+            if original.short and original.instrument:
+                row["short_evidence"] = original.instrument
+            row["entry_delays"] = {str(d): p.result(asof) if p else {"status": "outside_window"}
+                                   for d, p in trials.items()}
+            results.append(row)
+    return results
+
+
+def delay_study(rows):
+    """Compare only same-symbol, same-side pairs with two independently covered paths."""
+    def covered(r):
+        return (r["status"] == "closed" and not r["path_gap"]
+                and r["borrow"] in ("confirmed", "not_required"))
+
+    report = {"promotion_eligible": False, "origin": "first_executable_book", "unit": "one_share"}
+    for delay in DELAYS:
+        result = report[str(delay)] = {}
+        for side in SIDES:
+            pairs = [(r, r["entry_delays"][str(delay)]) for r in rows
+                     if r["side"] == side and str(delay) in r.get("entry_delays", {})]
+            valid = [(r, t) for r, t in pairs if covered(r) and covered(t)]
+            left = metrics(r for r, _ in valid)[side]
+            right = metrics(t for _, t in valid)[side]
+            result[side] = dict(entries=len(pairs), paired_paths=len(valid), sessions=left["covered_sessions"],
+                                statuses=dict(Counter(t["status"] for _, t in pairs)),
+                                baseline_target_rate=left["equal_day_target_rate"],
+                                delayed_target_rate=right["equal_day_target_rate"],
+                                net_change_per_share=(right["equal_day_net_per_share"] - left["equal_day_net_per_share"]
+                                                      if valid else None))
+    return report
+
+
 @replay_calendar()
 def replay(data: Path, day: date, asof: datetime) -> dict:
     session = get_trading_session(day)
@@ -137,7 +210,7 @@ def replay(data: Path, day: date, asof: datetime) -> dict:
     if symbols:
         events = merge(_events(path, symbols, session, asof),
                        _events(sidecar, symbols, session, asof, sidecar=True), key=lambda e: e["time"])
-        result["rows"] = simulate(candidates, events, asof, source="recorded_books")
+        result["rows"] = simulate_delays(candidates, events, asof)
         if late.is_file():
             # The delayed tape is only an alternative reconstruction. Never splice
             # its observations into the live path, even if live books are missing.

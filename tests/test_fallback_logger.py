@@ -160,16 +160,16 @@ def test_full_fallback_gate_checks_every_batch_and_reconciles_days():
 
 
 def test_pooled_fallback_counts_only_distinct_days_and_rejects_regression():
-    days = [d.isoformat() for d in rd.trading_days(30)]
+    days = [d.isoformat() for d in rd.trading_days(50)]
     parts = [dict(baseline=metric(days[i:i+10], 1, include_fallback=True),
-                  candidate=metric(days[i:i+10], 2, include_fallback=True)) for i in range(0, 30, 10)]
-    assert not fallback_evidence(parts[:2])["sufficient"]
+                  candidate=metric(days[i:i+10], 2, include_fallback=True)) for i in range(0, 50, 10)]
+    assert not fallback_evidence(parts[:4])["sufficient"]
     assert not fallback_evidence([parts[0]] * 3)["sufficient"]
     assert fallback_evidence(parts)["passed"]
     parts[0]["candidate"]["logger_evidence"]["rows"][4]["net_pnl"] = -12
     report = fallback_evidence(parts)
     assert report["sufficient"] and not report["passed"]
-    assert report["candidate"]["batch_hits"] == [4] and report["candidate"]["batch_net"] == [-4]
+    assert report["candidate"]["batch_hits"] == [4, 5] and report["candidate"]["batch_net"] == [-4, 10]
 
 
 def test_pooled_fallback_cannot_hide_deterioration_in_one_direction():

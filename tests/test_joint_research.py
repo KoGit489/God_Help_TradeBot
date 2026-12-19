@@ -40,6 +40,13 @@ def complete_recording(tmp_path, day):
     path = data / f"{day}.jsonl"
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     for row in rows:
+        if "selection_checks" in row:
+            at_open = row["time"] == rd.at(day, "09:30:02").isoformat()
+            phases = (("allocation", "submit") if row.get("allocation_check")
+                      else ("validate", "submit") if at_open else ("rank",))
+            row["decision_trace"] = dict(version=1, stages=[
+                dict(stage=phase, symbol="TEST", book=row["quotes"][0], time=row["time"]) for phase in phases],
+                entry=dict(symbol="TEST", side="BUY", fallback=False, quantity=9800) if at_open else None)
         for directions in row.get("confirmations", {}).values():
             for report in directions.values():
                 report.update(threshold=0.5, base_threshold=0.5)
@@ -107,7 +114,8 @@ def test_recorded_depth_replays_at_the_touch_and_late_signals_do_not_qualify(tmp
     data = complete_recording(tmp_path, day)
     rows = [json.loads(line) for line in (data / f"{day}.jsonl").read_text().splitlines()]
     for row in rows:
-        for q in row.get("quotes", []):
+        stages = row.get("decision_trace", {}).get("stages", [])
+        for q in [*row.get("quotes", []), *(stage["book"] for stage in stages)]:
             if q["asof"]:
                 q.update(reference_price_basis=WEBULL_DEPTH_BASIS, bid=round(q["last"] - .01, 2),
                          ask=round(q["last"] + .01, 2))
@@ -279,10 +287,19 @@ def test_fourth_comparison_stays_with_its_scan_and_replay_requires_the_observed_
     assert len(step["quotes"]) == len(step["confirmations"]) == 4
     fill = when + timedelta(seconds=2)
     later = {"time": fill.isoformat(), "quotes": [rd.quote_row("DDD", 10, fill)]}
+    # The mocked _enter above intentionally stopped before validation. No later fill
+    # may be inferred until both the validation and the two submission books exist.
+    incomplete = run_research_backtest([step, later], config, tmp_path / "incomplete", recorded=True, logger_data=data)
+    assert incomplete["decision_audit"]["gaps"] and not incomplete["order_attempts"]
+    stages = step["decision_trace"]["stages"]
+    assert [q["symbol"] for q in stages] == ["AAA", "BBB", "CCC", "DDD"]
+    stages.extend([{**stages[-1], "stage": stage} for stage in ("validate", "submit", "submit")])
+    step["decision_trace"]["entry"] = dict(symbol="DDD", side="BUY", fallback=False, quantity=4900)
     step["rejected_sizes"] = {"DDD:BUY": 9800}
     result = run_research_backtest([step, later], config, tmp_path / "observed", recorded=True, logger_data=data)
     assert not result["errors"] and not result["missing_signals"] and not result["entry_quote_gaps"]
     assert result["share_limit_retries"] == 1 and result["fill_events"] == 1
+    assert result["decision_audit"]["matched"] == 1 and not result["decision_audit"]["gaps"]
     del step["selection_checks"]["AAA"]
     missing = run_research_backtest([step, later], config, tmp_path / "missing", recorded=True, logger_data=data)
     assert missing["trend_gaps"] == missing["missing_signals"] == 1
@@ -409,7 +426,9 @@ def metric(days, profit=1.0, symbol="BASE", *, include_fallback=False):
         for row in rows[4::5]:
             row.update(main=False, on_list=None, top3=None, profile="fallback_reversal", exit_trigger="take_profit_order")
     main = sum(row["main"] for row in rows)
-    return dict(trades=len(days), net_pnl=profit * len(days), drawdown=0.0, loss_severity=0.0,
+    return dict(decision_audit=dict(checked=len(days), matched=len(days), entries=len(days),
+                                    quantity_differences=0, missing=0, gaps=0),
+                trades=len(days), net_pnl=profit * len(days), drawdown=0.0, loss_severity=0.0,
                 main_trades=main, fallback_trades=len(days) - main, target_rate=1.0, target_exits=main, stop_exits=0,
                 main_by_side=main_by_side(rows), realized_targets=main, realized_target_rate=1.0,
                 on_time_exit_rate=1.0, win_rate=1.0, errors=0, missing_signals=0, open_exposure=False,
@@ -538,13 +557,20 @@ def test_short_execution_label_is_order_specific_and_only_after_priced_fill(tmp_
     config = regular_session_strategy(BotConfig())
     result = run_research_backtest(steps, config, tmp_path / "known", recorded=True, logger_data=recorder.data_dir)
     assert result["trades"] == result["fallback_trades"] == 1 and not result["borrow_gaps"]
+    limited = copy.deepcopy(steps)
+    limited[0]["short_outcome"]["quantity"] = 12
+    for step in limited:
+        step["borrow"] = {"HOT": dict(shortable=True, source="test-only", asof=step["time"])}
+    run_research_backtest(limited, config, tmp_path / "capped", recorded=True, logger_data=recorder.data_dir)
+    capped = read_json(tmp_path / "capped" / "execution.json")
+    assert (capped["trades"] or [capped["active"]["HOT"]])[0]["entry_quantity"] == 12
     steps[0]["short_outcome"]["symbol"] = "NOTHOT"
     missing = run_research_backtest(steps, config, tmp_path / "unknown", recorded=True, logger_data=recorder.data_dir)
     assert missing["borrow_gaps"] and not missing["trades"]
 
 
 def test_joint_pipeline_selects_interaction_then_requires_new_day_paired_shadow(tmp_path):
-    days = rd.trading_days(77)
+    days = rd.trading_days(89)
     data, root = tmp_path / "data", tmp_path / "research"
     for day in days[:68]:
         rd.write_day(data, day)
@@ -566,12 +592,15 @@ def test_joint_pipeline_selects_interaction_then_requires_new_day_paired_shadow(
     done = pipeline.run(rd.after(days[-1]))
     assert done["status"] == "promoted"
     promotion = read_json(root / "promotion.json")
-    assert promotion["evidence"]["shadow"]["paired_trades"] == 8
+    assert promotion["evidence"]["shadow"]["paired_trades"] == 20
     assert promotion["evidence"]["directional_evidence"]["passed"]
     assert promotion["evidence"]["fallback_evidence"]["passed"]
-    assert promotion["evidence"]["fallback_evidence"]["candidate"]["samples"] == 8
+    assert promotion["evidence"]["fallback_evidence"]["candidate"]["samples"] == 11
     assert promotion["evidence"]["directional_evidence"]["candidate"]["short"]["periods"] == 5
     assert valid_promotion(promotion)
+    corrupted = copy.deepcopy(promotion)
+    corrupted["evidence"]["holdout"]["baseline"]["decision_audit"]["matched"] -= 1
+    assert not valid_promotion(corrupted)
     corrupted = copy.deepcopy(promotion)
     corrupted["evidence"]["fallback_evidence"]["candidate"]["expectancy"] += 1
     assert not valid_promotion(corrupted)
