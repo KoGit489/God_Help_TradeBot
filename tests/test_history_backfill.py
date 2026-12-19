@@ -8,10 +8,10 @@ import pytest
 import recorded_days as rd
 from test_audit_reach import _archive
 
-from god_help_tradebot import history_backfill as bulk
+from god_help_tradebot import history_backfill as bulk, main_research
 from god_help_tradebot.config import BotConfig, regular_session_strategy
 from god_help_tradebot.execution_lab import run_execution_lab
-from god_help_tradebot.historical_study import refresh, summary
+from god_help_tradebot.historical_study import collection, refresh, summary
 from god_help_tradebot.recorded_history import RecordedStore
 from god_help_tradebot.research import ResearchPipeline, read_json, write_json
 from god_help_tradebot.schedule import EASTERN
@@ -170,6 +170,52 @@ def test_later_five_session_windows_use_the_frozen_roster_without_overlap(tmp_pa
     write_json(root / "backfill-roster.json", roster("DOWN", "OTHER"))
     with pytest.raises(ValueError, match="roster changed"):
         bulk.track_roster(root, boundary + timedelta(days=15), get)
+
+
+def test_validation_waits_for_the_last_tracking_batch_and_preserves_prior_cutoff_on_retry(tmp_path, monkeypatch):
+    root = tmp_path / "webull"
+    feed(root, "UP", "DOWN")
+    path = root / "tracking" / "backfill.json"
+    assert main_research.build(root)["opening_comparison"]["tracked_through"] is None
+    monkeypatch.setattr(bulk, "BATCH", 1)
+    first = NOW + timedelta(days=7)
+    second = NOW + timedelta(days=14)
+    def get(names, *args, **kwargs):
+        end = datetime.fromtimestamp(kwargs["end_time"]/1000, EASTERN)
+        return response(("UP", [row(end - timedelta(minutes=5))])) if names == ["UP"] else response()
+
+    assert bulk.track_roster(root, first, get)["status"] == "collecting"
+    pending = collection(root)["followup"]
+    assert pending["through"] == "2026-12-14" and pending["remaining"] == 1
+    assert pending["tracked_through"] is None
+    assert main_research.build(root)["reason"] == "collecting"
+    assert bulk.track_roster(root, first + timedelta(seconds=5), get)["status"] == "finished_with_gaps"
+    state = read_json(path)
+    assert state.pop("completed_through") == "2026-12-14"
+    assert main_research.build(root)["opening_comparison"]["tracked_through"] == "2026-12-14"
+
+    # A pre-upgrade completed manifest also works and keeps its cutoff through the next request failure.
+    write_json(path, state)
+    assert collection(root)["followup"]["tracked_through"] == "2026-12-14"
+    assert bulk.track_roster(root, second, lambda *a, **k: response(status=503))["status"] == "retry"
+    retry = read_json(path)
+    assert retry["through"] == "2026-12-21" and retry["completed_through"] == "2026-12-14"
+    assert main_research.build(root)["reason"] == "collecting"
+    assert bulk.track_roster(root, second + timedelta(seconds=31), get)["status"] == "collecting"
+    assert bulk.track_roster(root, second + timedelta(seconds=36), get)["status"] == "finished_with_gaps"
+    assert main_research.build(root)["opening_comparison"]["tracked_through"] == "2026-12-21"
+
+
+@pytest.mark.parametrize("fields", [{}, {"jobs": [[1, 2, ["UP"]]]},
+                                    {"jobs": [], "completed_through": "2026-12-07"}])
+def test_inconsistent_tracking_completion_cannot_publish_comparison(tmp_path, fields):
+    root = tmp_path / "webull"
+    feed(root, "UP", "DOWN")
+    write_json(root / "tracking" / "backfill.json",
+               dict(status="finished", through="2026-12-14", pages=0, bytes=0, **fields))
+    assert collection(root)["followup"]["tracked_through"] is None
+    assert main_research.build(root)["reason"] == "inconsistent_archive"
+    assert refresh(root)["status"] == "incomplete_pages"
 
 
 def test_primary_forward_shortlist_keeps_priority_and_follow_up_uses_shared_cooldown(tmp_path, monkeypatch):

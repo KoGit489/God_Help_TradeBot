@@ -29,6 +29,7 @@ from tempfile import NamedTemporaryFile
 from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping, Sequence
 
 from .backtest import MinuteTape, _same_roster_chain, _snapshot_from
+from .capture_health import impaired
 from .config import STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .execution_evidence import ENTRY_CHAIN_SECONDS, entry_book_symbols, fresh, observed_quote, source_time
 from .paper import WEBULL_DEPTH_BASIS
@@ -592,16 +593,17 @@ def _lines(handle: BinaryIO, digest: Any) -> Iterator[bytes | None]:
 
 
 def _stream_signature(raw: Path) -> list[int] | None:
-    """The only supplemental path is the recorder's fresh, same-day sandbox stream."""
+    """Withdrawing the signature also invalidates any previously merged stream on a gap."""
     path = raw.parent / "shadow" / raw.name
     try:
         if (any(p.is_symlink() for p in (raw, raw.parent, path.parent, path))
-                or not path.is_file() or not path.resolve().is_relative_to(raw.parent.resolve())):
+                or not path.is_file() or not path.resolve().is_relative_to(raw.parent.resolve())
+                or impaired(raw.parent, raw.stem)):
             return None
         stat = path.stat()
         if 0 < stat.st_size <= MAX_STREAM_BYTES:
             return [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
-    except OSError:
+    except (OSError, ValueError):
         pass
     return None
 
@@ -905,6 +907,9 @@ class RecordedStore:
             if self.today is not None and date.fromisoformat(key) >= self.today:
                 continue
             entry = self.days_index[key]
+            if entry.get("stream_signature") and impaired(self.live_data, key):
+                # A deadline may have deferred rebuilding the primary-only version.
+                continue
             if entry.get("compact_version") == COMPACT_VERSION and (self.directory / str(entry["compact"])).is_file():
                 from .logger_evidence import board_fingerprint
                 board = board_fingerprint(self.live_data, key)
@@ -918,6 +923,8 @@ class RecordedStore:
 
     def steps(self, day: str) -> Iterator[dict[str, Any]]:
         entry = self.days_index[day]
+        if entry.get("stream_signature") and impaired(self.live_data, day):
+            raise ValueError("interrupted recording requires primary-only compaction")
         return read_compact(self.directory / str(entry["compact"]), entry.get("short_fills"))
 
 

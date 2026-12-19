@@ -52,6 +52,8 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
                         "The first leg to execute triggers liquidation of the remaining shares. "
                         "Anything still open receives a closing-minute market exit"),
         "limits": [
+            "Execution paths measure sampled bid and ask excursions through the first exit. Hypothetical paths, "
+            "paired alternatives and sealed validation blocks cannot change orders, logger results or promotion.",
             "fixed policy audit, not a search for another target, stop percentage or closing exit",
             "observed quotes and the production monitor; a market exit can consume only fresh unused book depth "
             "when data ends; missing closing books or insufficient depth can leave an unresolved exit",

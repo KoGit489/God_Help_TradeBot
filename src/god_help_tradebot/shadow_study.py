@@ -12,6 +12,8 @@ from pathlib import Path
 from time import monotonic, sleep
 
 from . import preopen_history, recent_ticks, tick_history
+from .alternative_capture import gap_path, impaired, report as alternative_report
+from .excursions import paper_history
 from .history_backfill import off_hours
 from .research import read_json, write_json
 from .schedule import EASTERN, get_trading_session, replay_calendar
@@ -20,7 +22,7 @@ from .shadow_sim import RULES, candidate_inputs, simulate
 
 
 def _signature(paths, config):
-    digest = sha256((RULES + "/entry-delays-v1/" + str(config)).encode())
+    digest = sha256((RULES + "/decision-paths-v2/" + str(config)).encode())
     for path in paths:
         if path.exists():
             stat = path.stat()
@@ -38,7 +40,7 @@ def live(root: Path, data: Path, now: datetime):
     return result
 
 
-def _history(root, data, now, deadline):
+def _history(root, data, now, deadline, contexts=None):
     recorded, delayed, missing = [], [], []
     completed = 0
     today = now.astimezone(EASTERN).date()
@@ -50,6 +52,7 @@ def _history(root, data, now, deadline):
             continue
         target = root / "shadow" / "days" / (name + ".json")
         paths = [base / (name + ".jsonl") for base in (data, data/"shadow", data/"shadow"/"delayed")]
+        paths.append(gap_path(data, day))
         key = _signature(paths, session)
         try:
             info = read_json(target, {})
@@ -63,6 +66,8 @@ def _history(root, data, now, deadline):
                     continue
                 info["signature"] = key
                 write_json(target, info, compact=True)
+            if contexts is not None:
+                contexts[name] = info.get("decision_context", {})
             completed += 1
             recorded.extend(info["rows"])
             delayed.extend(info["delayed"])
@@ -86,7 +91,7 @@ def _tapes(root, rows, asof, deadline):
         # candidate inputs or a replaced tape invalidates any earlier result.
         inputs = [candidate_inputs(row) for row in batch]
         cache = root / "shadow" / "tapes" / day / (sha256(symbol.encode()).hexdigest()[:20] + ".json")
-        signature = sha256(json.dumps([RULES, inputs, report], sort_keys=True).encode()).hexdigest()
+        signature = sha256(json.dumps([RULES, "excursions-v1", inputs, report], sort_keys=True).encode()).hexdigest()
         try:
             previous = read_json(cache, {})
             if previous.get("signature") != signature or not report.get("digest"):
@@ -117,7 +122,10 @@ def _tapes(root, rows, asof, deadline):
 def refresh(root: Path, data: Path, now: datetime, *, seconds: float = 90):
     """Cache completed sessions and publish distinct strata without pooling overlapping days."""
     deadline = monotonic() + seconds
-    count, gaps, recorded, delayed = _history(root, data, now, deadline)
+    contexts = {}
+    count, gaps, recorded, delayed = _history(root, data, now, deadline, contexts)
+    bad = {day for day in contexts if impaired(data, day)}
+    clean = [r for r in recorded if r["time"][:10] not in bad]
     study = preopen_history.build(root / "webull", seconds=max(0, deadline - monotonic()))
     comparison = []
     for row in study["rows"]:
@@ -125,7 +133,7 @@ def refresh(root: Path, data: Path, now: datetime, *, seconds: float = 90):
         session = get_trading_session(stamp.date())
         if session and session.market_close + timedelta(minutes=20) <= now:
             comparison.append({**row, "cohort": "preopen_m5"})
-    candidates = recorded + comparison
+    candidates = clean + comparison
     plan = requests(candidates)
     directory = root / "shadow"
     if not gaps and study["status"] == "measured":
@@ -159,11 +167,26 @@ def refresh(root: Path, data: Path, now: datetime, *, seconds: float = 90):
     payload["fallback_research"] = fallback_study.build(root, data, now, seconds=min(30, max(0, deadline - monotonic())))
     from .borrow_evidence import report as short_report
     from .observed_specialists import observed_specialists
-    payload["short_evidence"] = short_report(root, data, now, recorded)
-    payload["entry_delays"] = {group: delay_study([r for r in recorded if r["cohort"] == group])
+    payload["short_evidence"] = short_report(root, data, now, clean)
+    payload["entry_delays"] = {group: delay_study([r for r in clean if r["cohort"] == group])
                                for group in ("forward", "archived_scan")}
-    payload["observed_specialists"] = observed_specialists(root, count, recorded, data,
+    payload["observed_specialists"] = observed_specialists(root, count - len(bad), clean, data,
                                                          seconds=min(10, max(0, deadline - monotonic())))
+    from . import locked_validation, opportunity
+    payload["alternative_coverage"] = alternative_report(root, data, now, seconds=min(10, max(0, deadline-monotonic())))
+    bad.update(payload["alternative_coverage"]["impaired_days"])
+    payload["paper_paths"], campaigns = paper_history(data, now)
+    opening = payload["main_research"].get("opening_comparison", {})
+    payload["opportunity_attribution"] = opportunity.report(recorded, contexts, campaigns, opening, bad)
+    if gaps or payload["main_research"]["status"] != "measured":
+        payload["locked_validation"] = dict(status="waiting_for_inputs", promotion_eligible=False)
+    else:
+        payload["locked_validation"] = locked_validation.audit(root, opening, now, recorded, bad)
+    # Preserve full inputs in the audit journal, keep both public reports compact.
+    if opening:
+        payload["main_research"]["opening_comparison"] = {
+            k: v for k, v in opening.items() if k != "forward_rows"
+        }
     payload["fingerprint"] = sha256(json.dumps({k: v for k, v in payload.items() if k != "generated_at"},
                                                 sort_keys=True).encode()).hexdigest()
     write_json(directory / "summary.json", payload)

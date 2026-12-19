@@ -808,6 +808,9 @@ def test_replay_books_targets_and_stops_separately(tmp_path):
     assert stopped["net_pnl"] < 0 and not stopped["open_exposure"] and not stopped["errors"]
     both = pipeline.replay_window([target_day.isoformat(), stop_day.isoformat()], config)
     assert (both["main_trades"], both["target_exits"], both["stop_exits"], both["target_rate"]) == (2, 1, 1, 0.5)
+    paths = both["execution_paths"]
+    assert not paths["promotion_eligible"] and paths["by_tier"]["main_long"]["observed"] == 2
+    assert not (data / "paper_paths").exists()
 
 
 @pytest.mark.parametrize("end", ["16:00:00", "15:59:11"])

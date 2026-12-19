@@ -40,6 +40,17 @@ def roster_hash(roster: list[dict]) -> str:
     return sha256(json.dumps(roster, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def tracked_through(state: dict) -> str | None:
+    """A drained tracking window, including any named gaps. A requested end alone is insufficient."""
+    if state.get("status") not in ("finished", "finished_with_gaps") or state.get("jobs") != []:
+        return None
+    # Before the separate completion cursor was added, finished manifests had only through.
+    completed = state.get("completed_through", state.get("through"))
+    if not completed or completed != state.get("through"):
+        return None
+    return date.fromisoformat(completed).isoformat()
+
+
 def off_hours(now: datetime) -> bool:
     local = now.astimezone(EASTERN)
     session = get_trading_session(local.date())
@@ -226,6 +237,8 @@ class HistoricalBatch:
             state["retries"] = 0
         if not state["jobs"]:
             state["status"] = "finished_with_gaps" if state["failures"] else "finished"
+            if "through" in state:
+                state["completed_through"] = state["through"]
         state["updated"] = now.isoformat()
         write_json(self.path, state, compact=True)
         return state["status"]
@@ -253,7 +266,14 @@ def track_roster(root: Path, now: datetime, get_bars: Callable) -> dict | None:
         return None
     if not state.get("jobs"):
         frozen = datetime.fromisoformat(original["started"]).astimezone(EASTERN).date()
-        previous = date.fromisoformat(state["through"]) if state else frozen
+        previous = frozen
+        if state:
+            completed = tracked_through(state)
+            if completed is None:
+                raise ValueError("inconsistent follow-up queue")
+            # Preserve the last completed cutoff while a new window is in flight, including on retry.
+            state["completed_through"] = completed
+            previous = date.fromisoformat(completed)
         sessions = []
         cursor = previous
         # A bounded six-month follow-up, without erasing old observations.

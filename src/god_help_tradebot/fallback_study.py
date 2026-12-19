@@ -12,6 +12,7 @@ from pathlib import Path
 from time import monotonic
 
 from .borrow_evidence import summary as short_summary
+from .capture_health import impaired
 from .execution_evidence import entry_report_known, fresh, source_time
 from .exits import BRACKET_RULES
 from .fallback import FALLBACK_RULES, shadow_slots
@@ -21,7 +22,7 @@ from .schedule import EASTERN, get_trading_session, replay_calendar
 from .shadow_replay import metrics
 from .shadow_sim import FALLBACK_EXITS, FEE, SLIP, SIDES, Path as Simulation
 
-RULES = f"{FALLBACK_RULES}-{BRACKET_RULES}-capital-v2"
+RULES = f"{FALLBACK_RULES}-{BRACKET_RULES}-capital-v3"
 SOURCE = "forward_fallback"
 _INPUTS = {"webull_sandbox_scan", "webull_sandbox_stream", "webull_sandbox_rest"}
 
@@ -172,13 +173,16 @@ def build(root: Path, data: Path, now: datetime, *, seconds: float = 30) -> dict
     """Cache finished sessions, never publish rates from a partially processed archive."""
     deadline = monotonic() + seconds
     directory, cache = data / "fallback", root / "shadow" / "fallback"
-    days, pending, invalid, rows = 0, [], [], []
+    days, pending, invalid, gaps, rows = 0, [], [], [], []
     today = now.astimezone(EASTERN).date()
     for path in sorted(directory.glob("????-??-??.jsonl"), reverse=True):
         try:
             day = date.fromisoformat(path.stem)
             session = get_trading_session(day)
             if not session or now < session.market_close or (today - day).days > 365:
+                continue
+            if impaired(data, day):
+                gaps.append(path.stem)
                 continue
             target = cache / f"{day}.json"
             if any(p.is_symlink() for p in (directory, path, cache.parent, cache, target,
@@ -201,6 +205,9 @@ def build(root: Path, data: Path, now: datetime, *, seconds: float = 30) -> dict
                     raise TimeoutError
                 saved = dict(signature=signature, promotion_eligible=False, rows=results)
                 write_json(target, saved, compact=True)
+            if impaired(data, day):
+                gaps.append(path.stem)
+                continue
             rows.extend(saved["rows"])
             days += 1
         except TimeoutError:
@@ -208,10 +215,10 @@ def build(root: Path, data: Path, now: datetime, *, seconds: float = 30) -> dict
         except (ValueError, OSError, TypeError, KeyError, AttributeError, ArithmeticError):
             invalid.append(path.stem)
     status = ("incomplete" if invalid else "processing" if pending else
-              "audited" if rows else "waiting_for_data")
+              "audited" if rows else "incomplete" if gaps else "waiting_for_data")
     audited = rows if status == "audited" else []
     return dict(status=status, rules=RULES, promotion_eligible=False, days=days, pending_days=pending,
-                invalid_days=invalid, reference_budget_usd=float(BUDGET),
+                invalid_days=invalid, impaired_days=gaps, reference_budget_usd=float(BUDGET),
                 strategies=_compare([r for r in audited if not r["post_entry"]]),
                 post_entry_strategies=_compare([r for r in audited if r["post_entry"]]),
                 method="First observed leader per strategy and direction. A fresh 10am comparison requires "
@@ -219,6 +226,7 @@ def build(root: Path, data: Path, now: datetime, *, seconds: float = 30) -> dict
                        "full-budget simulations use a 30s first-book deadline, sampled depth, 2 bps slippage and "
                        "$0.005 per share per leg. Capital includes idle cash in net per dollar. Chunks use fresh "
                        "displayed depth, not guaranteed liquidity or a locate for that size. Fixed Eastern time "
-                       "windows use decision times. Rates exclude gaps and unverified borrow. Exit alternatives use "
+                       "windows use decision times. Sessions with recorder interruptions are withheld. "
+                       "Rates exclude gaps and unverified borrow. Exit alternatives use "
                        "the same first entry. Paired deltas compare with the 3%/2% bracket on shared days. "
                        "No alternate path contributes an eligible session, logger result or promotion.")

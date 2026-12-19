@@ -45,6 +45,8 @@ def observe(stats: Counter, side: str, outcome: str, minute: int | None, reason:
             bucket = "before_15m" if minute < 15 else "15_to_30m" if minute < 30 else (
                 "30_to_60m" if minute < 60 else "after_60m")
             stats[base + label + "/timing/" + bucket] += 1
+        elif outcome == "ambiguous_stop":
+            label = "same_bar_ambiguous"
         else:
             # Separate stocks that crossed the target only after a stop from those that never crossed.
             label = "stopped_before_target" if minute is not None else "nonrunner"
@@ -74,7 +76,7 @@ def summarize(stats: Counter) -> dict:
         prefix = f"{cohort}/{side}/"
         result = {"reasons": {k.split("/")[-1]: v for k, v in stats.items()
                               if k.startswith(prefix + "target/")}}
-        for label in ("missed", "passed", "nonrunner", "stopped_before_target"):
+        for label in ("missed", "passed", "nonrunner", "stopped_before_target", "same_bar_ambiguous"):
             key = prefix + label + "/"
             count = stats[key + "count"]
             item = {"count": count, "features": {}}
@@ -90,7 +92,8 @@ def summarize(stats: Counter) -> dict:
     return dict(promotion_eligible=False,
                 method="All in-band opens with complete paths, counted by symbol-day. A miss is a target before "
                        "a stop excluded by the pre-bell range and direction proxy. No claim an order was possible. "
-                       "Nonrunners never touched that side's target. Stops before later targets are separate. "
+                "Nonrunners never touched that side's target. Stops before later targets and unknown same-bar "
+                "ordering are separate. Same-bar ties are still losses in conservative bracket scoring. "
                        "Timing buckets use bar starts. Volume, dollar turnover and range compare the last two "
                        "complete 15-minute windows. A rejection wick exceeds half the sum of bar ranges. "
                        "Field rates exclude unknowns. No outcome entered the ranking.",

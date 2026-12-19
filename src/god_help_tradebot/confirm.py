@@ -7,11 +7,12 @@ volume, spread, and range filters pass, so only strong candidates reach entry.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
 from typing import Any, Callable
 
 from .broker import WebullSandboxBroker, US_STOCK_CATEGORY
+from .catalysts import Catalyst
 from .news import NewsReport, fetch_news_sentiment
 from .patterns import PatternReport, bear_pattern_score_for_symbol, pattern_score_for_symbol
 from .worldnews import MarketNewsReport, fetch_market_news, market_adjustment
@@ -39,6 +40,7 @@ class ConfirmationReport:
     base_threshold: float = 0.5
     signal_profile: int = 0
     analyst_sell_ratio: float | None = None
+    catalysts: tuple[Catalyst, ...] = field(default=(), repr=False, compare=False)
 
 
 # Broad-market (SPY/QQQ) tape trading against the entry adds this to the bar; weights are unchanged.
@@ -164,12 +166,15 @@ def confirm_candidate(
 
     news_score: float | None = None
     news_articles = 0
+    catalysts = ()
     if include_news:
         provider = news_provider or fetch_news_sentiment
         try:
             report = provider(symbol)
             news_score = report.score
             news_articles = report.article_count
+            if isinstance(report, NewsReport):
+                catalysts = report.catalysts
         except Exception:
             news_score = None
 
@@ -224,6 +229,7 @@ def confirm_candidate(
         analyst_buy_ratio=buy_ratio,
         news_score=news_score,
         news_article_count=news_articles,
+        catalysts=catalysts,
         market_score=market_score,
         market_article_count=market_articles,
         pattern_score=pattern_score,
@@ -279,6 +285,7 @@ def confirm_candidate_bearish(
 
     news_score: float | None = None
     news_articles = 0
+    catalysts = ()
     if include_news:
         provider = news_provider or fetch_news_sentiment
         try:
@@ -286,6 +293,8 @@ def confirm_candidate_bearish(
             # Bearish news is the inverse of the bullish sentiment score.
             news_score = round(1.0 - report.score, 4)
             news_articles = report.article_count
+            if isinstance(report, NewsReport):
+                catalysts = report.catalysts
         except Exception:
             news_score = None
 
@@ -338,6 +347,7 @@ def confirm_candidate_bearish(
         analyst_sell_ratio=sell_ratio,
         news_score=news_score,
         news_article_count=news_articles,
+        catalysts=catalysts,
         market_score=market_score,
         market_article_count=market_articles,
         pattern_score=pattern_score,

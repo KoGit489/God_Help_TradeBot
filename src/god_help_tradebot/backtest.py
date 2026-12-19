@@ -1337,7 +1337,9 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     sides = main_by_side(evidence["rows"] if evidence else [
         {"main": True, "direction": trade["direction"], **main_outcomes(trade, fee)} for trade in main_completed])
     realized_targets = sum(group["realized_targets"] for group in sides.values())
-    return {**({"logger_evidence": evidence, "review_seed_gaps": seed_gap} if evidence is not None else {}),
+    from .excursions import campaign_report
+    return {"execution_paths": campaign_report(loop.campaign_paths.completed if loop.campaign_paths else []),
+            **({"logger_evidence": evidence, "review_seed_gaps": seed_gap} if evidence is not None else {}),
             "borrow_gaps": loop.borrow_gaps, "main_by_side": sides, "decision_audit": audit,
             "entry_depth_slices": depth_slices, "protection_throttles": broker.protection_throttles,
             "protection_gap_alerts": protection_gaps,

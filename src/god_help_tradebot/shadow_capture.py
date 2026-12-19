@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from itertools import zip_longest
+import errno
 import json
 import logging
 from pathlib import Path
@@ -20,6 +21,7 @@ from time import monotonic
 from types import SimpleNamespace
 from uuid import uuid4
 
+from .alternative_capture import AlternativeTape, boundary
 from .autoscreen import discover_market_snapshots
 from .broker import US_STOCK_CATEGORY, WEBULL_REGION, WEBULL_SANDBOX_ENDPOINT, WebullSessionConfig, is_rate_limit_error
 from .borrow_evidence import ProfileReader
@@ -39,6 +41,12 @@ MAX_DELAY = timedelta(minutes=20)
 DAY_LIMIT = 48 * 1024**2
 TOTAL_LIMIT = 4 * 1024**3
 FREE_FLOOR = 2 * 1024**3
+WRITER_RETRIES = (2, 10, 30)
+HEARTBEAT_SECONDS = 30
+
+
+class _StorageLimit(OSError):
+    """More writes would breach the observer's storage budget."""
 
 
 def _ranked(main, snapshots, config):
@@ -67,6 +75,8 @@ class CaptureDay:
     def __init__(self, directory: Path, session, profiles=None):
         self.session = session
         self.profiles = profiles
+        self.alternatives = AlternativeTape(session)
+        self.fast_until = session.market_open + OPENING_WINDOW
         self.seen = set()
         self.watched = {}
         self.fallback_seen = {}
@@ -75,12 +85,14 @@ class CaptureDay:
         self.path = self.root / f"{session.session_date}.jsonl"
         self.delayed = self.root / "delayed" / self.path.name
         self.fallback_path = directory / "fallback" / self.path.name
-        if any(p.is_symlink() for p in (self.root, self.path, self.delayed.parent, self.delayed,
+        if any(p.is_symlink() for p in (self.root, self.root / "comparisons", self.root / "health",
+                                        self.path, self.delayed.parent, self.delayed,
                                         self.fallback_path.parent, self.fallback_path)):
             raise ValueError("unsafe shadow archive")
         self.delayed.parent.mkdir(parents=True, exist_ok=True)
         self.fallback_path.parent.mkdir(parents=True, exist_ok=True)
-        self.total = sum(p.stat().st_size for base in (self.root, self.delayed.parent, self.fallback_path.parent)
+        self.total = sum(p.stat().st_size for base in (self.root, self.delayed.parent, self.fallback_path.parent,
+                                                       self.root / "comparisons", self.root / "health")
                          for p in base.glob("*.jsonl"))
         self.used = sum(p.stat().st_size for p in (self.path, self.delayed) if p.exists())
         self.fallback_used = self.fallback_path.stat().st_size if self.fallback_path.exists() else 0
@@ -92,6 +104,8 @@ class CaptureDay:
                 with path.open("rb") as handle:
                     handle.seek(-1, 2)
                     if handle.read(1) != b"\n":
+                        LOG.warning("[shadow_gap] partial append found on restart")
+                        boundary(directory, session, "gap", datetime.now(EASTERN), "partial_append")
                         with path.open("ab") as out:
                             out.write(b"\n")
         if self.path.exists():
@@ -135,7 +149,7 @@ class CaptureDay:
 
     def _check_space(self):
         if shutil.disk_usage(self.root).free < FREE_FLOOR or self.total >= TOTAL_LIMIT or self.used >= DAY_LIMIT:
-            raise OSError("shadow archive storage limit")
+            raise _StorageLimit("shadow archive storage limit")
         self.next_check = self.total + 256 * 1024
 
     def _write(self, row, *, delayed=False, fallback=False):
@@ -147,6 +161,7 @@ class CaptureDay:
             self.fallback_used += len(line)
             if self.fallback_used >= DAY_LIMIT:
                 LOG.warning("[shadow_gap] fallback archive day limit reached")
+                boundary(self.root.parent, self.session, "stopped", datetime.now(EASTERN), "fallback_day_limit")
                 return
         else:
             self.used += len(line)
@@ -160,6 +175,8 @@ class CaptureDay:
     def fallback(self, when, observed, picks, post_entry=False):
         if not fresh(observed, when, 60) or not self.session.market_open <= when < self.session.exit_time:
             return
+        if not post_entry:
+            self.fast_until = when + timedelta(seconds=120)
         roster = [dict(symbol=p.symbol, side=p.side, strategy=p.strategy, score=p.score,
                        evidence=p.evidence) for p in picks if valid_symbol(p.symbol) and len(p.symbol) <= 20]
         selected = shadow_slots(roster, when, self.session, self.fallback_seen)
@@ -175,6 +192,11 @@ class CaptureDay:
                 self.fallback_watched.setdefault(pick["symbol"], when)
 
     def books(self, when, quotes, borrow):
+        # The existing REST checks include the confirmation cohort, even for
+        # names that did not reach the final order. Do not request more books.
+        for quote in quotes:
+            if quote and executable(quote, when):
+                self.alternatives.add(_book(quote), when, "webull_sandbox_rest")
         if not self.fallback_watched or not self.session.market_open <= when < self.session.market_close:
             return
         books = [_book(q) for q in quotes if q.symbol in self.fallback_watched and executable(q, when)
@@ -295,8 +317,10 @@ class _Stream:
         self.next_connect = 0
         self.subscribed = set()
         self.last = {}
+        self.fast_quotes = {}
         self.client = self.worker = None
         self.dropped = 0
+        self.queue_full = 0
 
     def _receive(self, client, topic, message):
         if topic not in ("quote", "tick") or client is not self.client:
@@ -304,13 +328,24 @@ class _Stream:
         try:
             received = datetime.now(EASTERN)
             key = topic, message.basic.symbol
-            if key in self.last and (received - self.last[key]).total_seconds() < SAMPLE_SECONDS:
+            keep_sample = key not in self.last or (received - self.last[key]).total_seconds() >= SAMPLE_SECONDS
+            # Use the already subscribed feed for the short decision intervals.
+            # A bounded in-memory buffer leaves full-day logging at its normal rate.
+            fast = (topic == "quote" and received < self.day.fast_until
+                    and (key not in self.fast_quotes or (received - self.fast_quotes[key]).total_seconds() >= .1))
+            if not keep_sample and not fast:
                 return
             item = _sample(topic, message, received, self.day.session, self.day.stream_roster())
-            if item:
+            if item and fast and not item[1]:
+                self.day.alternatives.add(item[0]["quotes"][0], received, "webull_sandbox_stream")
+                self.fast_quotes[key] = received
+            if item and keep_sample:
                 self.events.put_nowait(item)
                 self.last[key] = received
-        except (AttributeError, IndexError, InvalidOperation, TypeError, ValueError, OverflowError, Full):
+        except Full:
+            self.queue_full += 1
+            self.dropped += 1
+        except (AttributeError, IndexError, InvalidOperation, TypeError, ValueError, OverflowError):
             self.dropped += 1
 
     def _listen(self):
@@ -321,8 +356,14 @@ class _Stream:
             LOG.warning("[shadow_gap] stream stopped (%s)", type(error).__name__)
 
     def update(self):
-        if not (self.day.watched or self.day.fallback_watched) or monotonic() < self.next_attempt:
+        if monotonic() < self.next_attempt:
             return
+        if not (self.day.watched or self.day.fallback_watched):
+            # Connect before the opening decision. Subscriptions still require
+            # a recorded roster. No quote from before the bell is admitted.
+            if (not getattr(self.config, "api_key", None) or not getattr(self.config, "api_secret", None)
+                    or not timedelta(0) < self.day.session.market_open - datetime.now(EASTERN) <= timedelta(seconds=30)):
+                return
         try:
             if self.worker is None or not self.worker.is_alive():
                 if monotonic() < self.next_connect:
@@ -361,8 +402,9 @@ class _Stream:
 
     def close(self):
         if self.client is not None:
+            client, self.client = self.client, None  # discard callbacks from a retired connection
             try:
-                self.client.disconnect()
+                client.disconnect()
             except Exception as error:
                 LOG.warning("[shadow_gap] closing stream (%s)", type(error).__name__)
         if self.dropped:
@@ -461,19 +503,53 @@ class ShadowCapture:
         self.events = Queue(maxsize=512)
         self.survey = None
         self.profiles = None
+        self._beat = None
+        self._stalled = False
+        self._dropped = 0
+        self._halted = False
 
     def tick(self, when):
         local = when.astimezone(EASTERN)
-        if self.day == local.date() or self.stop.is_set():
+        if self.stop.is_set():
+            return
+        if self.day == local.date():
+            if (not self._halted and self._beat is not None and not self._stalled
+                    and monotonic() - self._beat > HEARTBEAT_SECONDS):
+                self._stalled = True
+                LOG.warning("[shadow_gap] writer heartbeat overdue, no concurrent replacement")
             return
         session = get_trading_session(local.date())
         if session and session.market_open - timedelta(minutes=1) <= local < session.market_close + MAX_DELAY:
             self.day = local.date()
             self.events = Queue(maxsize=512)
+            self._beat = monotonic()
+            self._stalled = self._halted = False
+            self._dropped = 0
             self.profiles = ProfileReader(self.config, session, self.stop)
             self.survey = _PostEntry(self.config, session, self.events, self.stop, self.profiles)
             self.writer = Thread(target=self._run, args=(session, self.events), daemon=True, name="shadow-writer")
-            self.writer.start()
+            try:
+                self.writer.start()
+            except RuntimeError:
+                self.day = None
+                raise
+
+    def _offer(self, item):
+        """The order owner never touches storage, waits for the feed, or retries an offer."""
+        if self.stop.is_set() or self._halted:
+            return
+        try:
+            self.events.put_nowait(item)
+        except Full:
+            self._dropped += 1
+            if self._dropped == 1:
+                LOG.warning("[shadow_gap] observer queue full, monitoring continues")
+
+    def decision(self, when, payload):
+        """Offer a completed decision trace without account data or submission authority."""
+        local = when.astimezone(EASTERN)
+        if payload.get("entry") and self.day == local.date():
+            self._offer(("decision", local, payload))
 
     def prefetch(self, when, snapshots):
         self.tick(when)
@@ -500,7 +576,7 @@ class ShadowCapture:
         if not opening_entry(local) or self.stop.is_set():
             return
         self.tick(local)
-        self.events.put_nowait((local, observed.astimezone(EASTERN), tuple(main), tuple(snapshots), config))
+        self._offer((local, observed.astimezone(EASTERN), tuple(main), tuple(snapshots), config))
 
     def fallback(self, when, observed, picks):
         """Offer the complete set of strategy leaders before requesting execution books."""
@@ -509,38 +585,80 @@ class ShadowCapture:
             return
         self.tick(local)
         if self.day == local.date():
-            self.events.put_nowait(("fallback", local, observed.astimezone(EASTERN), tuple(picks)))
+            self._offer(("fallback", local, observed.astimezone(EASTERN), tuple(picks)))
 
     def books(self, when, quotes, *, borrow=None):
         """Offer observed REST books or explicit locate evidence, including after entry."""
         local = when.astimezone(EASTERN)
         if not self.stop.is_set() and self.day == local.date():
-            self.events.put_nowait(("books", local, tuple(quotes), dict(borrow or {})))
+            self._offer(("books", local, tuple(quotes), dict(borrow or {})))
 
     def _run(self, session, events):
-        stream = None
-        try:
-            day = CaptureDay(self.data_dir, session, self.profiles)
-            stream = _Stream(self.config, day, events)
-            while not self.stop.is_set() and datetime.now(EASTERN) < session.market_close + MAX_DELAY:
-                stream.update()
-                try:
-                    item = events.get(timeout=.5)
-                except Empty:
-                    continue
-                if len(item) == 2:
-                    day.stream_sample(*item)
-                elif item[0] == "fallback":
-                    day.fallback(*item[1:])
-                elif item[0] == "books":
-                    day.books(*item[1:])
-                else:
-                    day.roster(*item)
-        except Exception as error:
-            LOG.warning("[shadow_gap] writer stopped (%s)", type(error).__name__)
-        finally:
-            if stream is not None:
-                stream.close()
+        # Recovery stays in the original writer. Its bounded queue, profile
+        # cache and post-entry observer survive a transient writer failure.
+        end = session.market_close + MAX_DELAY
+        attempt, seen_drops = 0, 0
+        while not self.stop.is_set() and datetime.now(EASTERN) < end:
+            stream = None
+            try:
+                day = CaptureDay(self.data_dir, session, self.profiles)
+                stream = _Stream(self.config, day, events)
+                if attempt:
+                    boundary(self.data_dir, session, "resumed", datetime.now(EASTERN), "writer")
+                    LOG.info("[shadow_recovered] writer resumed, attempt=%d watched=%d",
+                             attempt, len(day.stream_roster()))
+                self._beat = monotonic()
+                while not self.stop.is_set() and (now := datetime.now(EASTERN)) < end:
+                    clock = monotonic()
+                    if self._stalled or clock - self._beat > HEARTBEAT_SECONDS:
+                        boundary(self.data_dir, session, "gap", now - timedelta(seconds=clock-self._beat),
+                                 "heartbeat")
+                        boundary(self.data_dir, session, "resumed", now, "heartbeat")
+                        LOG.warning("[shadow_gap] writer stalled for %.1fs and resumed", clock-self._beat)
+                        self._stalled = False
+                    self._beat = clock
+                    if (self._dropped or stream.queue_full) and not seen_drops:
+                        seen_drops = self._dropped + stream.queue_full
+                        boundary(self.data_dir, session, "gap", now, "queue_full", seen_drops)
+                    stream.update()
+                    try:
+                        item = events.get(timeout=.5)
+                    except Empty:
+                        continue
+                    if len(item) == 2:
+                        day.stream_sample(*item)
+                    elif item[0] == "fallback":
+                        day.fallback(*item[1:])
+                    elif item[0] == "books":
+                        day.books(*item[1:])
+                    elif item[0] == "decision":
+                        day.fast_until = item[1]
+                        try:
+                            day.alternatives.record(self.data_dir, *item[1:])
+                        except (OSError, ArithmeticError, KeyError, TypeError, ValueError) as error:
+                            # A diagnostic error cannot take down the full-session writer.
+                            LOG.warning("[shadow_gap] alternative observation unavailable (%s)", type(error).__name__)
+                            boundary(self.data_dir, session, "gap", now, "comparison")
+                    else:
+                        day.roster(*item)
+                break
+            except Exception as error:
+                hard = (isinstance(error, (_StorageLimit, PermissionError, MemoryError))
+                        or getattr(error, "errno", None) in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)))
+                self._halted = hard or attempt >= len(WRITER_RETRIES)
+                reason = type(error).__name__
+                boundary(self.data_dir, session, "stopped" if self._halted else "gap", datetime.now(EASTERN), reason)
+                if self._halted:
+                    LOG.error("[shadow_gap] writer stopped for session (%s), attempts=%d", reason, attempt+1)
+                    break
+                wait = WRITER_RETRIES[attempt]
+                attempt += 1
+                LOG.warning("[shadow_gap] writer interrupted (%s), retry %d in %ds", reason, attempt, wait)
+            finally:
+                if stream is not None:
+                    stream.close()
+            self.stop.wait(wait)
+        self._beat = None
 
     def close(self):
         self.stop.set()

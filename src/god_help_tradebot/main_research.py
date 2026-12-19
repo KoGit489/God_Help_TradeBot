@@ -21,9 +21,9 @@ from .config import BotConfig, regular_session_strategy
 from .historical_inputs import valid_symbol
 from .historical_study import _intact, _stamp, collection
 from .history_backfill import roster_hash
-from . import main_diagnostics
-from .main_features import (FAMILIES, FIELDS, SETUPS, SPECIALISTS, WINDOWS, context, features,
-                            interval_volumes, matched_volume, nominees)
+from . import main_diagnostics, opening_comparison
+from .main_features import (FAMILIES, FIELDS, SETUPS, SPECIALISTS, WINDOWS, alternate_setups, context, features,
+                            interval_volumes, matched_volume, movement_potential, nominees)
 from .reach_study import _bounds, _outcome, _prints
 from .research import read_json, write_json
 from .schedule import EASTERN, replay_calendar
@@ -32,7 +32,7 @@ from .selection_signals import (
     BENCHMARKS, INTERVAL, LOOKBACK, MAX_HISTORY, MIN_HISTORY, REACH_MIN_SESSION_FRACTION, SelectionArchive,
 )
 
-RULES = "causal-opening-families-v2"
+RULES = "causal-opening-families-v3"
 MIN_TRAIN_DAYS = 20
 MIN_TRAIN_SYMBOLS = 5
 
@@ -50,6 +50,9 @@ class Observation(NamedTuple):
     short: str
     move: str | None = None
     setups: tuple[tuple[str, float], ...] = ()
+    potential: float | None = None
+    potential_basis: str = "unavailable"
+    alternatives: tuple[tuple[str, float], ...] = ()
 
 
 def _moments(stats, values):
@@ -166,6 +169,8 @@ def _stock(archive, symbol, first_seen, config, markets):
                     entries.append((candidate.model, candidate.score))
                     if candidate.model in models:
                         decision = candidate
+            potential, basis = movement_potential(readings, config)
+            alternatives = tuple(alternate_setups(readings, config))
 
         # Current-day OHLC cannot influence eligibility, ranking or feature availability above.
         path = _prints(times, values, bell, end)
@@ -197,7 +202,7 @@ def _stock(archive, symbol, first_seen, config, markets):
             observations.append(Observation(day.isoformat(), symbol, known,
                                             decision.model if decision else None, decision.score if decision else 0.,
                                              readings["premarket_volume"], gate, regime, outcomes["long"], outcomes["short"],
-                                             move, tuple(entries)))
+                                             move, tuple(entries), potential, basis, alternatives))
     return dict(coverage=coverage, available=available, attribution=missing, moments=stats, rows=observations,
                 contrasts=contrasts, matched=matched)
 
@@ -390,6 +395,8 @@ def _build(webull: Path, seconds: float) -> dict:
                                   "ending at 09:25 ET versus the median of 3–5 prior matched sessions. Missing "
                                   "bars stay missing. Full premarket relative volume takes precedence."},
                   missed_runners=main_diagnostics.summarize(contrasts),
+                  opening_comparison=opening_comparison.compare(rows, MIN_TRAIN_DAYS, MIN_TRAIN_SYMBOLS,
+                                                                tracked_through=info["followup"]["tracked_through"]),
                   correlated_15m_within_family=_redundant(stats), sides=_study(rows),
                   point_in_time=dict(sides=_study(rows, known_only=True), days=len(known_days),
                                      symbols=len({r.symbol for r in rows if r.after_sighting}),

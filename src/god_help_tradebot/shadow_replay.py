@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import Iterable
 
 from .backtest import _snapshot_from
+from .capture_health import impaired
 from .execution_evidence import fresh, source_time
+from .excursions import overview
 from .historical_inputs import valid_symbol
 from .schedule import EASTERN, OPENING_WINDOW, get_trading_session, replay_calendar
 from .screen import rank_opening_profiles, reach_ready
@@ -175,7 +177,7 @@ def simulate_delays(candidates, events, asof):
 def delay_study(rows):
     """Compare only same-symbol, same-side pairs with two independently covered paths."""
     def covered(r):
-        return (r["status"] == "closed" and not r["path_gap"]
+        return (not r.get("impaired") and r["status"] == "closed" and not r["path_gap"]
                 and r["borrow"] in ("confirmed", "not_required"))
 
     report = {"promotion_eligible": False, "origin": "first_executable_book", "unit": "one_share"}
@@ -188,7 +190,8 @@ def delay_study(rows):
             left = metrics(r for r, _ in valid)[side]
             right = metrics(t for _, t in valid)[side]
             result[side] = dict(entries=len(pairs), paired_paths=len(valid), sessions=left["covered_sessions"],
-                                statuses=dict(Counter(t["status"] for _, t in pairs)),
+                                statuses=dict(Counter("impaired" if r.get("impaired") or t.get("impaired")
+                                                      else t["status"] for r, t in pairs)),
                                 baseline_target_rate=left["equal_day_target_rate"],
                                 delayed_target_rate=right["equal_day_target_rate"],
                                 net_change_per_share=(right["equal_day_net_per_share"] - left["equal_day_net_per_share"]
@@ -198,6 +201,8 @@ def delay_study(rows):
 
 @replay_calendar()
 def replay(data: Path, day: date, asof: datetime) -> dict:
+    from .opportunity import decision_context
+
     session = get_trading_session(day)
     path = data / f"{day}.jsonl"
     sidecar = data / "shadow" / path.name
@@ -207,6 +212,7 @@ def replay(data: Path, day: date, asof: datetime) -> dict:
     candidates = _roster(path, sidecar, session, asof)
     symbols = {r["symbol"] for r in candidates}
     result = dict(day=day.isoformat(), promotion_eligible=False, rows=[], delayed=[])
+    result["decision_context"] = decision_context(_rows(path), session, asof)
     if symbols:
         events = merge(_events(path, symbols, session, asof),
                        _events(sidecar, symbols, session, asof, sidecar=True), key=lambda e: e["time"])
@@ -217,6 +223,14 @@ def replay(data: Path, day: date, asof: datetime) -> dict:
             events = _events(late, symbols, session, asof, sidecar=True, delayed=True)
             watched = [r for r in candidates if r.get("watched")]
             result["delayed"] = simulate(watched, events, asof, source="delayed_reconstruction")
+    # A recorder interruption can remove a stop or target even when the remaining
+    # quotes appear continuous. Retain the observations but censor every trial.
+    result["impaired"] = impaired(data, day)
+    for row in result["rows"] + result["delayed"]:
+        for trial in (row, *row.get("entry_delays", {}).values()):
+            trial["impaired"] = result["impaired"]
+            if result["impaired"]:
+                trial["path_gap"] = True
     return result
 
 
@@ -226,7 +240,7 @@ def metrics(rows: Iterable[dict]) -> dict:
     result = {"promotion_eligible": False, "distinct_sessions": len({r["time"][:10] for r in rows})}
     for side in SIDES:
         sample = [r for r in rows if r["side"] == side]
-        closed = [r for r in sample if r["status"] == "closed"]
+        closed = [r for r in sample if r["status"] == "closed" and not r.get("impaired")]
         # Equal weight per date, so twenty correlated alternatives do not
         # dominate one day with a single opportunity. Report attrition too.
         days = defaultdict(list)
@@ -234,7 +248,13 @@ def metrics(rows: Iterable[dict]) -> dict:
             if not row["path_gap"] and row["borrow"] in ("confirmed", "not_required"):
                 days[row["time"][:10]].append(row)
         n = len(days)
-        result[side] = dict(candidates=len(sample), sessions=len({r["time"][:10] for r in sample}),
+        eligible = [r for group in days.values() for r in group]
+        stops = [r["post_stop"] for r in eligible if "post_stop" in r]
+        result[side] = dict(excursions=overview(r.get("excursions") for r in eligible),
+                            post_stop=dict(paths=len(stops),
+                                           followed_to_close=sum(r["session_complete"] for r in stops),
+                                           observed_later_targets=sum(r["later_target_touch"] for r in stops)),
+                            candidates=len(sample), sessions=len({r["time"][:10] for r in sample}),
                             entry_sessions=len({r["time"][:10] for r in sample if "entry" in r}),
                             covered_sessions=n, covered_paths=sum(map(len, days.values())),
                             equal_day_target_rate=(sum(sum(r["exit"] == "target" for r in group)/len(group)
@@ -246,6 +266,7 @@ def metrics(rows: Iterable[dict]) -> dict:
                             missing_books=sum(r["status"] == "no_entry_book" for r in sample),
                             unresolved=sum(r["status"] == "unresolved" for r in sample),
                             paths_with_gaps=sum(r["path_gap"] for r in sample),
+                            impaired_paths=sum(bool(r.get("impaired")) for r in sample),
                             unverified_borrow=sum(r["borrow"] in ("unknown", "denied") for r in sample),
                             exits=dict(Counter(r["exit"] for r in closed)))
     return result

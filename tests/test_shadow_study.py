@@ -47,6 +47,10 @@ def test_same_historical_pair_replays_two_sources_independently(tmp_path, monkey
     lab = read_json(root/"strategy-lab.json")
     report = read_json(root/"report.json")
     assert report["parallel_research"] == lab["parallel_research"] == first
+    for key in ("alternative_coverage", "locked_validation", "paper_paths", "opportunity_attribution"):
+        assert first[key]["promotion_eligible"] is False
+    assert first["opportunity_attribution"]["by_side"]["long"]["covered"] == 0
+    assert not first["paper_paths"]["sessions"]
     assert lab["inventory"]["eligible_days"] == report["recorded"]["eligible_days"] == 0
     assert not lab["published"] and not (root/"promotion.json").exists()
     assert "parallel_research" not in read_json(root/"state.json")

@@ -162,6 +162,13 @@ def context(prints: dict[float, Print], cutoff: datetime) -> dict[str, float]:
     # Require the close to break a pre-existing range, not just an intrabar wick.
     result["break"] = (1 if bars[-1][3] > max(r[1] for r in bars[:-1]) else
                        -1 if bars[-1][3] < min(r[2] for r in bars[:-1]) else 0)
+    # Independent bearish hypotheses. The first 15 minutes set the reference
+    # levels, the second 15 minutes have to demonstrate failure or acceptance.
+    resistance = max(r[1] for r in first)
+    support = min(r[2] for r in first)
+    result["failed_high"] = float(max(r[1] for r in last) > resistance
+                                  and last[-1][3] < min(resistance, first[-1][3]))
+    result["below_support"] = float(last[-1][3] < last[-2][3] < support)
     return result
 
 
@@ -224,3 +231,52 @@ def nominees(values: dict[str, float], side: str, config: BotConfig) -> list[Rea
     if sign * (values.get("turnover_share", .5) - .5) > 0:
         results.append(Read(turnover, _score(values, side)))
     return results
+
+
+def movement_potential(values: dict[str, float], config: BotConfig) -> tuple[float | None, str]:
+    """Direction-free ranking, fixed before the open. This score is not a probability."""
+    if values.get("premarket_volume", 0) < config.min_average_volume:
+        return None, "low_observed_volume"
+    # No stale features or substitutions across gaps in the latest 15 minutes.
+    if "range_15m" not in values or "premarket_range" not in values:
+        return None, "missing_recent_range"
+    intensity = next((values[k] for k in ("same_time_volume_ratio", "matched_interval_volume_ratio",
+                                           "volume_lift_15m") if k in values), None)
+    if intensity is None:
+        return None, "missing_activity"
+    history = values.get("prior_session_range")
+    current, recent = values["premarket_range"] / 100, values["range_15m"]
+    if any(not isfinite(v) or v < 0 for v in (current, recent, intensity, history or 0)):
+        return None, "invalid_input"
+    # x / (x + reference) bounds outliers. Fixed anchors are the existing
+    # target and stop distances, and parity with observed comparison volume.
+    broad = current / (current + config.target_pct)
+    if history is not None:
+        broad = (broad + history / (history + config.target_pct * 100)) / 2
+    score = (broad + recent / (recent + config.stop_pct) + intensity / (1 + intensity)) / 3
+    source = ("full" if "same_time_volume_ratio" in values else
+              "matched" if "matched_interval_volume_ratio" in values else "recent")
+    return score, source
+
+
+def alternate_setups(values: dict[str, float], config: BotConfig) -> list[Read]:
+    """Separate from the incumbent competition. All inputs are completed premarket bars."""
+    if values.get("premarket_volume", 0) < config.min_average_volume:
+        return []
+    result = []
+    if "prior_session_range" not in values or "gap" not in values:
+        # No guessed prior close or normal volume. Demand agreement on the
+        # current tape and acceleration from its own first to last M5 bar.
+        for side, sign in (("long", 1), ("short", -1)):
+            if (values.get("volume_lift_15m", 0) > 1 and
+                    all(sign * values.get(key, 0) > 0 for key in
+                        ("return_15m", "signed_volume_15m", "vs_vwap_15m"))):
+                result.append(Read("sparse_" + side, _score(values, side)))
+    # Exhaustion can occur on an up gap. A sustained support break needs
+    # expanding turnover but no gap, prior close or bullish mirror signal.
+    if values.get("money_flow_15m", 0) < 0 and values.get("vs_vwap_15m", 0) < 0:
+        if values.get("failed_high") == 1 and values.get("gap", 0) > 0:
+            result.append(Read("short_exhaustion", _score(values, "short")))
+        if values.get("below_support") == 1 and values.get("turnover_share", 0) > .5:
+            result.append(Read("short_support_break", _score(values, "short")))
+    return result

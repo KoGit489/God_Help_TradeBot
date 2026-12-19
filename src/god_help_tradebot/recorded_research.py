@@ -301,6 +301,8 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
         recorded.update(summary["replay_window"])
         recorded["entry_policy"] = entry_policy(config)
         recorded["notes"] = [
+            "Execution paths separate sampled movement from actual fills. Opening competitors, paper path "
+            "diagnostics and prospective blocks in parallel_research are excluded from promotion evidence.",
             "eligible days have a fresh in-band book matching a candidate in the main or fallback window. "
             "The opening rejection extension permits retries only. Purchases must fit simulated buying power",
             "ranked full-market ordinals in older recordings are not band ranks; unknown ranks stay unknown",

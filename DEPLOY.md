@@ -286,7 +286,7 @@ unmeasured. Bars alone cannot authorize a promotion.
 
 Startup must include `[joint_research_ready] rules=joint-signal-blends-v2`.
 `research/report.json` explains the current blocker; `strategy-lab.json` includes
-logger metrics and joint-search progress. Research rules v33 and compaction version 14
+logger metrics and joint-search progress. Research rules v34 and compaction version 14
 invalidate prior replay results. This release preserves the existing application logs and
 review batches. It preserves the account ledger and raw market data. Accepted promotions apply
 only while flat, survive restart, and roll back on live P&L/drawdown or logger
@@ -298,6 +298,45 @@ rolled back after 30 trades if logger evidence remains insufficient.
 Inspect `research/shadow/summary.json` and the corresponding `parallel_research`
 sections of both reports. All the following comparisons are diagnostic only.
 
+- `main_research.opening_comparison` ranks prior-sighting names with a 09:20 ET
+  bar available at 09:25. The movement score combines range and volume intensity.
+  The movement probability estimates a 30% touch in either direction, including a
+  touch after a stop. It requires 20 earlier dates and five symbols in the same
+  band. Estimates refresh in ten-date blocks. The target-before-stop outcome is
+  separate and ambiguous same-bar hits count as stops. Compare the first pick
+  separately from how often any of the first three reached the target. Missing
+  paths never promote a lower-ranked name. A blank rate means insufficient data.
+- `locked_validation` keeps the initial exploratory history, a fixed primary
+  comparison of joint rank one for `competition` and `expanded`, and consecutive
+  20-session calendars in `research/shadow/locked/`. Each period begins after the
+  original plan date or the preceding window. After the close plus 20 minutes,
+  completed replays can seal a paper roster including gaps. Archived ranks wait
+  for a drained tracking sweep. Missing dates stay in the block. Check
+  `waiting_on_archive`, `missing_archive`, `recorder_gaps` and `changed_sessions`.
+  Results appear once the whole block is sealed. Revisions cannot overwrite
+  sealed snapshots. Preserve this directory across releases. Existing archive
+  tracking ends after 180 calendar days. Later archived comparisons may remain
+  pending even as new paper rosters accumulate.
+- `opportunity_attribution` separates missing observations, range filters, rank,
+  confirmation, submission and recorded paper exits. The first three paper
+  contenders per side are recorded before final checks. One submitted order alone
+  never establishes a fill. Matched timing and exits describe differences between
+  one-share paths and the actual campaign. They cannot establish missed profits.
+- `paper_paths` summarizes the new append-only `data/paper_paths/YYYY-MM-DD.jsonl`
+  files. `execution_paths` reports the same measurements on execution replays.
+  Best and worst gross percentage moves use the long bid or short ask from the
+  average entry known at that time through the first exit. Compare full-size
+  quotes with total samples. Incomplete paths and gaps above 30 seconds are
+  excluded from medians. Shadow paths track later touches after a stop separately.
+- `alternative_coverage` checks new quotes already received at ranking,
+  validation and submission for up to two alternatives per direction. Opening
+  rechecks without an intraday ranking step are counted separately. The
+  `execution` table shows median adverse entry movement, final spread in basis
+  points and visible entry dollars, with one median per session. Inspect
+  `data/shadow/comparisons/` and `data/shadow/health/`. A failed writer can retry
+  after 2, 10 and 30 seconds. Storage and permission failures stop that session.
+  Interrupted sessions stay excluded from matched outcomes and from the optional
+  quote merge into execution history. Primary recordings and all logs are retained.
 - `main_research.point_in_time` restricts each ranking to names seen before that
   day. `matched_volume` compares complete windows ending at 09:25 ET across at
   least three prior sessions. `missed_runners` separates stop-first rallies from
@@ -307,6 +346,14 @@ sections of both reports. All the following comparisons are diagnostic only.
   `short_interest` maps each symbol to a record with `symbol`, `source`, `asof`,
   `available_at`, `shares_short` and `float_shares`. No short-interest feed is
   included. A shortability flag never supplies short interest.
+  Alternatively, supply dated observations in `data/fundamentals/YYYY-MM-DD.jsonl`
+  for the session being studied. Each line needs `symbol`, `source`, zoned ISO
+  times `asof`, `available_at`, `received_at`, and a positive integer `float_shares`
+  or nonnegative integer `shares_short`. An optional `expires_at` may shorten the
+  31-day limit. Conflicting, future or stale evidence is withheld. These checks
+  validate timing and consistency. Source accuracy still depends on the provider.
+  News categories describe recent ticker-associated headlines. They do not
+  establish the materiality or direction of the underlying event.
 - `short_evidence` distinguishes dated instrument flags, explicit denials and
   priced paper fills. Only independent, dated evidence in the execution recording
   can qualify a short for promotion. A positive instrument flag alone cannot.
@@ -1711,8 +1758,8 @@ rotations to the release backup's `logs/` directory
 while the service is stopped; `research/worker.log` is archived too. The epoch
 comparison is read from the new release's source before the service is stopped. Use
 `TRADEBOT_ARCHIVE_LOGS=1` to force a fresh operational log set or `=0` to retain
-the current files. This release changes the epoch to `dual-session-v3` and
-archives both Webull SDK log families as well. The bot exits any open
+the current files. This release keeps `dual-session-v3` and all existing logs.
+Explicit archiving also covers both Webull SDK log families. The bot exits any open
 position at market in the closing minute, but a position can still be open after an outage,
 so check the sandbox for positions before
 any deploy; the updater refuses while its ledger shows one. The system journal, raw research data and order/fill records are never

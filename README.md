@@ -259,6 +259,16 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
   independent $100,000 budgets and report capital deployed, residual cash and net
   returns by time window, separating observations after entry. No simulated candidate
   counts as a paper trade or authorizes a new signal.
+- **Opening comparisons and paper outcomes.** Both reports compare the incumbent
+  research ranking with a direction-neutral movement score, a sparse-history setup,
+  and separate short exhaustion and support-break signals. The first three distinct
+  names are tracked per ranking. Only the leader represents a hypothetical pick.
+  The bot records which names reached each paper decision, whether alternate books
+  arrived in time, and the best and worst sampled prices while a position was held.
+  Interrupted sessions stay visible. Fixed 20-session validation windows preserve
+  original inputs and display revisions separately. See the
+  [field guide](DEPLOY.md#parallel-paper-research) for definitions and limits.
+  The order policy and all four review histories stay unchanged.
 - **Collection and retained history.** The recorder stores confirmation components and their
   observed thresholds for a bounded three-read main cohort before selection (the live check
   reuses those same-poll reports), plus a daily isolated review-state seed. After position management,

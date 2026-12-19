@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from .catalysts import recorded_tags
 from .paper import OrderSide, OrderStatus, PaperOrder, Quote
 from .schedule import REDUCED_WINDOW, get_trading_session
 from .screen import MarketSnapshot
@@ -240,6 +241,8 @@ class SessionRecorder:
                   "news_score", "news_article_count", "pattern_score", "pattern_name", "orderflow_score",
                   "market_score", "market_article_count", "market_tape", "threshold", "base_threshold", "signal_profile")
         observed = {name: getattr(report, name) for name in fields if hasattr(report, name)}
+        if tags := recorded_tags(getattr(report, "catalysts", ()), symbol, when):
+            observed["catalysts"] = tags
         observed["asof"] = when.isoformat()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         with self._path_for(when).open("a", encoding="utf-8") as handle:

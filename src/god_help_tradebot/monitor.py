@@ -208,6 +208,11 @@ class MonitorLoop:
         self.error_backoff_seconds = error_backoff_seconds
         self.allow_shorts = self.config.allow_shorts if allow_shorts is None else allow_shorts
         self.recorder = recorder
+        from .excursions import CampaignPaths
+        self.campaign_paths = CampaignPaths() if self.config.timed_trailing_mode else None
+        self._contenders = {}
+        self._prepared_contenders = {}
+        self._contest_tier = "main"
         self.performance_store = performance_store
         # Day-by-day archive of final Top Gainer/Loser lists for the top-mover reviews.
         self.mover_archive = mover_archive
@@ -612,6 +617,13 @@ class MonitorLoop:
         if self.performance_store is not None:
             completed, reviews = self.performance_store.finalize(positions, self._now(), self._base_config, self._base_confirmation_score)
             for trade in completed:
+                if self.campaign_paths is not None:
+                    try:
+                        data = (getattr(self.recorder, "data_dir", None)
+                                if isinstance(self.broker, WebullSandboxBroker) else None)
+                        self.campaign_paths.finish(trade, data)
+                    except Exception as error:
+                        logging.getLogger("god_help_tradebot").warning("[recording_gap] path: %s", type(error).__name__)
                 detail = f"P&L ${trade['realized_pnl_usd']} [{trade['outcome']}]"
                 if trade.get("diagnostic"):
                     detail += f" diagnostic={trade['diagnostic']}"
@@ -2477,6 +2489,7 @@ class MonitorLoop:
                     summary.events.append(LoopEvent("opening_pick", symbol, "rechecking confirmed pre-open pick at CORE open"))
                     before = len(summary.entries)
                     with self._record_selection():
+                        self._contenders = {k: dict(v) for k, v in self._prepared_contenders.items()}
                         self._enter((pick, False), summary)
                     if len(summary.entries) != before or not self._market_open():
                         return
@@ -2547,6 +2560,7 @@ class MonitorLoop:
                         if not self._scan_started_preopen or chosen[1]:
                             return
                         self._opening_pick = (min(now, self._snapshot_time()), chosen[0], snapshots)
+                        self._prepared_contenders = self._contenders
                     self._arm_prepop(chosen, today, summary)
                     return
                 blocked, entries, events = len(self._entry_blocked), len(summary.entries), len(summary.events)
@@ -2646,6 +2660,8 @@ class MonitorLoop:
             self._decision_books = {}
             self._decision_stages = []
             self._entry_choice = None
+            self._contenders = {}
+            self._contest_tier = "allocation" if allocation else "main"
             self._decision_checks = {}
             self._decision_time = None
             self._rejected_sizes = {}
@@ -2658,17 +2674,54 @@ class MonitorLoop:
             books, self._decision_books = self._decision_books, None
             if books is not None and self.recorder is not None and (not allocation or books or self._decision_checks):
                 try:
-                    self.recorder.record_selection(self._decision_time or self._now(), list(books.values()),
-                                                   self._decision_checks, self._rejected_sizes, allocation=allocation,
+                    when = self._decision_time or self._now()
+                    payload = {"version": 1, "stages": self._decision_stages, "entry": self._entry_choice,
+                               "tier": self._contest_tier, "contenders": list(self._contenders.values())}
+                    self.recorder.record_selection(when, list(books.values()), self._decision_checks,
+                                                   self._rejected_sizes, allocation=allocation,
                                                    submitted=self._decision_entry, borrow_denied=self._borrow_denied,
-                                                   decision_trace={"version": 1, "stages": self._decision_stages,
-                                                                   "entry": self._entry_choice})
+                                                   decision_trace=payload)
+                    shadow = getattr(self.recorder, "shadow", None)
+                    if not allocation and hasattr(shadow, "decision"):
+                        try:
+                            shadow.decision(when, payload)
+                        except Exception as error:
+                            logging.getLogger("god_help_tradebot").warning(
+                                "[shadow_gap] decision coverage: %s", type(error).__name__)
                 except (OSError, TypeError, ValueError) as error:
                     logging.getLogger("god_help_tradebot").warning(
                         "[recording_gap] selection inputs: %s", type(error).__name__)
 
+    def _comparison_roster(self, ranked, tier):
+        """Keep the first three distinct names per side in pre-check order. No extra broker requests."""
+        if self._decision_books is None:
+            return
+        self._contest_tier = tier
+        counts = {"long": 0, "short": 0}
+        for rank, (symbol, profile, side) in enumerate(ranked, 1):
+            if (symbol, profile) in self._contenders or counts[side] >= 3:
+                continue
+            if any(r["symbol"] == symbol and r["side"] == side for r in self._contenders.values()):
+                continue
+            counts[side] += 1
+            self._contenders[symbol, profile] = dict(symbol=symbol, profile=profile, side=side, rank=rank,
+                                                     side_rank=counts[side], status="not_examined")
+            if min(counts.values()) >= 3:
+                break
+
+    def _note_candidate(self, key, status):
+        if self._decision_books is not None and key in self._contenders:
+            self._contenders[key]["status"] = status
+
     def _record_quotes(self, quotes: list[Quote]) -> None:
         """Persist live quotes for held positions (best effort)."""
+        if self.campaign_paths is not None and self.campaign_paths.current:
+            try:
+                received = self._now()
+                for quote in quotes:
+                    self.campaign_paths.observe(received, quote)
+            except Exception as error:
+                logging.getLogger("god_help_tradebot").warning("[recording_gap] path mark: %s", type(error).__name__)
         shadow = getattr(self.recorder, "shadow", None)
         if shadow is not None and hasattr(shadow, "books"):
             try:
@@ -2807,6 +2860,8 @@ class MonitorLoop:
         work = sorted((key for key in ranked if not carried.get(key)), key=lambda key: (
             key not in carried, (key[0], self._profile_side(key[1])) not in self._confirmed_last_poll,
         ))
+        self._comparison_roster(((symbol, profile, "short" if self._profile_side(profile) == "bearish" else "long")
+                                 for symbol, profile in work), "main")
         if (self.config.timed_trailing_mode and self.config.research_enabled and self.recorder is not None
                 and isinstance(self.broker, WebullSandboxBroker)):
             self._prime_research_confirmations(self._research_cohort(work))
@@ -2829,24 +2884,31 @@ class MonitorLoop:
             if self.config.account_price_priority or self.config.full_account_allocation:
                 direction = "short" if profiled.profile in ("fade", "loser") else "long"
                 if not self._spread_ok_at_entry(symbol, summary, cohort_quote=self._cohort_quotes.get(symbol)):
+                    self._note_candidate(key, "book_rejected")
                     if self.config.daily_peak_mode and summary.events and summary.events[-1].kind == "quote_rejected":
                         unpriced.add(symbol)
                         examined.discard(key)
                     continue
                 if not self._direction_still_valid(profiled, summary):
+                    self._note_candidate(key, "direction_reversed")
                     continue
                 if not self._entry_gates_pass(symbol, direction, summary):
+                    self._note_candidate(key, "trend_rejected")
                     continue
                 if self._entry_quote is not None:
                     if self._entry_quote.ask > budget:
+                        self._note_candidate(key, "unaffordable")
                         continue
             direction = self._profile_side(profile)
             if self._passes_confirmation(
                 symbol, summary, direction=direction, fast=profile == "prepop", tape=True,
             ):
                 self._main_review.clear()
+                self._note_candidate(key, "selected")
                 return profiled, False
+            self._note_candidate(key, "confirmation_rejected")
             if (symbol, direction) in self._confirmed_this_poll:
+                self._note_candidate(key, "confirmation_pending")
                 pending.add(key)
                 examined.remove(key)
 
@@ -2916,6 +2978,7 @@ class MonitorLoop:
         if not picks:
             return None
         start = self._fallback_quote_offset % len(picks)
+        self._comparison_roster(((p.symbol, p.profile, p.side) for p in picks[start:]), "fallback")
         viable = []
         checked = 0
         for pick in picks[start:start + FALLBACK_EXAMINE_LIMIT]:
@@ -2924,14 +2987,19 @@ class MonitorLoop:
             if isinstance(self.broker, WebullSandboxBroker) and not self.broker.depth_available(reserve=self._scan_reserve()):
                 break
             checked += 1
+            key = pick.symbol, pick.profile
             if not self._spread_ok_at_entry(pick.symbol, summary, max_spread=self._entry_spread_cap(True)):
+                self._note_candidate(key, "book_rejected")
                 continue
             book = self._entry_quote
             if book is None or self._selection_budget is not None and book.ask > self._selection_budget:
+                self._note_candidate(key, "book_rejected" if book is None else "unaffordable")
                 continue
             if not pick.still_valid(book):
+                self._note_candidate(key, "direction_reversed")
                 summary.events.append(LoopEvent("direction_reversed", pick.symbol, f"{pick.strategy} no longer valid"))
                 continue
+            self._note_candidate(key, "viable")
             viable.append((pick.execution_score(book, budget=self._selection_budget), pick))
             if len(viable) >= 3:
                 break
@@ -2940,6 +3008,7 @@ class MonitorLoop:
             return None
         score, winner = max(viable, key=lambda row: (row[1].strategy != "participation", row[0]))
         self._selected_fallback = winner
+        self._note_candidate((winner.symbol, winner.profile), "selected")
         profile = winner.profile
         summary.events.append(LoopEvent("fallback_entry_candidate", winner.symbol,
                                         f"{phase(self._now())} {profile} score={score:.4f} books={len(viable)}"))
@@ -3415,7 +3484,17 @@ class MonitorLoop:
                 role = "ENTRY" if order.order_id in self._entry_order_ids else "EXIT" if order.order_id in self._exit_order_ids else None
                 if role is not None:
                     prior = self.performance_store.data["fills"].get(self.performance_store.key(order), {}).get("quantity", 0)
-                    self.performance_store.record_fill(order, role, self._now())
+                    received = self._now()
+                    self.performance_store.record_fill(order, role, received)
+                    if self.campaign_paths is not None:
+                        checkpoint = self.performance_store.data["fills"].get(self.performance_store.key(order), {})
+                        opened = self.performance_store.data["active"].get(order.symbol)
+                        if opened and checkpoint.get("quantity", 0) > prior:
+                            try:
+                                self.campaign_paths.fill(opened, received, entering=role == "ENTRY")
+                            except Exception as error:
+                                logging.getLogger("god_help_tradebot").warning(
+                                    "[recording_gap] fill path: %s", type(error).__name__)
                     filled = getattr(order, "filled_quantity", 0) or (order.quantity if order.status is OrderStatus.FILLED else 0)
                     if role == "ENTRY" and filled > prior and order.fill_price is not None:
                         self._on_entry_filled(order, summary)

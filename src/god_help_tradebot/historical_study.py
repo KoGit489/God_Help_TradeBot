@@ -15,7 +15,7 @@ from time import monotonic
 from typing import Callable
 
 from .historical_inputs import valid_symbol
-from .history_backfill import roster_hash
+from .history_backfill import roster_hash, tracked_through
 from .reach_study import SIDES, STUDY_VERSION, audit_both, merge_reports
 from .research import read_json, write_json
 from .schedule import EASTERN
@@ -27,7 +27,8 @@ def collection(root: Path) -> dict:
     followup = read_json(root / "tracking" / "backfill.json", {})
     return {**{k: state.get(k) for k in ("status", "started", "updated", "symbols", "roster_hash", "sides", "bars", "pages", "empty",
                                          "days", "windows", "attempts", "bytes")},
-            "followup": {k: followup.get(k) for k in ("status", "updated", "through", "bars", "days", "pages", "bytes")},
+            "followup": {**{k: followup.get(k) for k in ("status", "updated", "through", "bars", "days", "pages", "bytes")},
+                         "remaining": len(followup.get("jobs", [])), "tracked_through": tracked_through(followup)},
             "remaining": len(state.get("jobs", [])), "with_data": len(state.get("counts", {})),
             "symbols_with_failures": len(state.get("failures", {})), "promotion_eligible": False}
 
@@ -44,6 +45,8 @@ def _stamp(roots: tuple[Path, ...], name: str, seen: str | None) -> str:
 
 def _intact(directory: Path, expected: dict, seen: dict) -> bool:
     """Do not silently publish a smaller sample if a directory or page disappears."""
+    if expected.get("remaining") or expected.get("through") != expected.get("tracked_through"):
+        return False
     pages = size = 0
     for path in directory.glob("*-M5/*.json.gz"):
         if path.parent.name[:-3] not in seen or path.parent.is_symlink() or path.is_symlink():
@@ -124,7 +127,7 @@ def refresh(root: Path, *, seconds: float = 45, clock: Callable = monotonic) -> 
         added = merge_reports(parts([n for n in names if n in seen and n not in old]))
         freeze = datetime.fromisoformat(start["started"]).astimezone(EASTERN).date().isoformat()
         later = merge_reports(parts([n for n in names if n in seen]), after=freeze,
-                              through=start["followup"]["through"] or freeze)
+                              through=start["followup"]["tracked_through"] or freeze)
         if (collection(root) == start
                 and all(_stamp(roots, n, seen.get(n)) == stamps[n][0] for n in names)):
             fingerprint = sha256("".join(stamps[n][0] for n in names).encode()).hexdigest()

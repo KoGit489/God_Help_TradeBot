@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 import time as wall_time
 import xml.etree.ElementTree as ElementTree
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from math import isfinite
@@ -23,6 +23,8 @@ from typing import Any
 
 import requests
 import re
+
+from .catalysts import Catalyst, classify
 
 NEWS_ENDPOINT = "https://www.alphavantage.co/query"
 NEWS_FUNCTION = "NEWS_SENTIMENT"
@@ -116,7 +118,8 @@ def _news_from_headlines(symbol: str, headlines: list[tuple[datetime, str]]) -> 
     coverage_component = min(len(scores) / 10.0, 1.0)
     score = round(0.5 + (average / 2.0) * (0.7 + 0.3 * coverage_component), 4)
     return NewsReport(symbol, min(max(score, 0.0), 1.0), len(scores), round(average, 4),
-                      labels.count("bullish"), labels.count("bearish"), labels.count("neutral"), source="yahoo_rss")
+                      labels.count("bullish"), labels.count("bearish"), labels.count("neutral"), source="yahoo_rss",
+                      catalysts=classify(symbol, "yahoo_rss", headlines))
 
 
 def alpha_vantage_unavailable(payload: Any) -> bool:
@@ -135,6 +138,7 @@ class NewsReport:
     bearish: int
     neutral: int
     source: str = "alphavantage"
+    catalysts: tuple[Catalyst, ...] = field(default=(), repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -344,6 +348,7 @@ def fetch_news_sentiment(
         return _fallback()
 
     scores: list[float] = []
+    headlines: list[tuple[datetime, str]] = []
     bullish = bearish = neutral = 0
     for item in feed:
         if not isinstance(item, dict):
@@ -354,7 +359,8 @@ def fetch_news_sentiment(
             continue
         if not earliest <= published <= requested_at:
             continue
-        for entry in item.get("ticker_sentiment", []) or []:
+        entries = item.get("ticker_sentiment", []) or []
+        for entry in entries:
             if not isinstance(entry, dict):
                 continue
             if str(entry.get("ticker", "")).upper() != symbol:
@@ -363,6 +369,10 @@ def fetch_news_sentiment(
             if score is None or not isfinite(score) or not -1 <= score <= 1:
                 continue
             scores.append(score)
+            # Multi-company roundups cannot reliably attribute an event to
+            # each issuer. They still contribute their normal sentiment.
+            if isinstance(item.get("title"), str) and len(entries) == 1:
+                headlines.append((published, item["title"]))
             label = _label(score)
             if label == "bullish":
                 bullish += 1
@@ -389,6 +399,7 @@ def fetch_news_sentiment(
         bullish=bullish,
         bearish=bearish,
         neutral=neutral,
+        catalysts=classify(symbol, "alphavantage", headlines),
     )
     _NEWS_CACHE[cache_key] = (now, report)
     return report

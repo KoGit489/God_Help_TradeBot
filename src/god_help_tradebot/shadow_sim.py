@@ -14,6 +14,7 @@ from .backtest import ExecutionStress
 from .borrow_evidence import availability
 from .config import BotConfig, regular_session_strategy
 from .execution_evidence import fresh, observed_borrow, observed_quote, source_time
+from .excursions import Excursions
 from .exits import FALLBACK_STOP, FALLBACK_TARGET, MAX_QUOTE_AGE_SECONDS
 from .monitor import MonitorLoop
 from .paper import WEBULL_DEPTH_BASIS
@@ -60,6 +61,7 @@ class Path:
                         max_book_gap_seconds=0.0)
         self.entry = self.last_book = self.last_arrival = self.last_trade = None
         self.locate = self.triggered = self.amended = None
+        self.held = self.post_stop = None
         self.instrument = candidate.get("short_evidence") if self.short else None
         if self.short:
             self.row["instrument_status"] = availability(self.instrument, candidate["symbol"], self.start)
@@ -82,7 +84,8 @@ class Path:
 
     def observe(self, event: dict) -> None:
         r = self.row
-        if "exit" in r or event.get("symbol") != r["symbol"]:
+        if event.get("symbol") != r["symbol"] or ("exit" in r and (
+                not self.post_stop or event.get("type") != "quote")):
             return
         now = source_time(event.get("time"))
         stamp = source_time(event.get("asof", event.get("time")))
@@ -125,8 +128,12 @@ class Path:
         q = observed_quote(raw, now)
         if q is None:
             return
-        r["books"] += 1
         self.last_book = stamp
+        if self.post_stop is not None:
+            if now < self.session.exit_time:
+                self.post_stop.mark(now, q, self.entry)
+            return
+        r["books"] += 1
         if self.entry is None:
             if self._entry_over(now):
                 return
@@ -146,6 +153,7 @@ class Path:
                 r["borrow"] = "confirmed" if locate else "denied" if locate is False else "unknown"
             self.entry = (q.bid if self.short else q.ask) * (1 + self.sign * SLIP)
             self.entered = self.previous = now
+            self.held = Excursions(now, self.short)
             if self.policy != "close_only":
                 target = FALLBACK_TARGET if self.policy else Decimal(str(CONFIG.target_pct))
                 stop = FALLBACK_STOP if self.policy else Decimal(str(CONFIG.stop_pct))
@@ -155,6 +163,7 @@ class Path:
             r.update(entry=str(self.entry), entry_time=now.isoformat(),
                      entry_wait_seconds=(now-self.start).total_seconds())
             return
+        self.held.mark(now, q, self.entry)
         if stamp <= (self.amended or self.entered) or self.triggered and stamp < self.triggered:
             return
         r["max_book_gap_seconds"] = max(r["max_book_gap_seconds"], (now-self.previous).total_seconds())
@@ -179,12 +188,22 @@ class Path:
             if self.policy in ("trailing", "breakeven"):
                 self._tighten(now, exit_side, crossed)
             return
+        if reason == "stop" and now < self.session.exit_time:
+            self.post_stop = Excursions(now, self.short)
         net = self.sign * (crossed - self.entry) - 2 * FEE
         r.update(exit=reason, exit_price=str(crossed), exit_time=now.isoformat(),
                  net_per_share=float(net), stop_pending=False)
 
     def result(self, asof: datetime) -> dict:
         r = dict(self.row)
+        if self.held is not None:
+            r["excursions"] = self.held.result(source_time(r.get("exit_time")) or min(asof, self.session.market_close))
+        if self.post_stop is not None:
+            observed = self.post_stop.result(min(asof, self.session.exit_time))
+            observed["later_target_touch"] = bool(self.post_stop.count and self.sign * (
+                self.entry * (1 + self.sign * self.post_stop.best / 100) - self.target) >= 0)
+            observed["session_complete"] = asof >= self.session.exit_time and observed["max_gap_seconds"] <= 30
+            r["post_stop"] = observed
         done = asof >= self.session.market_close
         if "exit" in r:
             r["status"] = "closed"
