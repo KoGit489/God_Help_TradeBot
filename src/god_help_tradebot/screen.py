@@ -118,6 +118,48 @@ class ProfiledCandidate:
     profile: str
 
 
+def opening_objectives(item: ProfiledCandidate, config: BotConfig) -> tuple[float, float]:
+    """Fixed, pre-entry ranking proxies for reaching the bracket and retaining a gain.
+
+    The profile already contributes direction and participation. Discount a
+    volatile but costly signal and require both current and earlier range for
+    a movement bonus. A missing input cannot earn that bonus. No path labels,
+    final ranks, forecast probabilities or execution authority enter here.
+    """
+    snap = item.candidate.snapshot
+    sign = -1 if item.profile in ("fade", "loser") else 1
+    target = config.target_pct * 100
+    stop = config.stop_pct * 100
+    spread = snap.spread_percent if snap.live_quote_available else None
+    # Model the round trip as two half spreads plus the same commission
+    # and slippage assumptions as the reference replay.
+    friction = 1 / snap.price + 0.04
+    if spread is not None and isfinite(spread):
+        friction += spread
+    safety = stop / (stop + friction)
+    if not snap.live_quote_available:
+        safety *= .5
+    room = 0.0
+    if reach_ready(snap):
+        excess = min(snap.premarket_range - REACH_MIN_PREMARKET_RANGE,
+                     snap.prior_session_range - REACH_MIN_PRIOR_RANGE)
+        room = excess / (target + excess)
+    strength = snap.market_relative_strength
+    relative = 0.5
+    if strength is not None and isfinite(strength):
+        relative += .5 * sign * strength / (stop + abs(strength))
+    drift = snap.from_open_percent
+    continuation = .5
+    if drift is not None and isfinite(drift):
+        continuation += .5 * sign * drift / (stop + abs(drift))
+    # Use bounded inputs. Estimate retention from directional follow-through
+    # and round-trip cost. Both directions use the same target and risk scale.
+    retention = safety * (relative + continuation) / 2
+    setup = max(0.0, min(1.0, item.candidate.score))
+    primary = setup * (1 + room) / 2 * safety * (1 + relative) / 2
+    return round(primary, 8), round(retention, 8)
+
+
 def rank_opening_profiles(
     snapshots: list[MarketSnapshot], config: BotConfig, *,
     allow_shorts: bool | None = None, require_reach: bool = True,
@@ -136,6 +178,13 @@ def rank_opening_profiles(
     priority = {name: i for i, (name, _) in enumerate(screens)}
     ranked = [ProfiledCandidate(candidate, name) for name, screen in screens
               for candidate in screen(snapshots, config) if isfinite(candidate.score)]
+    if config.timed_trailing_mode:
+        from .target_objective import priority as target_priority
+        scored = [(item, *opening_objectives(item, config)) for item in ranked]
+        scored.sort(key=lambda row: (-target_priority(row[1], row[2]), -row[1], -row[0].candidate.score,
+                                     priority[row[0].profile], row[0].candidate.snapshot.symbol))
+        return [ProfiledCandidate(RankedCandidate(item.candidate.snapshot, target_priority(primary, retention)), item.profile)
+                for item, primary, retention in scored]
     return sorted(ranked, key=lambda item: (-item.candidate.score, priority[item.profile], item.candidate.snapshot.symbol))
 
 

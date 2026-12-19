@@ -3,7 +3,8 @@
 from datetime import timedelta
 from decimal import Decimal
 
-from .execution_evidence import fresh, observed_quote, source_time
+from .borrow_evidence import availability
+from .execution_evidence import fresh, observed_borrow, observed_quote, source_time
 from .exits import FALLBACK_STOP, FALLBACK_TARGET, MAX_QUOTE_AGE_SECONDS
 from .monitor import MonitorLoop
 from .paper import WEBULL_DEPTH_BASIS
@@ -33,6 +34,7 @@ class BudgetPath:
         self.last_book = self.last_receipt = self.previous = self.last_trade = None
         self.reason = self.triggered = None
         self.gap = self.adding_done = False
+        self.latest_locate = None
 
     def _entry(self, q, now):
         # The one-share path decides whether there was an admissible first book.
@@ -40,6 +42,17 @@ class BudgetPath:
                 CONFIG.accepts_price(float(x)) for x in (q.last, q.ask, q.bid)):
             return
         short = self.sample.short
+        if self.sample.anchor_lost(q):
+            self.adding_done = True
+            return
+        if self.entries and short:
+            # A dated profile or locate is not a permanent authorization.
+            # Never add on a stale observation or after an explicit denial.
+            locate = self.latest_locate or self.sample.locate
+            if ((locate and observed_borrow(locate, now) is not True) or
+                    (not locate and availability(self.sample.instrument, q.symbol, now) != "easy_to_borrow")):
+                self.adding_done = True
+                return
         price = (q.bid if short else q.ask) * (1 + self.sign * SLIP)
         remaining = BUDGET - self.spent
         funded = allocation_quantity(remaining, max(q.ask, price), remaining)
@@ -57,7 +70,7 @@ class BudgetPath:
         self.spent += size * price
         self.last_change = now
         if self.sample.policy != "close_only":
-            target = MonitorLoop._leg_price(price * (1 + self.sign * FALLBACK_TARGET), up=not short)
+            target = MonitorLoop._leg_price(price * (1 + self.sign * self.sample.target_fraction), up=not short)
             stop = MonitorLoop._leg_price(price * (1 - self.sign * FALLBACK_STOP), up=not short)
             # Only the first reachable leg matters. Earlier fills retain their own brackets.
             if self.target is None or self.sign * (target - self.target) < 0:
@@ -77,7 +90,7 @@ class BudgetPath:
             return "stop"
         if self.sign * (crossed - self.target) >= 0:
             return "target"
-        if self.sample.policy == "bracket":
+        if self.sample.policy in ("bracket", "legacy_bracket"):
             return None
         basis = self.spent / self.entries
         gain = self.sign * (crossed - basis)
@@ -92,10 +105,18 @@ class BudgetPath:
                 self.stop, self.last_change = stop, now
         return None
 
-    def observe(self, event):
+    def observe(self, event, *, _book=None):
         if not self.sample.entry or self.entries and self.exits == self.entries:
             return
         now, stamp = event["time"], source_time(event.get("asof"))
+        if event["type"] == "borrow":
+            if (self.sample.short and self.sample.entered <= now < self.sample.session.exit_time
+                    and (not self.last_receipt or now >= self.last_receipt)
+                    and observed_borrow(event, now) is not None):
+                self.latest_locate = event
+                if event["shortable"] is False:
+                    self.adding_done = True
+            return
         if (not fresh(stamp, now, MAX_QUOTE_AGE_SECONDS)
                 or not self.sample.start <= stamp <= now < self.sample.session.market_close
                 or self.last_receipt and now < self.last_receipt
@@ -115,7 +136,7 @@ class BudgetPath:
             return
         if event["type"] != "quote" or self.last_book and stamp <= self.last_book:
             return
-        q = observed_quote(event, now)
+        q = _book if _book is not None else observed_quote(event, now)
         if not q:
             return
         self.last_book = stamp
@@ -149,7 +170,9 @@ class BudgetPath:
                    allocated_fraction=float(self.spent / BUDGET), path_gap=self.gap,
                    status="unresolved" if self.entries else "no_entry_book")
         if self.entries and self.entries == self.exits:
-            net = self.sign * (self.returned - self.spent) - 2 * FEE * self.entries
+            gross = self.sign * (self.returned - self.spent)
+            net = gross - 2 * FEE * self.entries
             row.update(status="closed", net_usd=float(net), net_per_dollar=float(net / BUDGET),
+                       realized_target=gross >= self.spent * self.sample.target_fraction,
                        net_per_deployed_dollar=float(net / self.spent))
         return row

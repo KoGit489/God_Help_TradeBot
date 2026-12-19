@@ -26,7 +26,8 @@ CONFIG = regular_session_strategy(BotConfig())
 STRESS = ExecutionStress()
 SLIP = Decimal(str(STRESS.slippage_bps)) / 10000
 FEE = Decimal(str(STRESS.fee_per_share))
-FALLBACK_EXITS = ("bracket", "breakeven", "trailing", "stalled", "close_only")
+FALLBACK_EXITS = ("bracket", "legacy_bracket", "breakeven", "trailing", "stalled", "close_only")
+LEGACY_FALLBACK_TARGET = Decimal("0.03")  # Fixed paired control on the same new signal.
 
 
 def _number(value):
@@ -46,6 +47,13 @@ class Path:
         if fallback_exit is not None and fallback_exit not in FALLBACK_EXITS:
             raise ValueError("unknown fallback comparison")
         self.policy = fallback_exit
+        self.target_fraction = (LEGACY_FALLBACK_TARGET if self.policy == "legacy_bracket" else
+                                FALLBACK_TARGET if self.policy else Decimal(str(CONFIG.target_pct)))
+        self.anchor = None
+        if self.policy and candidate.get("anchor") is not None:
+            self.anchor = _number(candidate["anchor"])
+            if not self.anchor:
+                raise ValueError("invalid fallback price anchor")
         if not self.session or not self.session.market_open <= self.start < self.session.exit_time:
             raise ValueError("invalid candidate time")
         self.deadline = self.session.exit_time if self.policy else self.session.market_open + OPENING_WINDOW
@@ -69,6 +77,9 @@ class Path:
     def _entry_over(self, now):
         return now >= self.deadline or self.policy and not fresh(self.start, now, MAX_QUOTE_AGE_SECONDS)
 
+    def anchor_lost(self, q):
+        return self.anchor is not None and (q.bid > self.anchor if self.short else q.ask < self.anchor)
+
     def _tighten(self, now, exit_side, crossed):
         """Research-only changes apply to subsequent observations, never the triggering book."""
         if self.sign * (crossed - self.entry) < self.entry * FALLBACK_TARGET / 2:
@@ -82,9 +93,9 @@ class Path:
             self.stop, self.amended = stop, now
             self.row.update(amended_stop=str(stop), amended_at=now.isoformat())
 
-    def observe(self, event: dict) -> None:
+    def observe(self, event: dict, *, _book=None) -> None:
         r = self.row
-        if event.get("symbol") != r["symbol"] or ("exit" in r and (
+        if event.get("symbol") != r["symbol"] or r.get("anchor_lost") or ("exit" in r and (
                 not self.post_stop or event.get("type") != "quote")):
             return
         now = source_time(event.get("time"))
@@ -119,13 +130,15 @@ class Path:
             return
         if event["type"] != "quote" or self.last_book and stamp <= self.last_book:
             return
-        raw = {**event, "asof": stamp}
-        if "last" not in raw:
-            bid, ask = _number(raw.get("bid")), _number(raw.get("ask"))
-            if not bid or not ask:
-                return
-            raw.update(last=(bid + ask)/2, reference_price_basis=WEBULL_DEPTH_BASIS)
-        q = observed_quote(raw, now)
+        q = _book
+        if q is None:
+            raw = {**event, "asof": stamp}
+            if "last" not in raw:
+                bid, ask = _number(raw.get("bid")), _number(raw.get("ask"))
+                if not bid or not ask:
+                    return
+                raw.update(last=(bid + ask)/2, reference_price_basis=WEBULL_DEPTH_BASIS)
+            q = observed_quote(raw, now)
         if q is None:
             return
         self.last_book = stamp
@@ -138,6 +151,9 @@ class Path:
             if self._entry_over(now):
                 return
             if not all(CONFIG.accepts_price(float(x)) for x in (q.bid, q.ask, q.last)):
+                return
+            if self.anchor_lost(q):
+                r["anchor_lost"] = True
                 return
             if self.short:
                 locate = observed_borrow(self.locate, now)
@@ -155,7 +171,7 @@ class Path:
             self.entered = self.previous = now
             self.held = Excursions(now, self.short)
             if self.policy != "close_only":
-                target = FALLBACK_TARGET if self.policy else Decimal(str(CONFIG.target_pct))
+                target = self.target_fraction
                 stop = FALLBACK_STOP if self.policy else Decimal(str(CONFIG.stop_pct))
                 self.target = MonitorLoop._leg_price(self.entry * (1 + self.sign * target), up=not self.short)
                 self.stop = MonitorLoop._leg_price(self.entry * (1 - self.sign * stop), up=not self.short)
@@ -209,6 +225,8 @@ class Path:
             r["status"] = "closed"
         elif self.entry:
             r["status"] = "unresolved" if done else "open"
+        elif r.get("anchor_lost"):
+            r["status"] = "anchor_lost"
         elif self._entry_over(asof):
             r["status"] = "no_entry_book"
         else:

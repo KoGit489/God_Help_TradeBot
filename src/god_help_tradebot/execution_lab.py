@@ -24,7 +24,9 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
     previous = read_json(root / "strategy-lab.json")
     fingerprint = fixed_fingerprint(config)
     if previous is not None and previous.get("fixed_fingerprint") != fingerprint:
-        label = "before-dual-session" if str(previous.get("strategy_epoch", "")).startswith("bracket") else "before-brackets"
+        epoch = str(previous.get("strategy_epoch", ""))
+        label = ("before-4pct-fallback" if epoch == "dual-session-v3" else
+                 "before-dual-session" if epoch.startswith("bracket") else "before-brackets")
         _archive_report(root, f"strategy-lab-{label}", previous)
     for filename in ("lab-findings.json", "strategy-lab-state.json"):
         old = read_json(root / filename)
@@ -48,7 +50,7 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
         "generated_at": moment.isoformat(), "status": "waiting_for_data", "days": days,
         "inventory": inventory, "published": {}, "starting_cash": starting_cash,
         "entry_policy": entry_policy(config),
-        "exit_policy": ("Broker-held brackets per filled chunk use +30%/-10% for main and +3%/-2% for fallback. "
+        "exit_policy": ("Broker-held brackets per filled chunk use +30%/-10% for main and +4%/-2% for fallback. "
                         "The first leg to execute triggers liquidation of the remaining shares. "
                         "Anything still open receives a closing-minute market exit"),
         "limits": [
@@ -97,6 +99,10 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
         if days:
             base = pipeline.replay_window(days, config, starting_cash=starting_cash)
             report["baseline"] = base
+            for tier, result in base.get("target_objectives", {}).items():
+                log("lab_execution", f"{tier} realized targets={result['realized_targets']}/{result['trades']} "
+                                     f"profitable closing misses={result['positive_closes']}/{result['misses']} "
+                                     f"net share of target across misses={result['net_target_fraction']}")
             from .decision_trace import reliable
             blockers = [key for key in BLOCKERS if base.get(key)]
             if not reliable(base, baseline=True):
@@ -130,7 +136,7 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
                           "passed" if fallback_passed(fallback) else "failed")
                 report["fallback_logger"] = {"status": status, **fallback}
                 log("lab_execution", f"fallback net wins={fallback['hits']}/{fallback['samples']} "
-                                     f"realized +3% gross={fallback['realized_targets']} "
+                                     f"realized +4% gross={fallback['realized_targets']} "
                                      f"net_pnl={fallback['net_pnl']:.2f} expectancy={fallback['expectancy']} "
                                      f"four-of-five and positive net={status}")
     except _BudgetExceeded:
@@ -142,7 +148,7 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
                                 ("status", "reason", "training_search", "progress", "significance", "shadow",
                                  "directional_evidence", "fallback_evidence")
                                 if key in research and research.get("fixed_fingerprint") == fingerprint}
-    summary = (f"{BRACKET_RULES} {report['status']} with main +30%/-10% and fallback +3%/-2% "
+    summary = (f"{BRACKET_RULES} {report['status']} with main +30%/-10% and fallback +4%/-2% "
                "broker brackets, closing-minute market exit and four performance loggers")
     write_json(root / "strategy-lab.json", report)
     write_json(root / "lab-findings.json", {

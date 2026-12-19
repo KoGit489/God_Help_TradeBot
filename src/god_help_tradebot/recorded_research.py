@@ -32,6 +32,7 @@ from typing import Any
 from .config import BotConfig
 from .decision_trace import reliable
 from .backtest import research_strategy
+from .target_objective import holds_up, summarize_tier, training_key
 from .logger_evidence import MAIN_SIDES, fallback_metrics, fallback_passed, main_by_side
 from .recorded_history import combine_days, paired_bootstrap, plan_window, window_fingerprint
 from .research import (BOUNDS, EXECUTION_RULES, POLICY, RECORDED_GATES, RECORDED_MINIMUMS, STRESS_SCENARIOS,
@@ -306,7 +307,7 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
             "eligible days have a fresh in-band book matching a candidate in the main or fallback window. "
             "The opening rejection extension permits retries only. Purchases must fit simulated buying power",
             "ranked full-market ordinals in older recordings are not band ranks; unknown ranks stay unknown",
-            "continuous replay keeps main +30%/-10% and fallback +3%/-2% brackets across polls. "
+            "continuous replay keeps main +30%/-10% and fallback +4%/-2% brackets across polls. "
             "The closing market exit can consume only the available fresh book depth",
             "missing regular-hours price paths, unresolved exits and overnight carries veto promotion",
             "joint signal blends and exit retry cadence are searched; price band, stops and closing exit are fixed",
@@ -412,6 +413,7 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
         members = [item["day"] for item in days]
         base = evaluate(pipeline, members, config)
         recorded["baseline_main_by_side"] = base.get("main_by_side")
+        recorded["baseline_objectives"] = base.get("target_objectives")
         recorded["baseline_fallback"] = base.get("logger_evidence", {}).get("metrics", {}).get("fallback")
         problems = [key for key in ("errors", "missing_signals", "open_exposure", "entry_quote_gaps", "exit_quote_gaps",
                                     "truncated_exit_replay", "borrow_gaps", "review_seed_gaps") if base.get(key)]
@@ -519,7 +521,7 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
                        f"({base_train['trades']} trades): none beat the baseline on every training gate; the next search needs "
                        f"{gates['search_every_days']} more verified days", None)
     _, parameters, training_result = max(candidates, key=lambda item: (
-        item[2].get("realized_target_rate", 0) if config.timed_trailing_mode else 0, item[0]))
+        training_key(item[2]) if config.timed_trailing_mode else item[0]))
     members = [*training, *(day for fold in plan["folds"] for day in fold), *plan["holdout"]]
     if config.timed_trailing_mode:
         members = [day for day in fingerprints if min(members) <= day <= max(members)]
@@ -655,6 +657,7 @@ def directional_evidence(parts: list[dict[str, Any]]) -> dict[str, Any]:
         unique_days &= len({row["day"] for row in combined}) == len(combined)
         report[arm] = main_by_side(combined)
         for side in MAIN_SIDES:
+            report[arm][side]["objective"] = summarize_tier([r for r in combined if r["direction"] == side], True)
             report[arm][side]["periods"] = sum(
                 any(row["main"] and row["direction"] == side for row in rows) for rows in periods)
     report["sufficient"] = unique_days and all(
@@ -662,6 +665,7 @@ def directional_evidence(parts: list[dict[str, Any]]) -> dict[str, Any]:
         for arm in ("baseline", "candidate") for group in report[arm].values())
     report["passed"] = report["sufficient"] and all(
         after["trades"] >= before["trades"] and after["net_pnl"] > 0 and after["realized_targets"] > 0
+        and holds_up(before["objective"], after["objective"])
         and after["target_rate"] >= before["target_rate"]
         and after["realized_target_rate"] >= before["realized_target_rate"]
         for side in MAIN_SIDES for before, after in [(report["baseline"][side], report["candidate"][side])])
@@ -677,9 +681,11 @@ def fallback_evidence(parts: list[dict[str, Any]]) -> dict[str, Any]:
         rows = [row for period in periods for row in period]
         days = [row["day"] for row in rows]
         metric = fallback_metrics(rows)
+        metric["objective"] = summarize_tier(rows, False)
         metric["periods"] = sum(any(not row["main"] for row in period) for period in periods)
         for side in MAIN_SIDES:
             group = metric["by_direction"].setdefault(side, {"samples": 0})
+            group["objective"] = summarize_tier([r for r in rows if r["direction"] == side], False)
             group["periods"] = sum(any(not r["main"] and r["direction"] == side for r in period)
                                    for period in periods)
             sufficient &= group["samples"] >= 5 and group["periods"] >= MIN_SIDE_PERIODS
@@ -697,10 +703,12 @@ def fallback_evidence(parts: list[dict[str, Any]]) -> dict[str, Any]:
                 or min(old["periods"], new["periods"]) < MIN_SIDE_PERIODS):
             report["side_checks"][side] = "insufficient"
             continue
-        passed = (new["rate"] >= 0.8 and new["expectancy"] > 0
+        passed = (new["rate"] >= 0.8 and new["expectancy"] > 0 and new["realized_targets"] > 0
+                  and holds_up(old["objective"], new["objective"])
                   and new["rate"] >= old["rate"] and new["expectancy"] >= old["expectancy"])
         report["side_checks"][side] = "passed" if passed else "failed"
     report["passed"] = (sufficient and "failed" not in report["side_checks"].values()
+                        and holds_up(before["objective"], after["objective"])
                         and fallback_passed(after) and after["rate"] >= before["rate"]
                         and after["expectancy"] >= before["expectancy"])
     return report

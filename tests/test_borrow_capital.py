@@ -61,7 +61,7 @@ def test_profile_worker_queries_market_data_only_and_dates_at_receipt(monkeypatc
 ])
 def test_short_borrow_flags_and_capital_remain_distinct(tmp_path, changes, tag, borrow):
     pick = dict(leader(side="short"), short_evidence=evidence(**changes)["ABC"])
-    table, rows = run(tmp_path, [frame(0, [pick], [("ABC", 10)]), frame(1, books=[("ABC", 9.6)])])
+    table, rows = run(tmp_path, [frame(0, [pick], [("ABC", 10)]), frame(1, books=[("ABC", 9.5)])])
     row = rows["reversal", "bracket", "short"]
     agg = table["reversal"]["bracket"]["short"]
     assert row["borrow"] == borrow
@@ -82,15 +82,15 @@ def test_borrow_must_survive_to_entry_and_cannot_override_a_denial(tmp_path):
 
 def test_budget_uses_depth_once_and_reports_idle_capital(tmp_path):
     rows = [frame(0, [leader()], quotes=[rd.quote_row("ABC", 10, START, size=3)]),
-            frame(1, quotes=[rd.quote_row("ABC", 10.4, at(1), size=1)]),
-            frame(2, quotes=[rd.quote_row("ABC", 10.4, at(1), size=100)])]
+            frame(1, quotes=[rd.quote_row("ABC", 10.5, at(1), size=1)]),
+            frame(2, quotes=[rd.quote_row("ABC", 10.5, at(1), size=100)])]
     report, saved = run(tmp_path / "partial", rows)
     path = saved["reversal", "bracket", "long"]["capital"]
     assert path["entry_shares"] == 3 and path["exit_shares"] == 1
     baseline = report["reversal"]["bracket"]["long"]
     assert baseline["covered_sessions"] == 1 and baseline["capital"]["unresolved"] == 1
     assert not baseline["capital"]["covered_sessions"]
-    report, saved = run(tmp_path / "complete", rows + [frame(3, books=[("ABC", 10.4)])])
+    report, saved = run(tmp_path / "complete", rows + [frame(3, books=[("ABC", 10.5)])])
     path = saved["reversal", "bracket", "long"]["capital"]
     assert path["exit_shares"] == 3 and path["exit_books"] == 2
     assert path["net_per_dollar"] == pytest.approx(path["net_usd"] / 100000)

@@ -4,7 +4,7 @@ Private workspace for a Webull trading bot; test and validate before live tradin
 
 ## Current status
 
-The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day in the
+The sandbox strategy (`dual-session-v4`) seeks one paper trade every trading day in the
 **regular session** (holidays and early closes come from the exchange calendar).
 
 - **The main scan starts at 09:00 ET and ranks longs and shorts together.** Bullish
@@ -13,6 +13,12 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
   must be at least **25%** of the open. Today's premarket range must be at least **30%**
   of its low. Only completed Webull M5 bars through the decision, up to 09:30, count.
   Invalid or missing evidence disqualifies the main pick.
+- **How the bot ranks main candidates.** Among qualifying setups, the bot favors
+  stronger signals with room beyond both range thresholds, directional strength
+  relative to the market and lower estimated trading costs. For equal scores,
+  it favors candidates whose movement from the open and relative strength
+  support keeping a gain. Both scores use information available before entry.
+  Neither score is a probability of reaching the target.
 - **Historical price study.** The original 173-ticker archive had just 5 targets
   in 17 qualifying gap-ups and 0 in 6 qualifying gap-downs. For the expanded sample,
   see `research/webull/backfill-study.json` and the `historical_prices` section of
@@ -73,8 +79,12 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
   opening-range breaks in both directions. It uses observed price changes, volume
   acceleration, a sampled volume-weighted price, relative strength when available
   and the cost and depth of up to three fresh executable books. The pattern and
-  volume requirements ease from 10:30 until 11:00. Ranking considers the fraction
-  of the budget covered at the touch and crossing costs relative to the 3% target.
+  volume requirements ease from 10:30 until 11:00. Ranking favors room for a
+  4% move, directional volume, sustained movement and smaller adverse moves
+  relative to the 2% stop. Time remaining limits the credit for recent momentum.
+  Within a point on the target score, a second score favors holding a gain
+  through the close. Fresh quotes update the ranking for price drift, costs
+  and how much of the budget the visible book could cover.
   Confirmed setups lose eligibility if the entire book crosses back through their
   price boundary. Validation repeats at submission and on later chunks, even after a restart.
   The mandatory participation choice has no pattern requirement.
@@ -85,8 +95,8 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
   order, an outage or the closing deadline can still prevent a fill. The first
   filled campaign uses the day's only trade slot.
 - **Fallback protection.** The same broker pairing, failure handling and recovery
-  rules apply with a **+3% target and a 2% stop**. Each long chunk uses 103% and
-  98% of its actual basis. Short covers use 97% and 102%. Tick rounding applies.
+  rules apply with a **+4% target and a 2% stop**. Each long chunk uses 104% and
+  98% of its actual basis. Short covers use 96% and 102%. Tick rounding applies.
   The bot cancels remaining legs and closes residual shares on the first exit fill.
   These thresholds are price triggers. Spreads, slippage, gaps and fees can make
   a realized loss larger than the stated stop.
@@ -114,10 +124,9 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
   a score above neutral and the configured signal quorum. Only explicit bearish
   analyst recommendations count toward the sell share. Holds stay in the denominator.
   **Both tiers have no hard bid-ask spread ceiling.** Reviews cannot restore one.
-  The spread component still rewards tighter books but saturates at 5% of midpoint;
-  it does not distinguish all wider books or guarantee cheap execution. Inverse fallback
-  deliberately chooses weak reads. A wide spread can consume much of main's 10% stop
-  distance or trigger it immediately; MARKET orders and stops can slip further.
+  Both rankings account for crossing costs. Wide spreads can consume the
+  stop distance immediately, especially with the smaller fallback bracket.
+  Market orders and stops can slip further. The inverse fallback is research only.
 - **Two additional selection inputs.** Completed five-minute bars provide
   same-time-of-day relative volume and price strength relative to the mean SPY/QQQ
   return over the same window. Each contributes at most +/-0.05 to ranking. Missing,
@@ -142,15 +151,18 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
   setups, including pre-pop and pre-drop. It reports missing paths, missed targets,
   redundant inputs, market conditions and chronological calibration. Sparse features
   cannot cast extra votes. The main movement thresholds stay fixed.
-  The fallback study compares the first leaders on each side, later entries,
-  alternate exits and the old inverse read. A separate market-data client continues
+  The fallback study records the first three distinct contenders overall and
+  by direction when available. It compares the first strategy leaders, delayed
+  entries, alternate exits and the old inverse read. A later winner cannot fill
+  an empty slot in the original ranking. A separate market-data client continues
   sampling after an actual entry until 11:05 ET. Its observations, stored under
   `data/fallback/`, have no order authority. Inspect `parallel_research.main_research`
   and `parallel_research.fallback_research` in both reports. Neither simulated nor
   reconstructed outcomes can count toward promotions or daily reviews.
-- **Review epoch (`dual-session-v3`).** Actual fills stay in the ledger and previous
-  reviews stay in the state archive. All four batches, adaptive levels and execution
-  refinements stay in place for this update.
+- **Review epoch (`dual-session-v4`).** The first startup archives earlier reviews,
+  adaptive levels and the active execution refinement, then starts four fresh
+  batches. This keeps the old 3% fallback target out of the new results. All
+  trades, fills and raw data remain intact. The release retains the log files.
   Both tiers' actual wins and losses count even if the market fill slipped outside
   the entry band. The two mover reviews grade main trades against Webull's returned
   gainer/loser rows, keeping the rows whose move **started** at $1-$20 (board price /
@@ -164,7 +176,7 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
 - **Strategy Lab (joint selection/execution evidence).** The research worker
   (`execution_lab`) replays the bot's own recorded quotes through the real order logic for
   both entry cutoffs, the reach gate, the main bracket (+30% take-profit and 10% stop-loss per
-  filled chunk) and fallback bracket (+3% target and 2% stop) with the closing-minute market exit, continuously
+  filled chunk) and fallback bracket (+4% target and 2% stop) with the closing-minute market exit, continuously
   across days. It reports trades split into main and fallback, how many main trades reached
   the +30% target (`target_exits` / `target_rate`) and how many stopped out, P&L, drawdown,
   the same-session exit rate and nine stress scenarios covering wider spreads, slippage, partial
@@ -173,8 +185,8 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
   target), two consecutive bracket throttles, a modeled 4,999-share order cap and thin entry books.
   One stress uses 10 times the simulated starting capital and a 99,999-share cap on the
   same observed depth so that large orders can actually encounter the sizing rule.
-  The Lab reports simulated results and never publishes parameters. The 30% target,
-  the 10% stop, the range thresholds and closing-minute exit are fixed. Prior lab
+  The Lab reports simulated results and never publishes parameters. Both brackets,
+  the range thresholds and the closing-minute exit are fixed. Prior lab
   reports are archived on a policy change. The report includes all four logger scores
   and the joint experiment's status, training search, significance and shadow progress.
   The replay may settle an outstanding market exit using fresh unused depth on the last
@@ -182,6 +194,13 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
   counts separately from a whole-position gross return of +30% before fees
   (`realized_targets` / `realized_target_rate`). Slippage and other chunks can change the
   realized return. Recorded quotes cannot establish intrapoll execution order.
+- **Target and closing outcomes.** Both reports separate a target trigger from
+  the gross return on the entire position. Among eligible training results,
+  the search ranks the main +30% hit rate first, then the fallback +4% hit rate.
+  It breaks ties by the share of misses closed for a net gain in the closing
+  minute, then the average fraction of each target retained across all misses,
+  then net profit. Stops and losing closes earn zero credit toward the closing
+  measures. A profitable close cannot turn a miss into a target hit.
 - **Joint signal research.** The separate, credential-free worker tests a predeclared
   3 x 3 x 3 grid: three ranking blends, three confirmation blends and
   `exit_chase_polls` (1, 2 or 4). The default blends retain the live strategy;
@@ -210,7 +229,9 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
   market day. Every complete fallback batch needs four net wins and positive expectancy.
   Each strategy needs at least five distinct fallback sessions **per direction** across
   two or more out-of-sample periods per side. Each proposed side needs at least 80% net
-  wins, positive expectancy and no regression in either measure. Replaying stress scenarios adds no sessions. The other three targets require
+  wins, positive expectancy and at least one realized +4% trade. Net win rate
+  and expectancy must hold up against the baseline. Stress tests add no sessions.
+  The other three targets require
   at least five observations per logger, at least 80% hits overall and 4/5 in every complete
   five-trade batch, with no loss of main-trade coverage or logger hit rates against baseline.
   Each contiguous period expands until it includes at least five baseline main trades.
@@ -230,8 +251,8 @@ The sandbox strategy (`dual-session-v3`) seeks one paper trade every trading day
   while it was held, or a position still open when the data ends) vetoes promotion, and a candidate
   may not lower the same-session exit rate. The bot applies
   a promotion only while flat. It checks all trades during probation for losses, drawdown and
-  logger regression. Confirmation requires at least eight trades, five graded main picks, five fallback trades and
-  a realized gross +30% main trade. After 30 trades
+  logger regression. Confirmation requires at least eight trades, five graded main
+  picks, five fallback trades and at least one realized target in each tier. After 30 trades
   without usable logger evidence it rolls back rather than declaring success. At one
   trade a day a first promotion is months away, and most runs will honestly report no change.
   The hourly `[execution_research]` log reports the tier, days, trades, replay and cache counts

@@ -22,7 +22,7 @@ from .shadow_sim import RULES, candidate_inputs, simulate
 
 
 def _signature(paths, config):
-    digest = sha256((RULES + "/decision-paths-v2/" + str(config)).encode())
+    digest = sha256((RULES + "/decision-paths-v3/" + str(config)).encode())
     for path in paths:
         if path.exists():
             stat = path.stat()
@@ -164,7 +164,9 @@ def refresh(root: Path, data: Path, now: datetime, *, seconds: float = 90):
         payload["main_research"] = main_research.build(root / "webull", seconds=min(30, max(0, deadline - monotonic())))
     else:
         payload["main_research"] = {"status": "waiting_for_history", "promotion_eligible": False}
-    payload["fallback_research"] = fallback_study.build(root, data, now, seconds=min(30, max(0, deadline - monotonic())))
+    payload["paper_paths"], campaigns = paper_history(data, now)
+    payload["fallback_research"] = fallback_study.build(
+        root, data, now, seconds=min(30, max(0, deadline - monotonic())), campaigns=campaigns)
     from .borrow_evidence import report as short_report
     from .observed_specialists import observed_specialists
     payload["short_evidence"] = short_report(root, data, now, clean)
@@ -175,13 +177,23 @@ def refresh(root: Path, data: Path, now: datetime, *, seconds: float = 90):
     from . import locked_validation, opportunity
     payload["alternative_coverage"] = alternative_report(root, data, now, seconds=min(10, max(0, deadline-monotonic())))
     bad.update(payload["alternative_coverage"]["impaired_days"])
-    payload["paper_paths"], campaigns = paper_history(data, now)
     opening = payload["main_research"].get("opening_comparison", {})
     payload["opportunity_attribution"] = opportunity.report(recorded, contexts, campaigns, opening, bad)
     if gaps or payload["main_research"]["status"] != "measured":
         payload["locked_validation"] = dict(status="waiting_for_inputs", promotion_eligible=False)
     else:
         payload["locked_validation"] = locked_validation.audit(root, opening, now, recorded, bad)
+    fallback = payload["fallback_research"]
+    history = payload["main_research"].pop("fallback_history", {})
+    forward = fallback.pop("forward_rows", [])
+    if (not gaps and payload["main_research"]["status"] == "measured" and not fallback.get("pending_days")
+            and not fallback.get("invalid_days") and fallback.get("status") != "processing"):
+        fallback["locked_validation"] = locked_validation.audit(
+            root, history, now, forward, bad.union(fallback.get("impaired_days", [])), tier="fallback")
+    else:
+        fallback["locked_validation"] = dict(status="waiting_for_inputs", promotion_eligible=False)
+    fallback["historical"] = ({k: v for k, v in history.items() if k != "forward_rows"} or
+                              dict(status="waiting_for_history", promotion_eligible=False))
     # Preserve full inputs in the audit journal, keep both public reports compact.
     if opening:
         payload["main_research"]["opening_comparison"] = {

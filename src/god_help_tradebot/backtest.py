@@ -38,7 +38,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Iterator
 
-from .config import BotConfig, regular_session_strategy
+from .config import STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .execution_evidence import (ENTRY_CHAIN_SECONDS, align_observations, entry_report_known, executable, fresh,
                                  observed_borrow, observed_quote, source_time)
 from .monitor import FORCED_EXIT_TRIGGERS, LoopEvent, LoopSummary, MonitorLoop
@@ -975,6 +975,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     entries: list[tuple[PaperOrder, str]] = []
     if recorded and allow_shorts is None and logger_data is None and not config.timed_trailing_mode:
         allow_shorts = False
+    from .target_objective import objectives
     steps = _chronological(timeline)
     first = next(steps, None)
     if first is None:
@@ -988,7 +989,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                 "order_attempts": 0, "max_entry_waits": 0, "max_exit_waits": 0,
                 "by_day": {}, "flat_days": [], "entry_quote_gaps": 0, "exit_quote_gaps": 0, "truncated_exit_replay": 0,
                 "main_trades": 0, "fallback_trades": 0, "target_exits": 0, "stop_exits": 0, "target_rate": 0.0,
-                "main_by_side": main_by_side([]), "borrow_gaps": 0,
+                "main_by_side": main_by_side([]), "borrow_gaps": 0, "target_objectives": objectives([]),
                 "realized_targets": 0, "realized_target_rate": 0.0}
     broker.now = first[0]
     archive = None
@@ -1076,6 +1077,12 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             broker._short_fill_caps.clear()
             broker._covers.clear()
         if archive is not None:
+            # The isolated monitor migrates a prior ledger on startup. Check each original
+            # seed before that migration can make an older session appear current.
+            if config.timed_trailing_mode and "review_seed" in step:
+                saved = step["review_seed"]["ledger"].get("daily_reviews") or {}
+                if saved.get("strategy") != STRATEGY_EPOCH:
+                    seed_gap += 1
             from .logger_evidence import review_closed_days
             review_closed_days(ledger, archive, when)
         if config.timed_trailing_mode and scan_window_open(when, config.scan_lead_minutes):
@@ -1338,7 +1345,13 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         {"main": True, "direction": trade["direction"], **main_outcomes(trade, fee)} for trade in main_completed])
     realized_targets = sum(group["realized_targets"] for group in sides.values())
     from .excursions import campaign_report
-    return {"execution_paths": campaign_report(loop.campaign_paths.completed if loop.campaign_paths else []),
+    from .logger_evidence import fallback_outcomes
+    graded_rows = evidence["rows"] if evidence is not None else [
+        {"main": not trade.get("fallback", False),
+         **(fallback_outcomes(trade, fee) if trade.get("fallback") else main_outcomes(trade, fee))}
+        for trade in completed]
+    return {"target_objectives": objectives(graded_rows),
+            "execution_paths": campaign_report(loop.campaign_paths.completed if loop.campaign_paths else []),
             **({"logger_evidence": evidence, "review_seed_gaps": seed_gap} if evidence is not None else {}),
             "borrow_gaps": loop.borrow_gaps, "main_by_side": sides, "decision_audit": audit,
             "entry_depth_slices": depth_slices, "protection_throttles": broker.protection_throttles,

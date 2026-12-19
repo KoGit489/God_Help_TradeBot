@@ -250,7 +250,19 @@ def metrics(rows: Iterable[dict]) -> dict:
         n = len(days)
         eligible = [r for group in days.values() for r in group]
         stops = [r["post_stop"] for r in eligible if "post_stop" in r]
-        result[side] = dict(excursions=overview(r.get("excursions") for r in eligible),
+        missed = [r for r in eligible if r["exit"] != "target"]
+        positive = [r for r in missed if r["exit"] == "closing_minute" and r["net_per_share"] > 0]
+        progress = []
+        for row in positive:
+            if row.get("entry") and row.get("target"):
+                distance = abs(float(row["target"]) - float(row["entry"]))
+                if distance:
+                    progress.append(min(1., row["net_per_share"] / distance))
+        outcomes = dict(missed_targets=len(missed), positive_closes=len(positive),
+                        positive_close_rate=len(positive) / len(missed) if missed else None,
+                        net_target_fraction=sum(progress) / len(missed)
+                        if missed and len(progress) == len(positive) else None)
+        result[side] = dict(closing_outcomes=outcomes, excursions=overview(r.get("excursions") for r in eligible),
                             post_stop=dict(paths=len(stops),
                                            followed_to_close=sum(r["session_complete"] for r in stops),
                                            observed_later_targets=sum(r["later_target_touch"] for r in stops)),

@@ -41,10 +41,10 @@ def test_fourth_review_survives_restart_ignores_old_epoch_and_is_independent_of_
     prior, _ = settle(store, days[0], -2)
     store.start_daily_reviews(rd.after(days[0]))
     for index, day in enumerate(days[1:9]):
-        settle(store, day, 3 if index % 2 else 30, fallback=bool(index % 2), short=index % 4 == 3)
+        settle(store, day, 4 if index % 2 else 30, fallback=bool(index % 2), short=index % 4 == 3)
     assert not store.data["fallback_reviews"]
     store = EquityPerformanceStore(store.path, "paper")
-    last, (review,) = settle(store, days[9], -12, short=True, trigger="broker_stop_exit")
+    last, (review,) = settle(store, days[9], -16, short=True, trigger="broker_stop_exit")
     assert review["kind"] == "fallback" and review["through_trade"] == 5
     assert review["wins"] == 4 and not review["passed"]
     assert Decimal(review["net_pnl_usd"]) == Decimal("-0.50")
@@ -59,7 +59,7 @@ def test_fourth_review_survives_restart_ignores_old_epoch_and_is_independent_of_
     store = EquityPerformanceStore(store.path, "paper")
     assert store.fallback_tightening_level == 1
     for day in days[10:]:
-        trade, _ = settle(store, day, 3)
+        trade, _ = settle(store, day, 4)
         assert trade["diagnostic"]["net_win"] and trade["diagnostic"]["realized_target"]
     assert len(store.data["reviews"]) == 2
     assert [r["passed"] for r in store.data["fallback_reviews"]] == [False, True]
@@ -185,7 +185,7 @@ def test_pooled_fallback_cannot_hide_deterioration_in_one_direction():
     assert not evidence["passed"]
 
 
-@pytest.mark.parametrize("last,expected", [(3, "confirmed"), (-12, "rolled_back")])
+@pytest.mark.parametrize("last,expected", [(3, "confirmed"), (-16, "rolled_back")])
 def test_live_probation_waits_for_fourth_logger_and_rolls_back_on_nonpositive_fallback_net(tmp_path, last, expected):
     days = rd.trading_days(10)
     ledger = EquityPerformanceStore(tmp_path / "account.json", "paper")
@@ -199,7 +199,7 @@ def test_live_probation_waits_for_fourth_logger_and_rolls_back_on_nonpositive_fa
     ledger.ensure_top_movers(rd.after(days[0]))
     for index, day in enumerate(days):
         fallback = index >= 5
-        trade, _ = settle(ledger, day, last if index == 9 else 3 if fallback else 30, fallback=fallback)
+        trade, _ = settle(ledger, day, last if index == 9 else 4 if fallback else 30, fallback=fallback)
         assert trade["strategy"] == STRATEGY_EPOCH
         if not fallback:
             ledger.data["top_movers"]["results"][trade["trade_id"]] = dict(on_list=True, top3=True)
@@ -211,3 +211,39 @@ def test_live_probation_waits_for_fourth_logger_and_rolls_back_on_nonpositive_fa
     else:
         assert refinements["active"] is None and refinements["history"][-1]["logger_failure"]
         assert refinements["history"][-1]["net_pnl_after_modeled_fees"] > 0
+
+
+@pytest.mark.parametrize("short", [False, True])
+def test_three_percent_is_a_net_win_but_no_longer_a_realized_fallback_target(tmp_path, short):
+    days = rd.trading_days(5)
+    ledger = EquityPerformanceStore(tmp_path / "ledger.json", "paper")
+    ledger.start_daily_reviews(rd.after(days[0]))
+    for i, pnl in enumerate((3, 3.99, 4, 4.01, 4)):
+        trade, _ = settle(ledger, days[i], pnl, short=short)
+        assert trade["diagnostic"]["net_win"]
+        assert trade["diagnostic"]["realized_target"] == (pnl >= 4)
+    review, = ledger.data["fallback_reviews"]
+    assert review["by_profile"]["fallback_reversal"]["realized_targets"] == 3
+    assert review["wins"] == 5 and review["passed"]
+
+
+def test_v3_reviews_are_preserved_but_cannot_tighten_v4(tmp_path):
+    days = rd.trading_days(5)
+    ledger = EquityPerformanceStore(tmp_path / "ledger.json", "paper")
+    ledger.start_daily_reviews(rd.after(days[0]))
+    for day in days:
+        settle(ledger, day, -2, trigger="broker_stop_exit")
+    assert ledger.fallback_tightening_level == 1
+    legacy = ledger.data["daily_reviews"]
+    legacy.update(strategy="dual-session-v3", fallback_logger="four-loggers-net-fallback-v4")
+    for trade in ledger.data["trades"]:
+        trade.update(strategy=legacy["strategy"])
+    ledger.save()
+    reviews = ledger.data["fallback_reviews"]
+    for _ in range(2):
+        ledger = EquityPerformanceStore(ledger.path, "paper")
+        ledger.start_daily_reviews(rd.after(days[-1]))
+        assert len(ledger.data["trades"]) == 5 and not ledger.review_trades()
+        assert not ledger.data["fallback_reviews"] and ledger.fallback_tightening_level == 0
+        old = ledger.data["review_archives"][-1]
+        assert old["daily_reviews"] == legacy and old["fallback_reviews"] == reviews

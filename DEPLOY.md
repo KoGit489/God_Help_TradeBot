@@ -48,11 +48,11 @@ promise that the full order will fill at the displayed price.
 ## Regular-session strategy: 09:00 scan, main tier, fallback tier
 
 The installed sandbox command, CLI replay and research worker use this strategy
-(ledger epoch `dual-session-v3`). Direct library callers can still select legacy bracket mode.
+(ledger epoch `dual-session-v4`). Direct library callers can still select legacy bracket mode.
 
 ### Paper session with two broker brackets
 
-The main bracket is +30% / -10%. The fallback bracket is +3% / -2%.
+The main bracket is +30% / -10%. The fallback bracket is +4% / -2%.
 Every tier targets 100% of starting buying power. The 2% market-order buffer
 applies per order, with residual whole-share attempts under the same total budget.
 
@@ -75,6 +75,12 @@ installed bot.
   target-first, stop-first and unresolved paths by direction, quarter and completeness.
   Use `--supplemental research/webull/forward-bars` to merge the rolling collection.
   This price study cannot establish borrow, fills or profitability.
+- **How the bot ranks main candidates.** Among qualifying setups, the bot favors
+  stronger signals with room beyond both range thresholds, directional strength
+  relative to the market and lower estimated trading costs. For equal scores,
+  it favors candidates whose movement from the open and relative strength
+  support keeping a gain. Both scores use information available before entry.
+  Neither score is a probability of reaching the target.
 - **Opening main entries.** Scan from 09:00 ET. A confirmed main pick no older than
   60 seconds gets a fresh execution check at 09:30 before another full scan.
   Submit the first and subsequent chunks during `[09:30:00, 09:33:00)` ET. Only a
@@ -127,8 +133,12 @@ installed bot.
   opening-range breaks in both directions. It uses observed price changes, volume
   acceleration, a sampled volume-weighted price, relative strength when available
   and the cost and depth of up to three fresh executable books. The pattern and
-  volume requirements ease from 10:30 until 11:00. Ranking considers the fraction
-  of the budget covered at the touch and crossing costs relative to the 3% target.
+  volume requirements ease from 10:30 until 11:00. Ranking favors room for a
+  4% move, directional volume, sustained movement and smaller adverse moves
+  relative to the 2% stop. Time remaining limits the credit for recent momentum.
+  Within a point on the target score, a second score favors holding a gain
+  through the close. Fresh quotes update the ranking for price drift, costs
+  and how much of the budget the visible book could cover.
   Confirmed setups lose eligibility if the entire book crosses back through their
   price boundary. Validation repeats at submission and on later chunks, even after a restart.
   The mandatory participation choice has no pattern requirement.
@@ -139,8 +149,8 @@ installed bot.
   order, an outage or the closing deadline can still prevent a fill. The first
   filled campaign uses the day's only trade slot.
 - **Fallback protection.** The same broker pairing, failure handling and recovery
-  rules apply with a **+3% target and a 2% stop**. Each long chunk uses 103% and
-  98% of its actual basis. Short covers use 97% and 102%. Tick rounding applies.
+  rules apply with a **+4% target and a 2% stop**. Each long chunk uses 104% and
+  98% of its actual basis. Short covers use 96% and 102%. Tick rounding applies.
   The bot cancels remaining legs and closes residual shares on the first exit fill.
   These thresholds are price triggers. Spreads, slippage, gaps and fees can make
   a realized loss larger than the stated stop.
@@ -153,9 +163,9 @@ installed bot.
   after the closing minute begins. If the bot was down through the close, working GTC legs can
   persist. The bot requests an exit at the next open and blocks new
   entries until it is flat.
-- **Startup checks.** Verify `[daily_reviews_ready] strategy=dual-session-v3`,
+- **Startup checks.** Verify `[daily_reviews_ready] strategy=dual-session-v4`,
   `[fallback_policy] enabled=True inverse=False starts=15m` and
-  `[bracket_exit_ready] dual-bracket-30-10-3-2-v2`. Check `[shadow_ready]`,
+  `[bracket_exit_ready] dual-bracket-30-10-4-2-v3`. Check `[shadow_ready]`,
   `[joint_research_ready]`, the paper account checks and the current invocation.
 - **Four review logs.** `win_rate.log` grades all trades. `top_mover.log` and
   `top3_mover.log` grade main picks against the final eligible Webull lists.
@@ -173,8 +183,10 @@ installed bot.
   setups, including pre-pop and pre-drop. It reports missing paths, missed targets,
   redundant inputs, market conditions and chronological calibration. Sparse features
   cannot cast extra votes. The main movement thresholds stay fixed.
-  The fallback study compares the first leaders on each side, later entries,
-  alternate exits and the old inverse read. A separate market-data client continues
+  The fallback study records the first three distinct contenders overall and
+  by direction when available. It compares the first strategy leaders, delayed
+  entries, alternate exits and the old inverse read. A later winner cannot fill
+  an empty slot in the original ranking. A separate market-data client continues
   sampling after an actual entry until 11:05 ET. Its observations, stored under
   `data/fallback/`, have no order authority. Inspect `parallel_research.main_research`
   and `parallel_research.fallback_research` in both reports. Neither simulated nor
@@ -193,8 +205,9 @@ installed bot.
   stops=...; same-session exits=...`, `[lab_decision] ... fixed +30% / -10% broker bracket
   ... no peak-settings promotion`): it measures the policy and nine stress scenarios,
   including refused brackets (`reject_brackets`) and a 4,999-share order cap, and never
-  publishes parameters. A Lab report from the trailing policy is archived as
-  `research/reports/strategy-lab-before-brackets.json`.
+  publishes parameters. A previous v3 Lab report is archived under
+  `research/reports/strategy-lab-before-4pct-fallback.json`. A conflicting
+  archive gets a unique suffix.
   Both use the uncapped entry policy, count valid wide books as eligible evidence, and
   fill on the appropriate bid/ask side with modeled slippage and fees, including under
   the wider-spread stress scenarios. Missing depth is never fabricated. Reports expose
@@ -202,12 +215,12 @@ installed bot.
   Eligibility requires a matching fresh in-band book in either decision window.
   A reduced follow-up does not count as another selection. The mover study
   (version 10) samples pre-open and opening rosters before 09:33. Recorded days are
-  recompacted (compaction version 13) so older scans gain reach evidence from the bar archive
+  recompacted (compaction version 14) so older scans gain reach evidence from the bar archive
   only where the recording predates live reach collection.
   Promotion still requires the existing training, fold, holdout, stress and prospective
   shadow gates; removing a cap is not evidence that the policy is profitable.
 
-### Joint selection research (current policy v7)
+### Joint selection research (current policy v10)
 
 This supersedes the execution-only and long-only research descriptions below.
 The 27 predeclared combinations use `selection_profile` and `confirmation_profile`
@@ -217,9 +230,21 @@ walk-forward folds, holdout, execution stresses, effect-size/bootstrap checks an
 at least eight later day-paired trades. A different ticker on the same session is a valid
 selection comparison. No holdout result is used to choose another candidate.
 
+Inspect `recorded.baseline_objectives` in the execution report and
+`baseline.target_objectives` in the Strategy Lab. Among training results that
+meet the coverage, profitability and risk checks, selection prioritizes the
+whole-position gross +30% main rate and then the +4% fallback rate. For ties,
+it favors more profitable closing-minute exits among misses, more net return
+as a fraction of the applicable target, then higher net profit. A gain counts
+toward the closing measures only if the final fill occurs in the closing minute
+of the entry session after a closing-minute trigger. Stops remain in the
+denominator. A target trigger alone cannot establish a realized target.
+
 Every complete fallback batch must meet the net-win and expectancy targets.
 Both arms need five distinct fallback sessions per direction across at least
-two out-of-sample periods on each side. Inspect `fallback_evidence` for sample counts and regression checks.
+two out-of-sample periods on each side. The candidate needs at least one
+realized +4% trade in each direction, 80% net wins and positive expectancy
+per direction. Inspect `fallback_evidence` for counts and regression checks.
 The win-rate and two mover loggers each require
 at least five samples each, >=80% hits overall and >=4 wins in every complete
 five-trade batch. Main coverage, logger rates, target-trigger rates and whole-position gross
@@ -286,12 +311,19 @@ unmeasured. Bars alone cannot authorize a promotion.
 
 Startup must include `[joint_research_ready] rules=joint-signal-blends-v2`.
 `research/report.json` explains the current blocker; `strategy-lab.json` includes
-logger metrics and joint-search progress. Research rules v34 and compaction version 14
-invalidate prior replay results. This release preserves the existing application logs and
-review batches. It preserves the account ledger and raw market data. Accepted promotions apply
-only while flat, survive restart, and roll back on live P&L/drawdown or logger
-failure; probation cannot be confirmed without enough graded main picks and is
-rolled back after 30 trades if logger evidence remains insufficient.
+logger metrics and joint-search progress. Research rules `joint-selection-execution-v35`
+and logger rules `four-loggers-net-fallback-v5` invalidate prior replay results.
+Compaction stays at version 14. Starting `dual-session-v4` archives all prior
+review batches, adjustments and the active refinement once. All four review
+batches start fresh. Trades, fills, recorded data and existing log files stay
+available. An older review seed raises `review_seed_gaps` and cannot qualify
+for promotion. The current window starts with the first new-epoch seed.
+
+The bot applies promotions only while flat. Probation survives restart and
+can roll back on losses, drawdown or logger failure. Confirmation requires
+at least five graded main trades and five fallback trades, including a
+realized +30% main and a realized +4% fallback. Insufficient logger evidence
+after 30 trades triggers rollback.
 
 ### Parallel paper research
 
@@ -358,9 +390,27 @@ sections of both reports. All the following comparisons are diagnostic only.
   priced paper fills. Only independent, dated evidence in the execution recording
   can qualify a short for promotion. A positive instrument flag alone cannot.
 - `entry_delays` compares matched paths after 5, 15 and 30 seconds of delay.
-  `fallback_research` includes independent $100,000 depth-limited simulations.
-  Compare idle capital and unresolved paths alongside net returns. Post-entry
-  observations stay separate from the pre-entry opportunity set.
+  `fallback_research` uses `observed-fallback-v2` with +4% / -2% brackets.
+  Compare the original first choices in `competition` with delayed entries
+  and the separate strategy leaders in `strategies`. Review idle capital,
+  unresolved paths and net returns in independent $100,000 simulations.
+  `post_entry_competition` and `post_entry_strategies` capture opportunities
+  seen after the actual entry. They stay outside the earlier opportunity set.
+  The bracket and alternative exits use the same initial price path. Interrupted
+  days, unknown borrow and missing quotes cannot establish a target rate.
+- `fallback_research.historical` uses completed five-minute bars at 09:45,
+  10:00, 10:30 and 11:00 ET. Only tickers sighted on earlier days qualify.
+  The first 20 dates are warmup. The fixed clocks overlap. Compare the first
+  ranked signal with the same roster ordered by cumulative volume. Matched
+  volume needs three prior complete prefixes. A missing bar before resolution
+  leaves the path unmeasured. Same-bar target and stop touches count as stops.
+  The final five-minute bar spans liquidation and is excluded. Prices at
+  15:55 or 12:55 on half days are diagnostic marks only. Only observed
+  closing-minute paper fills qualify for actual profitable-close credit.
+- `fallback_research.locked_validation` seals its own volume comparison and
+  paper observation windows separately from main. Missing days remain visible.
+  Neither historical proxy results nor parallel observations can authorize
+  promotion. The fixed 3% fallback control exists only in the shadow study.
 
 
 The Webull **sandbox** keeps the original one-pick policy, depth budget,
@@ -1690,7 +1740,7 @@ god-help-tradebot
 # or: python -m god_help_tradebot
 ```
 
-Logs go to `bot.log`; the four review loggers (`win_rate.log`, `peak_study.log`,
+The service writes to `bot.log`. The four review loggers (`win_rate.log`, `fallback.log`,
 `top_mover.log`, `top3_mover.log`) and the strategy lab (`strategy_lab.log`) write
 beside it. Stop with `Ctrl+C`.
 
@@ -1741,7 +1791,7 @@ Replace `FULL_COMMIT` with the full tested hash from local `main`:
   rev=FULL_COMMIT
   git fetch origin main
   test "$(git rev-parse origin/main)" = "$rev"
-  git show "${rev}:scripts/deploy-vps.sh" | bash -s -- "$rev"
+  git show "${rev}:scripts/deploy-vps.sh" | TRADEBOT_ARCHIVE_LOGS=0 bash -s -- "$rev"
 )
 ```
 
@@ -1758,7 +1808,9 @@ rotations to the release backup's `logs/` directory
 while the service is stopped; `research/worker.log` is archived too. The epoch
 comparison is read from the new release's source before the service is stopped. Use
 `TRADEBOT_ARCHIVE_LOGS=1` to force a fresh operational log set or `=0` to retain
-the current files. This release keeps `dual-session-v3` and all existing logs.
+the current files. For the change to `dual-session-v4`, the commands here
+use `TRADEBOT_ARCHIVE_LOGS=0`. The review batches restart inside the ledger
+while the service continues appending to the same log files.
 Explicit archiving also covers both Webull SDK log families. The bot exits any open
 position at market in the closing minute, but a position can still be open after an outage,
 so check the sandbox for positions before
@@ -1770,7 +1822,7 @@ assumed. This is not a first-time installer or a broker flatness check.
 
 To deploy while any session accepts orders (including the regular 09:30 session),
 prefix the updater with `TRADEBOT_DEPLOY_WHEN_FLAT=1`:
-`git show "${rev}:scripts/deploy-vps.sh" | TRADEBOT_DEPLOY_WHEN_FLAT=1 bash -s -- "$rev"`.
+`git show "${rev}:scripts/deploy-vps.sh" | TRADEBOT_DEPLOY_WHEN_FLAT=1 TRADEBOT_ARCHIVE_LOGS=0 bash -s -- "$rev"`.
 It still refuses unless the ledger has no active position, order, allocation,
 pause or uncertain submission, and it re-checks after stopping the service (an
 entry placed meanwhile restarts the old service and aborts). The bot resumes
@@ -1837,32 +1889,27 @@ and filled-quantity match. New entries remain paused until tracked fills are
 recorded, trades finalize, and the account is flat with no tracked orders.
 Unmatched or unavailable history never clears the pause.
 
-Below 4/5, the installed daily strategy tightens the relative-volume quorum, available
-signal count, entry spread, and confirmation-score gates with bounded steps when a
-main trade lost, and raises the persistent fallback level when a fallback trade did
-not win (see the win-rate logger above). The changes take effect in the running
-loop and persist across restarts. A miss at the main gates' limits does not pause
-entries in the daily strategy; the review line says the gates were already at their
-limits. Direct library callers with peak mode off keep the older behavior: fallback
-volume gates tighten too, and at all tightening limits another missed target
-pauses new entries, never management of existing positions. Missing execution
-prices or disappearing positions without matching fills also require manual
-reconciliation; they are not invented as wins/losses.
+The installed strategy grades main and fallback adjustments on separate batches
+of five distinct trading sessions per tier. Two or more net misses in a main
+batch permit one bounded adjustment to volume, signal count and confirmation.
+A failed fallback batch raises the emphasis on liquidity and costs. Neither
+change reinstates a spread ceiling or reduces the allocation. Adjustments
+persist across restarts. The bot still attempts daily participation when flat.
+Missing execution prices or disappearing positions without matching fills
+require reconciliation before the bot can grade the trade.
 
 Keep and back up the ledger across updates. Do not delete it when resetting the
 paper account or changing account IDs; reconcile/archive it deliberately first.
-The automatic replay study is disabled while actual-trade review is enabled;
-recordings remain available for manual analysis. Five trades are a very small
-sample. Tightening is a heuristic policy, not verified improvement or a guarantee
-of 80% wins, profitability, or durability across future market regimes. Fees and
-borrow costs are not included in the ledger's gross P&L.
+The installed research worker runs independently of the actual-trade reviews.
+Five trades are a very small sample. A review cannot establish future win
+rates or profitability. The ledger reports gross P&L before fees and borrow
+costs. Review diagnostics show modeled fees separately.
 
 ### Fallback five-trade review (legacy library mode)
 
-Direct library callers with peak mode off use this separate fallback review; the
-installed daily strategy folds the fallback tier into the win-rate logger instead
-(`fallback_trade_completed` still logs each fallback trade, and the persistent
-fallback level rises when a fallback trade misses a batch).
+The remainder of this subsection describes legacy library behavior. The
+installed paper strategy includes fallback trades in `win_rate.log` and also
+grades them in `fallback.log` under the current net-win and expectancy rules.
 
 New long and short fallback entries are tagged at order tracking and counted
 only once their fills reconcile and the position is flat. Previously untagged
@@ -2043,17 +2090,15 @@ Live order submission remains disabled.
   tie priority, a momentum chase cap except for volume-backed continuation, normal confirmation gates,
   and separate fallback competition from 09:45 ET. A missing setup triggers
   mandatory participation at 11:00 ET, subject to execution safety and book availability.
-- Main uses the broker +30% / -10% pair. Fallback uses +3% / -2%. Closing-minute
+- Main uses the broker +30% / -10% pair. Fallback uses +4% / -2%. Closing-minute
   liquidation starts at close minus one minute, including shortened sessions.
   Cancellation and execution can take longer than that minute.
 - Short direction survives saved-state recovery. Cancellation must be
   confirmed before replacement; a fill racing cancellation blocks replacement.
-- Study results are simulated replays, not the actual account's daily P&L.
-  Replays omit live news/confirmation and do not reproduce the sandbox matching
-  engine. Fixed-date comparisons, earlier-win protection and bounded nudges
-  reduce some fitting risks but do not prevent overfitting. For the initial
-  monitored sessions, recommend explicitly setting `study_auto_improve` to
-  `false`; recording and reports remain available without promoting changes.
+- Study results are simulations. Recorded confirmations, observed depth and
+  fixed dates help test decision quality. A replay cannot reproduce the
+  exchange order queue or guarantee a fill. Holdout periods, prior-session
+  inputs and limited candidate searches reduce overfitting risk.
 - Observe `quote_rejected`, `spread_rejected`, `exit_liquidity_wait`, and
   `cancel_pending` logs when reviewing paper runs. Do not treat entries submitted
   without displayed size as proof of available execution liquidity.

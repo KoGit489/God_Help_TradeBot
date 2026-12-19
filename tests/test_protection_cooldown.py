@@ -33,7 +33,7 @@ def throttle(broker, count=2):
     (False, False, 90, "stop_loss_order"), (True, False, 110, "stop_loss_order"),
     (False, True, 98, "stop_loss_order"), (True, True, 102, "stop_loss_order"),
     (False, False, 130, "take_profit_order"), (True, False, 70, "take_profit_order"),
-    (False, True, 103, "take_profit_order"), (True, True, 97, "take_profit_order"),
+    (False, True, 104, "take_profit_order"), (True, True, 96, "take_profit_order"),
 ])
 def test_two_throttles_do_not_miss_a_transient_touch(tmp_path, short, fallback, price, trigger, caplog):
     broker = PaperBroker(10000)

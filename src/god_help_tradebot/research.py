@@ -33,7 +33,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "joint-selection-execution-v34"
+EXECUTION_RULES = "joint-selection-execution-v35"
 MIN_MAIN_TRADES = 5  # one complete main logger batch per evaluation period
 MIN_SIDE_PERIODS = 2  # across the three walk-forward periods, holdout and prospective shadow
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
@@ -52,15 +52,19 @@ STRESS_SCENARIOS = (
     ExecutionStress(share_limit=99_999, capital_multiplier=10),
     ExecutionStress(entry_spread_multiplier=3, entry_partial_fraction=0.25, slippage_bps=10),
 )
-POLICY = {"version": 9, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
+POLICY = {"version": 10, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
           "minimum_trades": MINIMUMS, "requires_positive_net_pnl": True, "no_worse_drawdown": True,
           "execution_only": False, "requires_flat_promotion": True,
           "signal_bounds": {key: list(value) for key, value in SIGNAL_BOUNDS.items()},
+          "objective_order": ["main_realized_target_rate", "fallback_realized_target_rate",
+                              "profitable_closing_misses", "net_fraction_of_target_on_misses", "net_pnl"],
           "signal_rules": SELECTION_POLICY_RULES, "logger_target": {
               "rules": LOGGER_RULES, "wins": 4, "batch": 5, "all_four": True,
               "main_entry_adaptation": {"distinct_main_sessions": 5, "min_net_wins": 4},
               "fallback": {"net_wins": True, "positive_expectancy": True, "min_out_of_sample": 5,
                            "min_periods": MIN_SIDE_PERIODS, "probation_trades": 5,
+                           "realized_4pct_per_direction": True, "require_realized_target_in_probation": True,
+                           "preserve_target_and_closing_objectives": True,
                            "no_rate_or_expectancy_regression": True, "min_per_direction": 5, "min_periods_per_direction": MIN_SIDE_PERIODS,
                            "modeled_fee_per_share": str(MODELED_FEE_PER_SHARE)}},
           "bracket": {"min_main_trades": MIN_MAIN_TRADES, "no_target_rate_regression": True,
@@ -157,6 +161,7 @@ def entry_policy(config: BotConfig) -> dict[str, Any]:
             "fallback": {"rules": FALLBACK_RULES, "stop": float(FALLBACK_STOP), "target": float(FALLBACK_TARGET),
                          "starts_et": "09:45", "relax_et": "10:30", "mandatory_et": "11:00"}
             if config.timed_trailing_mode else None,
+            "opening_ranking": "range_room_direction_cost_v1" if config.timed_trailing_mode else None,
             "chunk_at_opposing_depth": config.timed_trailing_mode,
             "decision_trace_version": 1 if config.timed_trailing_mode else None,
             "initial_chunk_limit": OPENING_CHUNK_LIMIT if config.timed_trailing_mode else None,
@@ -438,6 +443,12 @@ def target_comparison(baseline: dict[str, Any], candidate: dict[str, Any], *, im
             if (type(hits) is not int or not 0 <= hits <= main or type(result.get(rate)) not in (int, float)
                     or result[rate] != hits / main):
                 return False
+    from .target_objective import holds_up, objectives
+    prior, trial = (objectives(r["logger_evidence"]["rows"]) for r in (baseline, candidate))
+    if any(not holds_up(prior[tier], trial[tier]) for tier in prior):
+        return False
+    if improvement and trial["fallback"]["trades"] >= 5 and not trial["fallback"]["realized_targets"]:
+        return False
     return (candidate["target_rate"] >= baseline["target_rate"]
             and candidate["realized_target_rate"] >= baseline["realized_target_rate"]
             and (not improvement or candidate["realized_targets"] > 0))
@@ -1178,7 +1189,8 @@ class ExecutionController:
                     # A failed completed batch is final even if the other tier is still collecting evidence.
                     logger_failed = (not valid_evidence(evidence)
                                      or any(hits < 4 for hits in metrics["win_rate"]["batch_hits"])
-                                     or (fallback["samples"] >= 5 and not fallback_passed(fallback))
+                                     or (fallback["samples"] >= 5 and (not fallback_passed(fallback)
+                                                                       or not fallback["realized_targets"]))
                                      or (not main_pending and (not logger_targets(evidence, pool_fallback=True)
                                                                or not realized_main)))
                     # Lack of usable outcomes cannot leave a selection experiment on probation indefinitely.

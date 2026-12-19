@@ -8,25 +8,24 @@ alternatives and never authorize an order or represent probabilities.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from math import isfinite
 
 from .config import BotConfig
-from .exits import FALLBACK_STOP, FALLBACK_TARGET
+from .fallback_objective import STOP as _STOP, TARGET as _TARGET, execution_priority, objectives, path_evidence
 from .paper import Quote
 from .schedule import EASTERN, get_trading_session
 from .screen import FALLBACK_MIN_VOLUME, MarketSnapshot, fallback_read_score
-from .selection_signals import validate, without_signals
+from .selection_signals import validate, validate_reach, without_reach, without_signals
 
-FALLBACK_RULES = "observed-fallback-v1"
+FALLBACK_RULES = "observed-fallback-v2"
 STRATEGIES = ("reversal", "continuation", "breakout", "participation", "paradox")
 OBSERVE = timedelta(minutes=15)
 RELAX = timedelta(minutes=60)
 MANDATORY = timedelta(minutes=90)
 _MINUTE = timedelta(minutes=1)
-_STOP, _TARGET = float(FALLBACK_STOP), float(FALLBACK_TARGET)
 
 
 def phase(when: datetime) -> str:
@@ -50,7 +49,7 @@ def _unit(value: float) -> float:
 
 
 def shadow_slots(picks: list[dict], when: datetime, session, seen: dict) -> list[dict]:
-    """Freeze a first signal per strategy and direction, plus a fresh 10am comparison.
+    """Freeze strategy leaders, a fresh 10am comparison and the first top-three rosters.
 
     Capture, restart and replay use the same rule. A late first signal never
     doubles as a second independent opportunity.
@@ -79,6 +78,39 @@ def shadow_slots(picks: list[dict], when: datetime, session, seen: dict) -> list
         if (*key, clock) not in seen:
             seen[(*key, clock)] = when
             slots.append(dict(p, clock=clock))
+    # The first ranked roster in each direction can arrive at a different
+    # time. Never supplement a thin roster with a later observation. The
+    # same symbol can supply multiple diagnostics but needs only one feed.
+    selected = {(s["strategy"], s["side"], s["symbol"]): s for s in slots}
+    for item in slots:
+        item.pop("ranks", None)
+    for side in (None, "long", "short"):
+        model = "competition" if side is None else "competition_" + side
+        key = ("ranking", model, "first")
+        if key in seen:
+            continue
+        numbered = {}
+        for pick in picks:
+            if pick["strategy"] == "paradox" or side and pick["side"] != side:
+                continue
+            rank = pick.get("evidence", {}).get("side_rank" if side else "joint_rank")
+            if rank is None:
+                continue
+            if type(rank) is not int or not 1 <= rank <= 3 or rank in numbered:
+                raise ValueError("invalid fallback rank")
+            numbered[rank] = pick
+        if not numbered:
+            continue
+        if (sorted(numbered) != list(range(1, len(numbered)+1))
+                or len({p["symbol"] for p in numbered.values()}) != len(numbered)):
+            raise ValueError("incoherent fallback ranking")
+        seen[key] = when
+        for rank, pick in sorted(numbered.items()):
+            item = (pick["strategy"], pick["side"], pick["symbol"])
+            if item not in selected:
+                selected[item] = dict(pick, clock="contender", ranks={})
+                slots.append(selected[item])
+            selected[item].setdefault("ranks", {})[model] = rank
     return slots
 
 
@@ -132,8 +164,7 @@ class FallbackPick:
             opposing = sizes[0] * bid if self.side == "short" else sizes[1] * ask
             liquidity = (liquidity + _unit(opposing / float(budget))) / 2
         distance = abs(midpoint / self.snapshot.price - 1)
-        return round((self.score * 3 + liquidity + _unit(1 - friction / _TARGET)
-                      + _unit(1 - distance / _STOP)) / 6, 8)
+        return execution_priority(self.evidence, self.score, friction, distance, liquidity)
 
 
 @dataclass
@@ -143,6 +174,7 @@ class _Tape:
     opening_high: float | None = None
     opening_low: float | None = None
     opening_minutes: set[int] = field(default_factory=set)
+    opening_from_m5: bool = False
     current: bool = False
 
     def add(self, minute: int, price: float, volume: int) -> None:
@@ -157,6 +189,7 @@ class _Tape:
             self.samples.clear()
             self.opening_minutes.clear()
             self.opening_high = self.opening_low = None
+            self.opening_from_m5 = False
         if self.samples and self.samples[-1][0] == minute:
             self.samples.pop()
         while self.samples and self.samples[0][0] < minute - 15:
@@ -186,15 +219,19 @@ class _Tape:
             rate = (b[2] - a[2]) / (b[0] - a[0])
             earlier = (a[2] - path[0][2]) / (a[0] - path[0][0])
             pulse = rate / earlier
-        enough_range = (len(self.opening_minutes) >= 3 and min(self.opening_minutes) <= 5
-                        and max(self.opening_minutes) >= 10 and self.opening_low < self.opening_high)
+        enough_range = self.opening_from_m5 or (
+            len(self.opening_minutes) >= 3 and min(self.opening_minutes) <= 5
+            and max(self.opening_minutes) >= 10 and self.opening_low < self.opening_high)
         previous = path[-2][1] if len(path) > 1 else path[0][1]
         return {
+            **path_evidence(path, intervals, volume, self.current),
             "opening_high": self.opening_high if enough_range else None,
             "opening_low": self.opening_low if enough_range else None,
+            "opening_from_m5": self.opening_from_m5,
             "interval_vwap_proxy": vwap, "relative_volume": snapshot.relative_volume,
             "matched_volume": snapshot.same_time_relative_volume,
             "market_strength": snapshot.market_relative_strength,
+            "prior_session_range": snapshot.prior_session_range,
             "from_open": snapshot.price / snapshot.open_price - 1 if snapshot.open_price else None,
             "volume_pulse": pulse, "trend": trend, "last_move": last, "prior_move": prior,
             "intervals": len(intervals), "previous": previous,
@@ -257,6 +294,25 @@ def _participation_side(s, e, allow_shorts):
     return "short" if allow_shorts and margin < 0 else "long"
 
 
+def _reserve(s, evidence, allow_shorts, profile, remaining):
+    """Keep the existing sparse vote. Resolve conflicts on fresh observations.
+
+    A large opening gap can dominate both change and open-to-now votes after
+    the stock has turned. Compare the opposite side only if the recent path
+    and its latest interval both support it. A tie preserves the prior vote.
+    """
+    side = _participation_side(s, evidence, allow_shorts)
+    original = objectives(s, evidence, side, profile, remaining)
+    sign = 1 if side == "long" else -1
+    if (allow_shorts and evidence["active"] and sign * evidence["trend"] < 0
+            and sign * evidence["last_move"] < 0):
+        other = "short" if side == "long" else "long"
+        alternate = objectives(s, evidence, other, profile, remaining)
+        if alternate["before_depth"] > original["before_depth"]:
+            return FallbackPick(s, other, "participation", alternate["before_depth"], alternate)
+    return FallbackPick(s, side, "participation", original["before_depth"], original)
+
+
 class FallbackEngine:
     """Feed the same timestamped snapshot batches in live and historical order."""
 
@@ -267,6 +323,28 @@ class FallbackEngine:
 
     def observe(self, snapshots, when) -> None:
         self._update(snapshots, when)
+
+    def completed_opening_range(self, symbol: str, when: datetime, low: float, high: float) -> bool:
+        """Historical bars only. Attach the three completed M5 bars' high and low.
+
+        The caller supplies the range after processing the 09:45 close. The
+        first possible breakout against that reference is a subsequent bar.
+        Never fabricate observations at the open or change a pick already made.
+        """
+        if when.utcoffset() is None or when != self._last:
+            return False
+        session = get_trading_session(when.astimezone(EASTERN).date())
+        tape = self._tapes.get(symbol)
+        if (not session or when != session.market_open + OBSERVE or not tape or not tape.current
+                or [s[0] for s in tape.samples] != [5, 10, 15]
+                or not all(type(v) in (int, float) and isfinite(v) for v in (low, high))
+                or not 0 < low < high or any(not low <= s[1] <= high for s in tape.samples)):
+            return False
+        if tape.opening_from_m5:
+            return (low, high) == (tape.opening_low, tape.opening_high)
+        tape.opening_low, tape.opening_high = low, high
+        tape.opening_from_m5 = True
+        return True
 
     def _update(self, snapshots, when):
         self.shadow = []
@@ -293,6 +371,10 @@ class FallbackEngine:
                 result[symbol] = validate(snapshot, local)
             except (ValueError, TypeError, OverflowError):
                 result[symbol] = without_signals(snapshot)
+            try:
+                result[symbol] = validate_reach(result[symbol], local)
+            except (ValueError, TypeError, OverflowError):
+                result[symbol] = without_reach(result[symbol])
             tape = self._tapes.setdefault(symbol, _Tape())
             tape.add(minute, snapshot.price, snapshot.volume)
         self._last = local
@@ -300,13 +382,14 @@ class FallbackEngine:
 
     def rank(self, snapshots: list[MarketSnapshot], when: datetime, config: BotConfig, *,
              level: int = 0, allow_shorts: bool | None = None) -> list[FallbackPick]:
-        """Best eligible approach per symbol. Shadow holds one leader per approach and side."""
+        """Best eligible approach per symbol. Shadow also retains the first three per side."""
         batch = self._update(snapshots, when)
         if not batch or not config.allow_fallback:
             return []
         shortable = config.allow_shorts and allow_shorts is not False
         mode = phase(when)
         session = get_trading_session(self._last.date())
+        remaining = (session.exit_time - self._last) / _MINUTE
         relaxation = _unit((self._last - session.market_open - RELAX) / (MANDATORY - RELAX))
         choices = []
         for symbol, s in batch.items():
@@ -323,20 +406,17 @@ class FallbackEngine:
             quality = _quality(s, e, level)
             e.update(phase=mode, quality=quality, review_level=level)
             if mode == "mandatory":
-                side = _participation_side(s, e, shortable)
-                stable = _unit(1 - e["travel"] / _TARGET) if e["active"] else 0.5
-                choices.append(FallbackPick(s, side, "participation", (quality * 3 + stable) / 4, e))
+                choices.append(_reserve(s, e, shortable, config.selection_profile, remaining))
             if s.volume < FALLBACK_MIN_VOLUME:
                 continue
             for side, sign in (("long", 1), ("short", -1)):
                 if sign < 0 and not shortable:
                     continue
-                for strategy in _strategies(s, e, sign, relaxation):
-                    market = e["market_strength"]
-                    agreement = 0.5 if market is None else _unit(0.5 + sign * market / (_STOP * 200))
-                    follow = _unit(sign * (s.price / e["interval_vwap_proxy"] - 1) / _TARGET)
-                    score = (quality * 3 + _unit(e["volume_pulse"] / 2) + agreement + follow) / 6
-                    choices.append(FallbackPick(s, side, strategy, score, e))
+                setups = list(_strategies(s, e, sign, relaxation))
+                if setups:
+                    evidence = objectives(s, e, side, config.selection_profile, remaining)
+                    for strategy in setups:
+                        choices.append(FallbackPick(s, side, strategy, evidence["before_depth"], evidence))
         # At and after the deadline, keep confirmed patterns ahead of the
         # sparse-data participation reserve. The reserve still covers every
         # tradable name if no signal or no executable signal book is found.
@@ -347,5 +427,18 @@ class FallbackEngine:
             if pick.strategy == "paradox":
                 continue
             live.setdefault(pick.symbol, pick)
-        self.shadow = list(leaders.values())
+        # Use the actual pre-book order including deterministic ties and the
+        # mandatory reserve's lower priority. A symbol may have several setup
+        # labels. Only its live nomination gets a rank.
+        shadows = {(p.symbol, p.profile): p for p in leaders.values()}
+        counts = {"long": 0, "short": 0}
+        for rank, (symbol, pick) in enumerate(live.items(), 1):
+            if counts[pick.side] >= 3:
+                continue
+            counts[pick.side] += 1
+            evidence = dict(pick.evidence, side_rank=counts[pick.side])
+            if rank <= 3:
+                evidence["joint_rank"] = rank
+            live[symbol] = shadows[symbol, pick.profile] = replace(pick, evidence=evidence)
+        self.shadow = list(shadows.values())
         return list(live.values())

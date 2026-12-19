@@ -56,8 +56,8 @@ def run(tmp_path, rows):
 
 
 @pytest.mark.parametrize("side,price,entry,target,stop", [
-    ("long", 10.35, "10.0020", "10.31", "9.81"),
-    ("short", 9.65, "9.9980", "9.69", "10.19"),
+    ("long", 10.45, "10.0020", "10.41", "9.81"),
+    ("short", 9.55, "9.9980", "9.59", "10.19"),
 ])
 def test_walks_each_strategy_from_its_first_leader_on_exact_sides_and_stressed_costs(
         tmp_path, side, price, entry, target, stop):
@@ -101,7 +101,7 @@ def test_late_comparison_uses_fresh_leader_and_identical_clock_for_exit_alternat
         frame(0, [leader("FIRST")], [("FIRST", 10)]),
         frame(1, books=[("FIRST", 10.23)]),
         frame(2, books=[("FIRST", 9.99)]),
-        frame(3, books=[("FIRST", 10.4)]),
+        frame(3, books=[("FIRST", 10.5)]),
         frame(899, [leader("EARLY")], [("EARLY", 10)]),
         frame(900, [leader("LATE"), leader("WORSE", score=.1)], [("LATE", 10)]),
         frame(903, books=[("LATE", 9.7)]),
@@ -136,7 +136,7 @@ def test_30_minute_stall_and_closing_comparisons_require_continuous_coverage(tmp
     table, paths = run(tmp_path, [
         frame(0, [leader()], [("ABC", 10)]),
         *(frame(n, books=[("ABC", 10)]) for n in range(30, 1801, 30)),
-        frame(1805, books=[("ABC", 10.4)]),
+        frame(1805, books=[("ABC", 10.5)]),
     ])
     assert paths["reversal", "stalled", "long"]["exit"] == "stalled"
     assert table["reversal"]["stalled"]["long"]["paired_sessions"] == 1
@@ -172,7 +172,7 @@ def test_archive_completion_budget_revision_and_source_separation(tmp_path):
     first = study.build(root, data, CLOSE)
     assert first["strategies"]["reversal"]["bracket"]["long"]["unresolved"] == 1
     assert study.build(root, data, CLOSE, seconds=0) == first
-    rd.write_lines(data / "fallback", DAY, rows + [frame(1, books=[("ABC", 10.4)])])
+    rd.write_lines(data / "fallback", DAY, rows + [frame(1, books=[("ABC", 10.5)])])
     updated = shadow_study.refresh(root, data, CLOSE + timedelta(minutes=30))
     assert updated["fallback_research"]["strategies"]["reversal"]["bracket"]["long"]["net_win_rate"] == 1
     assert updated["recorded_days"] == updated["historical_sessions"] == updated["forward"]["distinct_sessions"] == 0

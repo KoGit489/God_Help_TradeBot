@@ -98,3 +98,23 @@ def test_earlier_epochs_do_not_count_toward_the_current_window_gate(tmp_path):
     assert current["archive_coverage"]["eligible_days"] == current["archive_coverage"]["completed_days"] == 11
     assert current["reach_evidence"]["long_contenders"] == 1
     assert current["archive_coverage"]["reach_evidence"]["long_contenders"] == 11
+
+
+def test_legacy_review_seed_cannot_authorize_a_new_bracket_replay(tmp_path):
+    from test_joint_research import complete_recording
+    from god_help_tradebot.recorded_history import seeded_window
+
+    first, second = DAY, DAY + timedelta(days=1)
+    data = complete_recording(tmp_path, first)
+    path = data / f"{first}.jsonl"
+    path.write_text(path.read_text().replace(STRATEGY_EPOCH, "dual-session-v3"))
+    pipeline = ResearchPipeline(tmp_path / "research", data)
+    pipeline.store.refresh(second)
+    legacy = pipeline.replay_window([first.isoformat()], CONFIG)
+    assert legacy["trades"] == 1 and legacy["review_seed_gaps"] == 1
+    complete_recording(tmp_path, second)
+    pipeline.store.refresh(second + timedelta(days=1))
+    current = [entry["day"] for entry in seeded_window(pipeline.store.days())]
+    assert current == [second.isoformat()]
+    assert pipeline.replay_window(current, CONFIG)["review_seed_gaps"] == 0
+    assert pipeline.replay_window([first.isoformat(), *current], CONFIG)["review_seed_gaps"] == 1

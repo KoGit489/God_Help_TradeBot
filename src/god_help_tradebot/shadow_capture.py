@@ -145,7 +145,10 @@ class CaptureDay:
                             or not fresh(source_time(row.get("observed_at")), stamp, 60)):
                         raise ValueError("invalid fallback roster")
                     for pick in shadow_slots(row["picks"], stamp, self.session, self.fallback_seen):
-                        self.fallback_watched.setdefault(pick["symbol"], stamp)
+                        if pick.get("watched", True):
+                            self.fallback_watched.setdefault(pick["symbol"], stamp)
+            if len(self.fallback_watched) > WATCH_LIMIT:
+                raise ValueError("oversized fallback roster")
 
     def _check_space(self):
         if shutil.disk_usage(self.root).free < FREE_FLOOR or self.total >= TOTAL_LIMIT or self.used >= DAY_LIMIT:
@@ -178,9 +181,18 @@ class CaptureDay:
         if not post_entry:
             self.fast_until = when + timedelta(seconds=120)
         roster = [dict(symbol=p.symbol, side=p.side, strategy=p.strategy, score=p.score,
-                       evidence=p.evidence) for p in picks if valid_symbol(p.symbol) and len(p.symbol) <= 20]
+                       evidence=p.evidence, signal_volume=p.snapshot.volume,
+                       anchor=p.price_anchor() if p.strategy != "paradox" else None)
+                  for p in picks if valid_symbol(p.symbol) and len(p.symbol) <= 20]
         selected = shadow_slots(roster, when, self.session, self.fallback_seen)
         if selected:
+            # Retain the nomination even if no subscription slot is left.
+            # Freeze allocation by roster order before observing any books.
+            watched = set(self.fallback_watched)
+            for pick in selected:
+                pick["watched"] = pick["symbol"] in watched or len(watched) < WATCH_LIMIT
+                if pick["watched"]:
+                    watched.add(pick["symbol"])
             if self.profiles:
                 facts = self.profiles.latest(when, [p["symbol"] for p in selected if p["side"] == "short"])
                 for pick in selected:
@@ -189,7 +201,8 @@ class CaptureDay:
             self._write(dict(time=when.isoformat(), observed_at=observed.isoformat(), rules=FALLBACK_RULES,
                              picks=selected, source="webull_sandbox_scan", post_entry=post_entry), fallback=True)
             for pick in selected:
-                self.fallback_watched.setdefault(pick["symbol"], when)
+                if pick["watched"]:
+                    self.fallback_watched.setdefault(pick["symbol"], when)
 
     def books(self, when, quotes, borrow):
         # The existing REST checks include the confirmation cohort, even for

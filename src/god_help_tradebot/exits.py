@@ -5,9 +5,9 @@ from datetime import datetime, timedelta
 
 from .schedule import EASTERN, get_trading_session
 
-BRACKET_RULES = "dual-bracket-30-10-3-2-v2"
+BRACKET_RULES = "dual-bracket-30-10-4-2-v3"
 FALLBACK_STOP = Decimal("0.02")
-FALLBACK_TARGET = Decimal("0.03")
+FALLBACK_TARGET = Decimal("0.04")
 MAX_QUOTE_AGE_SECONDS = 30
 
 

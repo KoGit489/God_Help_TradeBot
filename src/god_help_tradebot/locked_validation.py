@@ -106,11 +106,16 @@ def _paired(records):
     return {k: counts[k] for k in ("paired", "baseline_targets", "challenger_targets", "gained", "lost")}
 
 
-def _audit(root, comparison, now, recorded, impaired_days):
+def _audit(root, comparison, now, recorded, impaired_days, tier):
     today = now.astimezone(EASTERN).date()
     daily = _collect(comparison)
     policy = dict(rules=RULES, model_rules=comparison["rules"], models=list(MODELS), sessions=BLOCK,
                   comparator=BASE, challenger=TRIAL, rank=1, endpoint="target_before_stop", promotion_eligible=False)
+    if tier == "fallback":
+        policy.update(tier=tier, models=[BASE, TRIAL], comparator_rule="same_roster_volume",
+                      challenger_rule="first_fixed_clock_fallback", endpoint="4_before_minus_2")
+    elif tier != "main":
+        raise ValueError("unknown tier")
     folder = root / "shadow" / "locked" / digest(policy)[:20]
     history = {d: rows for d, rows in daily.items() if date.fromisoformat(d) <= today}
     plan = _seal(folder / "plan.json", dict(policy=policy, created=now.isoformat(), through=today.isoformat(),
@@ -120,7 +125,15 @@ def _audit(root, comparison, now, recorded, impaired_days):
     through = date.fromisoformat(plan["through"])
     live = defaultdict(list)
     for row in recorded:
-        if row.get("cohort") == "forward" and row.get("promotion_eligible") is False:
+        if tier == "fallback":
+            if (row["side"] not in ("long", "short") or not valid_symbol(row["symbol"])
+                    or row["day"] != row["time"][:10] or row["rank"] not in (1, 2, 3)
+                    or row["outcome"] not in ("target", "stop", "neither", "unmeasured")):
+                raise ValueError("invalid forward fallback observation")
+            live[row["day"]].append({k: row.get(k) for k in (
+                "symbol", "time", "side", "model", "rank", "outcome", "post_entry", "exit",
+                "net_return", "positive_close")})
+        elif row.get("cohort") == "forward" and row.get("promotion_eligible") is False:
             live[row["time"][:10]].append({k: row.get(k) for k in (
                 "symbol", "time", "side", "main", "profile", "rank", "watched", "status", "path_gap",
                 "borrow", "exit", "entry_time", "exit_time")})
@@ -167,6 +180,11 @@ def _audit(root, comparison, now, recorded, impaired_days):
                            observed_rosters=sum(bool(r["observed"]) for r in rosters),
                            recorder_gaps=sum(r["recorder_gap"] for r in rosters),
                            paired=_paired(frozen) if complete else None))
+        if tier == "fallback" and len(rosters) == BLOCK:
+            observed = [r for paper in rosters if not paper["recorder_gap"] for r in paper["observed"]
+                        if r["model"] == "competition" and r["rank"] == 1 and r["post_entry"] is False]
+            blocks[-1]["forward_leaders"] = dict(Counter(r["outcome"] for r in observed))
+            blocks[-1]["positive_closes"] = sum(r["positive_close"] is True for r in observed)
         if len(rosters) < BLOCK:
             break
         through = date.fromisoformat(dates[-1])
@@ -180,10 +198,10 @@ def _audit(root, comparison, now, recorded, impaired_days):
                        "These are diagnostics and never confer promotion eligibility.")
 
 
-def audit(root, comparison, now, recorded, impaired_days=()):
+def audit(root, comparison, now, recorded, impaired_days=(), *, tier="main"):
     if not comparison or comparison.get("promotion_eligible") is not False or not comparison.get("session_days"):
         return dict(status="waiting_for_history", promotion_eligible=False)
     try:
-        return _audit(root, comparison, now, recorded, impaired_days)
+        return _audit(root, comparison, now, recorded, impaired_days, tier)
     except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError) as e:
         return dict(status="invalid", error=type(e).__name__, promotion_eligible=False)

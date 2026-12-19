@@ -774,6 +774,8 @@ def test_real_recording_replays_the_bracket_target_and_lab_stresses_without_peak
             report["entry_policy"]["max_spread_percent"]) == (1, 20, None)
     assert report["entry_policy"]["spread_cap_enabled"] is False
     assert report["entry_policy"]["fallback_max_spread_percent"] is None
+    assert report["entry_policy"]["fallback"]["target"] == .04
+    assert report["entry_policy"]["fallback"]["stop"] == .02
     assert report["entry_policy"]["main_reach_gate"]["min_prior_session_range"] == 25
     assert report["status"] == "incomplete_evidence" and len(report["stress"]) == len(STRESS_SCENARIOS)
     limited = next(item["result"] for item in report["stress"] if item["scenario"]["share_limit"] == 4999)
@@ -944,7 +946,7 @@ def test_fallback_broker_pair_survives_restart_and_exits_on_first_leg(tmp_path, 
     loop, broker, ledger, now, quote = held(tmp_path, fallback=True, short=short)
     assert_bracketed(loop, broker)
     [target], [stop] = legs(loop)
-    assert target.limit_price == (97 if short else 103)
+    assert target.limit_price == (96 if short else 104)
     assert stop.stop_price == (102 if short else 98)
     now[0] = now[0].replace(hour=14)
     broker.restore_tracked_order = lambda client_id, record: next(

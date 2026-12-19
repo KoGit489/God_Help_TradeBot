@@ -21,7 +21,7 @@ from .config import BotConfig, regular_session_strategy
 from .historical_inputs import valid_symbol
 from .historical_study import _intact, _stamp, collection
 from .history_backfill import roster_hash
-from . import main_diagnostics, opening_comparison
+from . import main_diagnostics, opening_comparison, fallback_history
 from .main_features import (FAMILIES, FIELDS, SETUPS, SPECIALISTS, WINDOWS, alternate_setups, context, features,
                             interval_volumes, matched_volume, movement_potential, nominees)
 from .reach_study import _bounds, _outcome, _prints
@@ -32,7 +32,7 @@ from .selection_signals import (
     BENCHMARKS, INTERVAL, LOOKBACK, MAX_HISTORY, MIN_HISTORY, REACH_MIN_SESSION_FRACTION, SelectionArchive,
 )
 
-RULES = "causal-opening-families-v3"
+RULES = "causal-opening-families-v4"
 MIN_TRAIN_DAYS = 20
 MIN_TRAIN_SYMBOLS = 5
 
@@ -114,6 +114,7 @@ def _stock(archive, symbol, first_seen, config, markets):
     contrasts, matched = Counter(), Counter()
     prior = deque(maxlen=MAX_HISTORY)
     volumes = deque(maxlen=MAX_HISTORY)
+    fallback = fallback_history.StockHistory()
     i = 0
     while i < len(times):
         local = datetime.fromtimestamp(times[i], EASTERN)
@@ -174,6 +175,8 @@ def _stock(archive, symbol, first_seen, config, markets):
 
         # Current-day OHLC cannot influence eligibility, ranking or feature availability above.
         path = _prints(times, values, bell, end)
+        fallback.add(archive, symbol, path, bell, end, known, close,
+                     median(ranges) if len(ranges) >= MIN_HISTORY else None, markets, config)
         opening = path.get(bell.timestamp())
         expected = (end - bell) / INTERVAL
         if pre or path or _prints(times, values, end, end + INTERVAL):
@@ -204,7 +207,8 @@ def _stock(archive, symbol, first_seen, config, markets):
                                              readings["premarket_volume"], gate, regime, outcomes["long"], outcomes["short"],
                                              move, tuple(entries), potential, basis, alternatives))
     return dict(coverage=coverage, available=available, attribution=missing, moments=stats, rows=observations,
-                contrasts=contrasts, matched=matched)
+                contrasts=contrasts, matched=matched,
+                fallback_days=fallback.days, fallback_records=fallback.records)
 
 
 def _results(rows, side):
@@ -351,8 +355,9 @@ def _build(webull: Path, seconds: float) -> dict:
     benchmark_stamps = [_stamp(roots, s, None) for s in BENCHMARKS]
     rules = (f"{RULES}|{config.min_symbol_price}|{config.max_symbol_price}|{config.min_average_volume}|"
              f"{REACH_MIN_PREMARKET_RANGE}|{REACH_MIN_PRIOR_RANGE}|{config.target_pct}|{config.stop_pct}|"
-             f"{calendar}|{benchmark_stamps}|")
+             f"{fallback_history.RULES}|{calendar}|{benchmark_stamps}|")
     signatures, markets, stats, rows = {}, {}, {}, []
+    fallback_days, fallback_records = set(), []
     available, coverage, attribution = Counter(), Counter(), Counter()
     contrasts, matched = Counter(), Counter()
     for name in symbols:
@@ -366,7 +371,7 @@ def _build(webull: Path, seconds: float) -> dict:
         except ValueError:
             item = {}
         if (not isinstance(item, dict) or item.get("signature") != rules + signature
-                or not isinstance(item.get("rows"), list)
+                or not all(isinstance(item.get(k), list) for k in ("rows", "fallback_days", "fallback_records"))
                 or not all(isinstance(item.get(k), dict) for k in (
                     "coverage", "available", "attribution", "moments", "contrasts", "matched"))):
             item = _stock(archive, name, seen.get(name), config, markets)
@@ -377,6 +382,8 @@ def _build(webull: Path, seconds: float) -> dict:
             report["recomputed"] += 1
         signatures[name] = signature
         rows.extend(Observation(*r) for r in item["rows"])
+        fallback_days.update(item["fallback_days"])
+        fallback_records.extend(item["fallback_records"])
         coverage.update(item["coverage"])
         attribution.update(item["attribution"])
         contrasts.update(item["contrasts"])
@@ -395,6 +402,8 @@ def _build(webull: Path, seconds: float) -> dict:
                                   "ending at 09:25 ET versus the median of 3–5 prior matched sessions. Missing "
                                   "bars stay missing. Full premarket relative volume takes precedence."},
                   missed_runners=main_diagnostics.summarize(contrasts),
+                  fallback_history=fallback_history.compare(fallback_records, fallback_days,
+                                                           info["followup"]["tracked_through"]),
                   opening_comparison=opening_comparison.compare(rows, MIN_TRAIN_DAYS, MIN_TRAIN_SYMBOLS,
                                                                 tracked_through=info["followup"]["tracked_through"]),
                   correlated_15m_within_family=_redundant(stats), sides=_study(rows),

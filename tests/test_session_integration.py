@@ -68,7 +68,10 @@ def test_mandatory_retry_rejects_stale_book_deploys_residual_and_never_reenters(
         assert_bracketed(loop, broker, "ABC")
     assert broker.get_position("ABC").quantity == 999  # last $10 is below the broker's buffered minimum
     assert ledger.data["allocation"] is None
-    assert {leg.limit_price for leg in legs(loop, "ABC")[0]} == {Decimal("10.30")}
+    assert {leg.limit_price for leg in legs(loop, "ABC")[0]} == {Decimal("10.40")}
+    state["time"] += timedelta(seconds=3)
+    broker.process_quote(book(state["time"], 10.30))
+    assert not loop.run_once().exits and not ledger.data["trades"]
     for _ in range(4):
         state["time"] += timedelta(seconds=3)
         broker.process_quote(book(state["time"], 10.4))

@@ -6,10 +6,10 @@ from .peak import THRESHOLD_BOUNDS
 
 # Ledger epoch for the regular-session main + fallback strategy. A ledger carrying any other
 # label is archived and its win-rate reviews restarted once, so those loggers start from a clean slate.
-STRATEGY_EPOCH = "dual-session-v3"
+STRATEGY_EPOCH = "dual-session-v4"
 # Labels still found on recorded trades; Top Mover grading treats them like the current epoch.
 EARLIER_EPOCHS = ("regular-v1", "regular-close-v2", "regular-peak-v3", "regular-trailing-v1", "regular-band-trailing-v2",
-                  "regular-band-trailing-v3", "bracket-target-weakest-v1", "bracket-directional-v2")
+                  "regular-band-trailing-v3", "bracket-target-weakest-v1", "bracket-directional-v2", "dual-session-v3")
 REGULAR_SCAN_LEAD_MINUTES = 30
 BAND_MIN_PRICE = 1.0
 BAND_MAX_PRICE = 20.0

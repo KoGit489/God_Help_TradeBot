@@ -925,10 +925,12 @@ class EquityPerformanceStore:
 
     @staticmethod
     def _fallback_result(window: list[dict[str, Any]]) -> dict[str, Any]:
-        metric = fallback_metrics([{"main": False, "direction": trade["direction"], **fallback_outcomes(trade)}
-                                   for trade in window])
+        from .target_objective import summarize_tier
+        rows = [{"main": False, "direction": trade["direction"], **fallback_outcomes(trade)} for trade in window]
+        metric = fallback_metrics(rows)
         net = sum((net_pnl(trade) for trade in window), Decimal(0))
         return {"wins": metric["hits"], "net_pnl_usd": str(net), "net_expectancy_usd": str(net / len(window)),
+                "target_objectives": summarize_tier(rows, False),
                 "passed": fallback_passed(metric), "by_direction": metric["by_direction"],
                 "by_profile": metric["by_profile"], "by_exit_trigger": metric["by_exit_trigger"]}
 
@@ -942,8 +944,13 @@ class EquityPerformanceStore:
 
     @staticmethod
     def _main_result(window: list[dict[str, Any]]) -> dict[str, Any]:
+        from .target_objective import miss_inputs, summarize_tier
         net = [net_pnl(trade) for trade in window]
-        return {"trade_ids": [trade["trade_id"] for trade in window],
+        rows = []
+        for trade, pnl in zip(window, net):
+            hit = realized_target(trade)
+            rows.append(dict(main=True, realized_target=hit, net_pnl=float(pnl), **miss_inputs(trade, hit)))
+        return {"target_objectives": summarize_tier(rows, True), "trade_ids": [trade["trade_id"] for trade in window],
                 "sessions": [trade_day(trade).isoformat() for trade in window],
                 "wins": sum(value > 0 for value in net), "net_pnl_usd": str(sum(net, Decimal(0))),
                 "realized_targets": sum(realized_target(trade) for trade in window)}

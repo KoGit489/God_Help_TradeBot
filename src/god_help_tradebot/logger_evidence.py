@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any, TypeGuard
 
 from .config import STRATEGY_EPOCH
+from .exits import FALLBACK_STOP, FALLBACK_TARGET
 from .schedule import EASTERN
+from .target_objective import miss_inputs
 from .topmovers import MoverListArchive, grade_trade, trade_day
 
-LOGGER_RULES = "four-loggers-net-fallback-v4"
+LOGGER_RULES = "four-loggers-net-fallback-v5"
 MODELED_FEE_PER_SHARE = Decimal("0.005")
 MAIN_SIDES = ("long", "short")
 
@@ -51,7 +53,7 @@ def realized_target(trade: dict[str, Any]) -> bool:
     opened, closed = Decimal(trade["entry_notional"]), Decimal(trade["exit_notional"])
     if not (opened > 0 and closed > 0 and trade["entry_quantity"] == trade["exit_quantity"]):
         return False
-    target = Decimal("0.03") if trade.get("fallback") else Decimal("0.30")
+    target = FALLBACK_TARGET if trade.get("fallback") else Decimal("0.30")
     if trade["direction"] == "short":
         return closed <= opened * (1 - target)
     return trade["direction"] == "long" and closed >= opened * (1 + target)
@@ -71,7 +73,7 @@ def trade_diagnostic(trade: dict[str, Any]) -> dict[str, Any]:
     net = net_pnl(trade)
     trigger = trade.get("exit_trigger") or "unknown"
     hit = realized_target(trade)
-    stop = Decimal("0.02") if trade.get("fallback") else Decimal("0.10")
+    stop = FALLBACK_STOP if trade.get("fallback") else Decimal("0.10")
     return {"profile": trade.get("entry_profile") or "unknown", "direction": trade["direction"],
             "exit_trigger": trigger, "outcome": trade["outcome"],
             "gross_return_pct": float(gross * 100 / opened) if opened else None,
@@ -83,14 +85,16 @@ def trade_diagnostic(trade: dict[str, Any]) -> dict[str, Any]:
 
 def main_outcomes(trade: dict[str, Any], fee_per_share: Decimal) -> dict[str, Any]:
     from .monitor import FORCED_EXIT_TRIGGERS
+    hit = realized_target(trade)
     return {"target": trade.get("exit_trigger") == "take_profit_order",
-            "realized_target": realized_target(trade),
+            "realized_target": hit, **miss_inputs(trade, hit),
             "stopped": trade.get("exit_trigger") in FORCED_EXIT_TRIGGERS,
             "net_pnl": float(net_pnl(trade, fee_per_share))}
 
 
 def fallback_outcomes(trade: dict[str, Any], fee_per_share: Decimal = MODELED_FEE_PER_SHARE) -> dict[str, Any]:
-    return {"net_pnl": float(net_pnl(trade, fee_per_share)), "realized_target": realized_target(trade),
+    hit = realized_target(trade)
+    return {"net_pnl": float(net_pnl(trade, fee_per_share)), "realized_target": hit, **miss_inputs(trade, hit),
             "profile": trade.get("entry_profile") or "unknown", "exit_trigger": trade.get("exit_trigger") or "unknown"}
 
 
@@ -102,9 +106,11 @@ def fallback_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         amounts = [Decimal(str(row["net_pnl"])) for row in group]
         n, hits = len(group), sum(value > 0 for value in amounts)
         net = sum(amounts, Decimal(0))
+        targets = sum(row.get("realized_target") is True for row in group)
         return {"samples": n, "hits": hits, "rate": hits / n if n else None,
                 "net_pnl": float(net), "expectancy": float(net / n) if n else None,
-                "realized_targets": sum(row.get("realized_target") is True for row in group)}
+                "realized_targets": targets, "realized_target_rate": targets / n if n else None,
+                "target_exits": sum(row.get("exit_trigger") == "take_profit_order" for row in group)}
 
     batches = [totals(cohort[index:index + 5]) for index in range(0, len(cohort) - 4, 5)]
     metric = {**totals(cohort), "batch_hits": [batch["hits"] for batch in batches],

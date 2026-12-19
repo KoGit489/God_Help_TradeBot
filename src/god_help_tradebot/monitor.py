@@ -3961,7 +3961,7 @@ class MonitorLoop:
             summary.events.append(self._fallback_entry_event(snapshot.symbol))
 
     def _fallback_entry_event(self, symbol: str) -> LoopEvent:
-        detail = ("fallback: CORE market entry, +3% target and 2% stop per priced fill, closing-minute liquidation"
+        detail = ("fallback: CORE market entry, +4% target and 2% stop per priced fill, closing-minute liquidation"
                   if self.config.timed_trailing_mode else
                   "loose fallback: broker-held 10% stop, no target; exits in the closing minute" if self.config.daily_peak_mode
                   else "entered on relaxed best-odds gates")

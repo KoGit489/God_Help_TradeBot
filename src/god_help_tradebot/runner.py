@@ -353,7 +353,7 @@ def run_bot(
             if config.timed_trailing_mode else
             "main = strongest read, bullish buys / bearish shorts, full available buying power; fallback = loosest "
             f"weakest read traded inverse {config.fallback_after_minutes} minutes after the open when main found nothing",
-            "MAIN holds a broker CORE GTC +30% take-profit and 10% stop-loss on every filled chunk; FALLBACK holds +3% "
+            "MAIN holds a broker CORE GTC +30% take-profit and 10% stop-loss on every filled chunk; FALLBACK holds +4% "
             "and 2% protection; anything still open exits at MARKET in the closing minute (15:59 ET); no peak exit, "
             "no overnight carry; market execution is CORE-only"
             if config.timed_trailing_mode else
@@ -398,7 +398,7 @@ def run_bot(
                     "competition volume>=%s spread cap=%s (persistent cost weighting %s/4, mandatory needs positive volume); shorts_enabled=%s main_checks_per_poll=%s; "
                     "scan_until=eligible_pick_or_cutoff; market_only=%s; pages_per_poll=%s; stop_chunks=distinct",
                     loop.config.allow_fallback, loop.config.paradox_fallback, loop.config.fallback_after_minutes,
-                    "3% target and 2% stop; closing-minute market exit" if config.timed_trailing_mode else
+                    "4% target and 2% stop; closing-minute market exit" if config.timed_trailing_mode else
                     "broker-held 10% stop, no target; peak exit or closing-minute LIMIT exit",
                     FALLBACK_MIN_VOLUME,
                     f"{loop.config.fallback_max_spread_percent:g}%" if loop.config.spread_cap_enabled else "disabled",
@@ -416,7 +416,7 @@ def run_bot(
             logger.info("[bracket_exit_ready] %s; main: CORE GTC +30%% take-profit limit and 10%% stop-loss per filled "
                         "chunk, priced from that chunk's fill and never repriced; the first leg to execute cancels the "
                         "others and flattens the rest at market; a refused pair degrades to a plain GTC stop-loss plus "
-                        "the software take-profit; fallback: CORE GTC +3%% target and 2%% stop; contingency MARKET exit in the "
+                        "the software take-profit; fallback: CORE GTC +4%% target and 2%% stop; contingency MARKET exit in the "
                         "closing minute (15:59 ET, earlier on half days); broker legs survive a bot outage; "
                         "a close missed by an outage exits at market at the next open",
                         BRACKET_RULES)
