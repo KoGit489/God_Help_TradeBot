@@ -10,6 +10,7 @@ Ctrl+C stops the loop gracefully. Live mode remains locked off.
 from __future__ import annotations
 
 import logging
+import os
 import signal
 import time
 from datetime import datetime, timedelta
@@ -503,6 +504,16 @@ def run_bot(
         except (ValueError, OSError):
             pass  # Not in the main thread (e.g. tests)
 
+    pulse = None
+    if (os.environ.get("TRADEBOT_SUPERVISED") == "1" and config.timed_trailing_mode
+            and performance_store is not None and execution_controller is not None):
+        from .paper_health import PaperPulse
+        loop._maintenance_enabled = True
+        loop._maintenance_block_promotion = True
+        try:
+            pulse = PaperPulse(root.parent / "maintenance")
+        except Exception as error:
+            logger.warning("[maintenance_gap] observer startup failed (%s)", type(error).__name__)
     summary = LoopSummary()
     seen_events = 0
     halted_on_errors = False
@@ -513,6 +524,9 @@ def run_bot(
             if stop_requested["flag"] or (stop_flag and stop_flag()):
                 logger.info("stopping after %s polls", summary.polls)
                 break
+            poll_start = time.monotonic()
+            if pulse is not None:
+                loop._maintenance_block_promotion = not pulse.ready(loop._now())
             defer_background = getattr(loop, "protection_urgent", False)
             if config.timed_trailing_mode:
                 defer_background = defer_background or execution_priority(loop._now())
@@ -564,6 +578,9 @@ def run_bot(
                         logger.info("[webull_history] %s", collection)
                 except Exception as error:
                     logger.warning("[webull_history_wait] %s; account execution continues", type(error).__name__)
+            if pulse is not None:
+                pulse.observe(loop, summary, seen_events, allow_entries, research_worker, shadow_worker,
+                              defer_background, time.monotonic() - poll_start)
             seen_events = _log_events(logger, summary, seen_events, review_loggers)
             if news_status is not None:
                 news_status.tick(tuple(loop.exit_plans))
@@ -587,6 +604,8 @@ def run_bot(
             else:
                 time.sleep(loop.error_backoff_seconds if backoff else interval)
     finally:
+        if pulse is not None:
+            pulse.close()
         if shadow is not None:
             shadow.close()
             shadow_worker.close()

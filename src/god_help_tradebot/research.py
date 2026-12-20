@@ -729,6 +729,14 @@ class ResearchPipeline:
             self.history_audit = None
             self.work = {"checked_at": now.isoformat(), "replays": 0, "reuse": None}
             report = self._run(now)
+            if (self.root / "continuity" / "plan.json").exists():
+                try:
+                    from .refinement_audit import audit
+                    # Running with -m creates a distinct __main__ exception class.
+                    audit(self, now, pending=bool(report.get("recorded", {}).get("pending_compaction")),
+                          budget_error=_BudgetExceeded)
+                except Exception as error:
+                    logging.getLogger(__name__).warning("[continuity_gap] %s", type(error).__name__)
             (self.root / "error.json").unlink(missing_ok=True)  # an earlier crash no longer describes the pipeline
             return report
         finally:
@@ -1070,12 +1078,30 @@ def lab_parameters(findings: Any) -> dict[str, float] | None:
     return {key: float(value) for key, value in parameters.items()}
 
 
-def _confirmed_predecessor(active: dict[str, Any]) -> dict[str, Any] | None:
+def _retain_predecessor(refinements, active):
+    """Retain the chain by reference, avoiding recursive JSON after many successful trials."""
+    snapshot = {key: value for key, value in active.items() if key not in ("prior_active", "monitor")}
+    if active.get("prior_active"):
+        snapshot["prior_version"] = active["prior_active"]["version"]
+    refinements.setdefault("confirmed_versions", {})[active["version"]] = snapshot
+    return snapshot
+
+
+def _confirmed_predecessor(active: dict[str, Any], refinements=None) -> dict[str, Any] | None:
     """The confirmed refinement a rolled-back one replaced, when it still describes the settings being restored."""
     prior = active.get("prior_active")
     if (isinstance(prior, dict) and valid_parameters(prior.get("parameters")) and valid_parameters(prior.get("previous"))
             and prior["parameters"] == active["previous"]):
-        return prior
+        # Reinstatement starts a new forward-only trial. Never pool observations
+        # from the time a different configuration was trading.
+        restored = {key: value for key, value in prior.items() if key != "monitor"}
+        if restored.get("prior_version") and refinements is not None:
+            older = refinements["confirmed_versions"][restored["prior_version"]]
+            if (older["parameters"] != restored["previous"] or not older.get("confirmed")
+                    or older["version"] in refinements["rejected"]):
+                raise ValueError("mismatched retained predecessor")
+            restored["prior_active"] = older
+        return restored
     return None
 
 
@@ -1088,6 +1114,8 @@ class ExecutionController:
         self._lab_report_at: str | None = None
         # The configured value of every setting the lab has changed, so a withdrawn publication restores it.
         self._lab_defaults: dict[str, float] = {}
+        self._continuity_at = 0.
+        self._continuity_version = None
 
     def configured_baseline(self, loop: Any) -> BotConfig:
         """The configured settings without anything the lab applied: research always judges candidates against these."""
@@ -1252,6 +1280,7 @@ class ExecutionController:
                     # Lack of usable outcomes cannot leave a selection experiment on probation indefinitely.
                     logger_failed = logger_failed or (logger_pending and len(trades) >= 30)
                 if net < 0 or drawdown > active["baseline_drawdown"] or logger_failed:
+                    prior = _confirmed_predecessor(active, refinements)
                     if any(position.quantity for position in loop.broker.get_positions().values()):
                         return
                     if hasattr(loop.broker, "assert_no_remote_open_orders"):
@@ -1264,14 +1293,24 @@ class ExecutionController:
                                                    "logger_failure": logger_failed})
                     if tier := active.get("ranking_tier"):
                         refinements["history"][-1]["ranking_tier"] = tier
-                    refinements["active"] = _confirmed_predecessor(active)
+                    refinements["active"] = prior
                     ledger.save()
                     write_json(self.root / "rollback.json", refinements["history"][-1])
                     summary.events.append(LoopEvent("research_rollback", "account", "execution refinement reverted after forward deterioration"))
                 elif active.get("probation") and not logger_pending:
                     active["confirmed"] = True
-                    active.pop("prior_active", None)
                     ledger.save()
+            return
+        if loop._base_config.timed_trailing_mode:
+            version = active["version"] if active else None
+            clock = time.monotonic()
+            if clock >= self._continuity_at or self._continuity_version != version:
+                self._continuity_at = clock + 60
+                self._continuity_version = version
+                from .refinement_audit import review
+                if review(self.root, loop, summary):
+                    return
+        if getattr(loop, "_maintenance_block_promotion", False):
             return
         promotion = read_json(self.root / "promotion.json")
         if not isinstance(promotion, dict) or promotion.get("version") in refinements["rejected"]:
@@ -1316,7 +1355,7 @@ class ExecutionController:
             if tier:
                 refinements["active"]["ranking_tier"] = tier
             if active is not None:
-                refinements["active"]["prior_active"] = {key: value for key, value in active.items() if key != "prior_active"}
+                refinements["active"]["prior_active"] = _retain_predecessor(refinements, active)
         refinements["history"].append({"action": "promotion", "version": promotion["version"], "at": loop._now().isoformat(),
                                        "parameters": promotion["parameters"], "previous": previous})
         if tier := refinements["active"].get("ranking_tier"):
@@ -1325,6 +1364,8 @@ class ExecutionController:
         loop._base_config = replace(loop._base_config, **promotion["parameters"])
         loop.config = ledger.effective_config(loop._base_config)
         summary.events.append(LoopEvent("research_promotion", "account", f"applied approved execution version {promotion['version']} while flat"))
+        if (self.root / "continuity" / "plan.json").exists():
+            write_json(self.root / "continuity" / "plan.json", None)
 
 
 def main() -> None:

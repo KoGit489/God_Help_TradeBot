@@ -321,6 +321,7 @@ class MonitorLoop:
         self._decision_stages: list[dict] = []
         self._primed_stages: list[tuple[datetime, dict]] = []
         self._entry_choice: dict | None = None
+        self._entry_sizing: dict | None = None
         self._decision_checks: dict[str, str] = {}
         self._cohort_trends: dict[str, str | None] = {}
         self._decision_time: datetime | None = None
@@ -611,6 +612,12 @@ class MonitorLoop:
                 positions = self._account_read(self.broker.get_positions)
                 summary.events.append(LoopEvent("position_rechecked", "account",
                                                 "first positions read disagreed with outstanding exit coverage"))
+        if getattr(self, "_maintenance_enabled", False):
+            try:
+                from .paper_health import capture_account
+                capture_account(self, positions)
+            except Exception:
+                self._observed_account = (None, {})  # observations never gate exits
         if self._placement.blocked:
             try:
                 verified = self._placement.reconcile(self.broker, self._now())
@@ -1127,7 +1134,9 @@ class MonitorLoop:
             raise ValueError("regular-session entries must be CORE limit orders")
         reductions = 0
         while True:
-            requested = min(quantity, self._chunk_limit(symbol)) if entry and self.config.timed_trailing_mode else quantity
+            cap = self._chunk_limit(symbol) if entry and self.config.timed_trailing_mode else quantity
+            requested = min(quantity, cap)
+            sizing = None
             if entry and self.config.full_account_allocation:
                 from .risk import allocation_quantity
                 if self.config.timed_trailing_mode and not self._entry_order_open(symbol, side, fallback=fallback):
@@ -1161,7 +1170,8 @@ class MonitorLoop:
                         if self.config.timed_trailing_mode and campaign.get("last_depth_at") and (
                                 quote.asof is None or quote.asof <= datetime.fromisoformat(campaign["last_depth_at"])):
                             raise _EntryPricingUnavailable("waiting for new depth after the preceding entry chunk")
-                requested = min(requested, allocation_quantity(power, price, remaining, order_type))
+                affordable = allocation_quantity(power, price, remaining, order_type)
+                requested = min(requested, affordable)
                 if self.config.timed_trailing_mode:
                     from .risk import depth_chunk
                     depth = quote.bid_volume if side is OrderSide.SHORT else quote.ask_volume
@@ -1176,6 +1186,12 @@ class MonitorLoop:
                         requested -= 1
                     if requested == 0 and 1 in working_sizes:
                         raise _EntryPricingUnavailable("no affordable distinct protective stop size")
+                    if self._decision_books is not None:
+                        # Diagnostic only. No cash balances or identifiers in the replay data.
+                        sizing = dict(planned=quantity, cap=cap, affordable=affordable,
+                                      sent=requested, distinct_adjustment=sliced - requested,
+                                      headroom_ok=(requested * price <= min(power * Decimal("0.98"), remaining)),
+                                      full_allocation=self.config.position_pct_of_account == 1)
                 if requested < 1 and order_type is OrderType.MARKET:
                     raise _EntryPricingUnavailable("buying power cannot fund a market order with required headroom")
                 if requested < 1 and order_type is OrderType.LIMIT and side is OrderSide.BUY:
@@ -1200,6 +1216,7 @@ class MonitorLoop:
                 if entry and self._decision_books is not None:
                     self._entry_choice = {"symbol": symbol, "side": side.value, "fallback": fallback,
                                           "quantity": placed.quantity}
+                    self._entry_sizing = sizing
                     if isinstance(self.broker, WebullSandboxBroker):
                         self._decision_entry = placed
                 self._placement.accepted()
@@ -2705,6 +2722,7 @@ class MonitorLoop:
             self._alternative_trends = {}
             self._primed_stages = []
             self._entry_choice = None
+            self._entry_sizing = None
             self._contenders = {}
             self._contest_tier = "allocation" if allocation else "main"
             self._decision_checks = {}
@@ -2730,6 +2748,8 @@ class MonitorLoop:
                             if row["symbol"] not in checked and fresh(seen, when, ENTRY_CHAIN_SECONDS)]
                     payload = {"version": 1, "stages": self._decision_stages, "entry": self._entry_choice,
                                "tier": self._contest_tier, "contenders": list(self._contenders.values())}
+                    if self._entry_sizing is not None:
+                        payload["sizing"] = self._entry_sizing
                     if self._alternative_trends:
                         # A late background result cannot mutate the finished decision.
                         payload["ranking_trends"] = self._alternative_trends.copy()

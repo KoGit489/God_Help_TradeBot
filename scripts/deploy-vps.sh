@@ -95,6 +95,8 @@ for file in baseline.json active-baseline.json policy.json report.json state.jso
   if [[ -f research/$file ]]; then cp -p "research/$file" "$release/research/"; fi
 done
 if [[ -d research/reports && ! -L research/reports ]]; then cp -a research/reports "$release/research/"; fi
+if [[ -d research/continuity && ! -L research/continuity ]]; then cp -a research/continuity "$release/research/"; fi
+if [[ -d maintenance && ! -L maintenance ]]; then cp -a maintenance "$release/"; fi
 if [[ $archive_logs == 1 ]]; then
   mkdir "$release/logs"
   for log in bot.log win_rate.log peak_study.log top_mover.log top3_mover.log strategy_lab.log \
