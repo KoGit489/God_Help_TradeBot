@@ -34,12 +34,15 @@ with tarfile.open(mode="r|", fileobj=sys.stdin.buffer) as archive:
     mv -T "$build" "$dest"
   fi
   [[ -d $dest && ! -L $dest ]]
-  systemd-run --quiet --wait --pipe --unit="tradebot-stage-${rev:0:12}-$$" --collect \
+  unit="tradebot-stage-${rev:0:12}-$$"
+  result=0
+  systemd-run --quiet --wait --unit="$unit" --collect \
     -p DynamicUser=yes -p StateDirectory=tradebot-checks -p ProtectHome=yes -p PrivateNetwork=yes \
     -p NoNewPrivileges=yes -p ProtectSystem=strict -p PrivateTmp=yes -p PrivateDevices=yes \
-    -p MemoryMax=370M -p CPUQuota=55% -p Nice=15 -p RuntimeMaxSec=1350 \
-    "$checks/env/bin/python" -IB "$dest/scripts/check-release.py" full
-  exit
+    -p MemoryMax=400M -p CPUQuota=85% -p Nice=15 -p RuntimeMaxSec=1350 \
+    "$checks/env/bin/python" -IB "$dest/scripts/check-release.py" full || result=$?
+  journalctl --no-pager -u "$unit.service" -o cat -n 30
+  exit "$result"
 fi
 [[ $mode == arm || $mode == enable ]]
 .venv/bin/python -IB - "$rev" <<'PY'
@@ -73,8 +76,8 @@ PrivateDevices=yes
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
-MemoryMax=370M
-CPUQuota=55%
+MemoryMax=400M
+CPUQuota=75%
 Nice=15
 TimeoutStartSec=1350
 UNIT

@@ -263,7 +263,9 @@ def run_backtest(
     result = BacktestResult()
     if not timeline:
         return result
-    with TemporaryDirectory(prefix="tradebot-backtest-", dir=Path.cwd()) as directory:
+    # A standalone replay must work from a read-only release. Keep its
+    # disposable ledger in the process's private temporary area.
+    with TemporaryDirectory(prefix="tradebot-backtest-") as directory:
         if config.daily_peak_mode:
             recorded = config.timed_trailing_mode and any("selection_checks" in row for row in timeline)
             if recorded:

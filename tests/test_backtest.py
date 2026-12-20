@@ -681,3 +681,24 @@ def test_monitor_replay_never_refreshes_stale_news(tmp_path, age, expected):
                                       "news": {"direction": "long", "pressure": 0.7, "freshness": 1}}}
     live.poll()
     assert live.loop._peak_inputs["TEST"]["news"]["pressure"] == expected
+
+
+def test_standalone_replay_uses_private_temp_outside_the_checkout(tmp_path, monkeypatch):
+    import tempfile
+    from pathlib import Path
+    from god_help_tradebot import backtest
+
+    isolated = tmp_path / "scratch"
+    isolated.mkdir()
+    used = []
+    monkeypatch.setattr(tempfile, "tempdir", str(isolated))
+
+    def check_directory(*args, **kwargs):
+        temp = tempfile.TemporaryDirectory(*args, **kwargs)
+        used.append(Path(temp.name))
+        return temp
+
+    monkeypatch.setattr(backtest, "TemporaryDirectory", check_directory)
+    report = run_backtest(_timeline_winning_long(), BotConfig(allow_fallback=False))
+    assert report.wins == 1
+    assert len(used) == 1 and used[0].parent == isolated and not used[0].exists()

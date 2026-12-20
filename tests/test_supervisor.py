@@ -40,7 +40,7 @@ def setup(base, now=NOW):
     save(root/"pulse.json", pulse(now))
     save(root/"nightly.json", dict(at=now.isoformat(), release=REV, status="passed", issues=[]))
     for mode in ("preopen", "full"):
-        save(checks/f"{mode}.json", dict(mode=mode, at=now.isoformat(), count=2200, passed=True, release=REV))
+        save(checks/f"{mode}.json", dict(mode=mode, at=now.isoformat(), count=2300, modules=sup.module_checksums(), passed=True, release=REV))
     r = base / "research"
     save(r/"active-baseline.json", asdict(CFG))
     save(r/"policy.json", POLICY)
@@ -202,3 +202,16 @@ def test_artifact_age_and_repair_guards(tmp_path):
     p=tmp_path/"corrupt"
     p.write_bytes(b"z"*100)
     assert not maybe(p,1)
+
+
+def test_module_changes_and_skipped_release_cannot_open_gate(tmp_path):
+    root, checks = setup(tmp_path)
+    result = maybe(checks/"full.json")
+    result["modules"]["monitor.py"] = "changed"
+    save(checks/"full.json", result)
+    doc = sup.tick(tmp_path,NOW,checks,REV)
+    assert "release_drift" in doc["critical"]
+    assert not doc["promotion_checks"]
+    result["passed"] = False
+    save(checks/"full.json", result)
+    assert "full_test_gap" in sup.tick(tmp_path,NOW,checks,REV)["critical"]

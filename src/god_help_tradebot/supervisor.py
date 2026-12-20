@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import date, datetime, timedelta
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -189,9 +190,15 @@ def repair(root, now, codes, state, pulse, ledger):
         break
 
 
+def module_checksums():
+    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in Path(__file__).parent.glob("*.py") if not p.is_symlink()}
+
+
 def test_issues(directory, release, now):
     issues = []
     session = get_trading_session(now.date())
+    installed = module_checksums()
     for mode in ("full", "preopen"):
         if mode == "preopen" and (not session or now < session.market_open - timedelta(minutes=30)):
             continue
@@ -200,6 +207,8 @@ def test_issues(directory, release, now):
                 or result.get("passed") is not True or not fresh(result.get("at"), now, 28 * 3600)
                 or type(result.get("count")) is not int or result["count"] < (2105 if mode == "full" else 20)):
             issues.append(issue(mode + "_test_gap", "No recent passing isolated test for this release", "critical"))
+        elif not installed or result.get("modules") != installed:
+            issues.append(issue("release_drift", "Installed modules differ from isolated test files", "critical"))
         elif mode == "preopen" and datetime.fromisoformat(result["at"]).astimezone(EASTERN).date() != now.date():
             issues.append(issue("preopen_test_gap", "Opening checks did not run today", "critical"))
     return issues

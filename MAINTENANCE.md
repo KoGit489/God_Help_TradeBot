@@ -9,9 +9,9 @@ The clock and calendar use US Eastern time. All files below are relative to the 
 | Schedule | Independent work |
 |---|---|
 | Each poll, at most one snapshot every ten seconds | Capture the most recent position read, local synchronized order statuses, event counts, timing, account recovery and the protected strategy contract. A daemon handles disk I/O. |
-| Once a minute | Audit trade arithmetic, protection, the active policy and release, worker output freshness, logger presence, resource pressure and the separate test results. |
+| Once a minute | Audit trade arithmetic, protection, the active policy, installed file checksums, worker output freshness, logger presence, resource pressure and the separate test results. |
 | 08:20 | Run the short isolated suite before the scan. An absent or failed result from 09:00 onward blocks new research promotions. |
-| 17:15 | Run the full staged release suite with no network, credentials, account files or writable source. Failures, skips and implausibly small runs fail the gate. |
+| 17:15 | Run the staged release suite from private temporary storage with no network, credentials, account files or writable source. Failures, skips and implausibly small runs fail the gate. |
 | 18:15 | Audit the last three completed sessions from raw observations, replay saved regressions, probe detectors with synthetic faults and healthy cases, evaluate retry rules and write a rolling weekly summary. Saturday uses a larger bank. |
 | Hourly research | Check for persistent deterioration of a confirmed strategy using the previous configuration on the same subsequent recorded sessions. |
 | Every ten minutes on the optional external Windows host | Check the two independent timestamps, timer, service and release over pinned SSH. Log changes and alert on repeated faults while the user is signed in. |
