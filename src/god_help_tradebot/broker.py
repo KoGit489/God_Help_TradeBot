@@ -331,8 +331,8 @@ class WebullSandboxBroker:
     ) -> str:
         if not symbol or not symbol.strip():
             raise ValueError("symbol is required")
-        if quantity < 1:
-            raise ValueError("quantity must be positive")
+        if type(quantity) is not int or quantity < 1:
+            raise ValueError("quantity must be positive whole shares")
         if order_type is OrderType.LIMIT and limit_price is None:
             raise ValueError("limit_price is required for limit orders")
         if order_type is OrderType.STOP and stop_price is None:
@@ -364,10 +364,10 @@ class WebullSandboxBroker:
             raise ValueError("Webull stop orders require CORE; extended-hours stops are not supported")
         if time_in_force not in ("DAY", "GTC"):
             raise ValueError("time_in_force must be DAY or GTC")
-        if order_type is OrderType.STOP and (
-            stop_price is None or not Decimal(str(stop_price)).is_finite() or stop_price <= 0
-        ):
-            raise ValueError("stop price must be finite and positive")
+        if order_type in (OrderType.LIMIT, OrderType.STOP):
+            value = Decimal(str(limit_price if order_type is OrderType.LIMIT else stop_price))
+            if not value.is_finite() or value <= 0 or _round_to_tick(value) <= 0:
+                raise ValueError(f"{order_type.value.lower()} price must be finite and positive after rounding")
         payload: dict[str, Any] = {
             "client_order_id": client_order_id or uuid.uuid4().hex,
             "combo_type": NORMAL_COMBO,
@@ -420,13 +420,10 @@ class WebullSandboxBroker:
         response = self.session.trade_client.order_v3.place_order(
             self._resolve_account_id(), [payload]
         )
-        _check_order_throttle(response)
-        status = getattr(response, "status_code", None)
-        if status != 200:
-            error = response.json()
-            code = error.get("error_code", "") if isinstance(error, dict) else ""
-            message = error.get("message", "") if isinstance(error, dict) else ""
-            raise RuntimeError(f"Webull sandbox order placement failed with HTTP {status}; Code: {code}; Message: {message}")
+        _check_placement(response, "order")
+        # HTTP success alone is never confirmation of a fill. Reject a
+        # contradictory acknowledgement without classifying it as retryable.
+        _check_order_receipt(response, payload["client_order_id"])
 
         order = PaperOrder(
             order_id=self._next_order_id,
@@ -434,7 +431,7 @@ class WebullSandboxBroker:
             side=side,
             quantity=quantity,
             order_type=order_type,
-            limit_price=Decimal(str(limit_price)) if limit_price is not None else None,
+            limit_price=Decimal(payload["limit_price"]) if "limit_price" in payload else None,
             stop_price=Decimal(payload["stop_price"]) if "stop_price" in payload else None,
             client_order_id=payload["client_order_id"],
             trading_session=trading_session,
@@ -462,8 +459,9 @@ class WebullSandboxBroker:
         self._require_session()
         if self.live_mode:
             raise RuntimeError("live order submission is intentionally disabled")
-        if target_price <= stop_price:
-            raise ValueError("target_price must be above stop_price for a long bracket")
+        target, stop = Decimal(str(target_price)), Decimal(str(stop_price))
+        if not (target.is_finite() and stop.is_finite() and _round_to_tick(target) > _round_to_tick(stop) > 0):
+            raise ValueError("long bracket prices must be positive and ordered after rounding")
         if trading_session.upper() == "NIGHT":
             raise ValueError("overnight (NIGHT) orders must be LIMIT orders; brackets use a market entry")
 
@@ -507,9 +505,8 @@ class WebullSandboxBroker:
             [entry, take_profit, stop_loss],
             client_combo_order_id=combo_id,
         )
-        status = getattr(response, "status_code", None)
-        if status != 200:
-            raise RuntimeError(f"Webull sandbox bracket placement failed with HTTP {status}")
+        _check_placement(response, "bracket")
+        _verify_combo_receipt(response, combo_id)
 
         order = PaperOrder(
             order_id=self._next_order_id,
@@ -598,24 +595,10 @@ class WebullSandboxBroker:
         response = self.session.trade_client.order_v3.place_order(
             self._resolve_account_id(), [target, stop], client_combo_order_id=combo
         )
-        _check_order_throttle(response)
-        status = getattr(response, "status_code", None)
-        if status != 200:
-            try:
-                error = response.json()
-            except ValueError:
-                error = None
-            code = error.get("error_code", "") if isinstance(error, dict) else ""
-            message = error.get("message", "") if isinstance(error, dict) else ""
-            raise RuntimeError(f"Webull sandbox bracket placement failed with HTTP {status}; Code: {code}; Message: {message}")
+        _check_placement(response, "bracket")
         # An ambiguous success is unsafe to retry. Leave the caller's persisted
         # intents in place for reconciliation, just as for a timed-out write.
-        receipt = response.json()
-        if (not isinstance(receipt, dict) or receipt.get("error_code")
-                or receipt.get("client_combo_order_id") not in (None, combo)
-                or not any(isinstance(receipt.get(k), str) and receipt[k].strip()
-                           for k in ("client_combo_order_id", "combo_order_id"))):
-            raise RuntimeError("Unverified Webull bracket acknowledgement; reconciliation required")
+        _verify_combo_receipt(response, combo)
         legs = []
         for payload, order_type, leg in ((target, OrderType.LIMIT, TAKE_PROFIT_LEG), (stop, OrderType.STOP, STOP_LOSS_LEG)):
             order = PaperOrder(
@@ -928,6 +911,7 @@ class WebullSandboxBroker:
                 if isinstance(rejection, dict) and "ongoing cancellation" in str(rejection.get("message", "")).lower():
                     raise RuntimeError("Webull sandbox order cancellation HTTP 417: ongoing cancellation")
             raise RuntimeError(f"Webull sandbox order cancellation failed with HTTP {status}")
+        _check_order_receipt(response, client_order_id)
         if order is not None:
             order.status = OrderStatus.CANCELED
         return order
@@ -943,7 +927,7 @@ class WebullSandboxBroker:
         if getattr(response, "status_code", 200) != 200:
             raise RuntimeError(f"Webull balance request failed; HTTP Status: {response.status_code}")
         payload = response.json()
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) or payload.get("error_code") or payload.get("success") is False:
             return None
         assets = payload.get("account_currency_assets", [])
         if "account_currency_assets" in payload:
@@ -968,7 +952,7 @@ class WebullSandboxBroker:
             raise RuntimeError(f"Webull order detail failed; HTTP Status: {response.status_code}")
         payload = response.json()
         orders = payload.get("orders") if isinstance(payload, dict) else None
-        if not isinstance(orders, list):
+        if not isinstance(orders, list) or payload.get("error_code") or payload.get("success") is False:
             raise RuntimeError("Invalid Webull order detail; reconciliation required")
         details: dict[str, dict[str, Any]] = {}
         for item in orders:
@@ -1033,7 +1017,8 @@ class WebullSandboxBroker:
 
     def _recover_filled_prices_from_history(self, orders: list[PaperOrder]) -> None:
         now = monotonic()
-        if now - getattr(self, "_last_order_history_lookup_at", 0.0) < 300:
+        last = getattr(self, "_last_order_history_lookup_at", None)
+        if last and now - last < 300:
             return
         self._last_order_history_lookup_at = now
         today = date.today()
@@ -1060,28 +1045,35 @@ class WebullSandboxBroker:
                 for child in value:
                     collect(child)
 
+        if isinstance(history, dict) and (history.get("error_code") or history.get("success") is False):
+            return
         collect(history)
         for order in orders:
+            prices = set()
             for record in matching.get(order.client_order_id, []):
                 if str(record.get("status", "")).upper() not in (*WEBULL_STATUS_MAP, "PARTIAL_FILLED"):
                     continue
-                symbol = record.get("symbol")
-                if symbol and str(symbol).upper() != order.symbol.upper():
+                if not _matches_order(order, record):
                     continue
-                side = record.get("side")
-                if side and str(side).upper() != order.side.value.upper():
+                try:
+                    filled = _decimal_field(record, "filled_quantity", "filled_qty", default=Decimal("-1"))
+                    if not filled.is_finite() or filled != order.filled_quantity:
+                        continue
+                    price = _fill_average(record)
+                except InvalidOperation:
                     continue
-                filled = _decimal_field(record, "filled_quantity", "filled_qty", default=Decimal("-1"))
-                if not filled.is_finite() or filled != order.filled_quantity:
-                    continue
-                price = _decimal_field(record, "filled_price", "filled_avg_price", "avg_price", default=Decimal("0"))
-                if price.is_finite() and price > 0:
-                    order.fill_price = price
-                    break
+                if price is not None:
+                    prices.add(price)
+            # Conflicting duplicates must never assign an arbitrary cost basis.
+            if len(prices) == 1:
+                order.fill_price = prices.pop()
 
     def apply_order_status(self, order: PaperOrder, record: dict[str, Any]) -> None:
         status = str(record.get("status", "")).upper()
         mapped = WEBULL_STATUS_MAP.get(status)
+        if not _matches_order(order, record):
+            kind = "bracket leg" if order.combo_id else "order"
+            raise RuntimeError(f"Mismatched Webull {kind}; order reconciliation required")
         total = Decimal(order.quantity)
         if order.combo_id:
             # A partial fill can reduce the paired leg before that leg also
@@ -1089,34 +1081,31 @@ class WebullSandboxBroker:
             total = _decimal_field(record, "total_quantity", default=total)
             if not total.is_finite() or total != int(total) or not 0 <= total <= order.quantity:
                 raise RuntimeError("Invalid broker bracket quantity; order reconciliation required")
-            if (record.get("client_order_id", order.client_order_id) != order.client_order_id
-                    or record.get("client_combo_order_id") not in (None, order.combo_id)
-                    or str(record.get("symbol", order.symbol)).upper() != order.symbol
-                    or str(record.get("side", order.side.value)).upper() != order.side.value):
-                raise RuntimeError("Mismatched Webull bracket leg; order reconciliation required")
+        elif _decimal_field(record, "total_quantity", default=total) != total:
+            raise RuntimeError("Mismatched Webull order quantity; order reconciliation required")
         filled = _decimal_field(record, "filled_quantity", "filled_qty",
                                 default=total if mapped is OrderStatus.FILLED else Decimal(order.filled_quantity))
         if (not filled.is_finite() or filled != int(filled) or not order.filled_quantity <= filled <= total
                 or (mapped is OrderStatus.FILLED and (not filled or filled != total))
                 or (status == "PARTIAL_FILLED" and not filled)):
             raise RuntimeError("Invalid broker filled quantity; order reconciliation required")
+        # Parse all fields before committing any state. A malformed stop
+        # cannot leave a terminal order that future syncs would never reread.
+        average = _fill_average(record) if filled else None
+        stop = order.stop_price
+        if order.order_type is OrderType.STOP and record.get("stop_price") not in (None, ""):
+            stop = Decimal(str(record["stop_price"]))
+            if not stop.is_finite() or stop <= 0:
+                raise RuntimeError("Invalid broker stop price; reconciliation required")
         if filled > order.filled_quantity:
             self._short_snapshot = None
+        if average is not None or filled > order.filled_quantity:
+            order.fill_price = average
         order.broker_status = status
-        average = record.get("filled_avg_price") or record.get("avg_price") or record.get("filled_price")
-        price = Decimal(str(average)) if filled and average not in (None, "") else None
-        if price is not None and price.is_finite() and price > 0:
-            order.fill_price = price
-        elif filled > order.filled_quantity:
-            order.fill_price = None
         order.filled_quantity = int(filled)
+        order.stop_price = stop
         if mapped is not None:
             order.status = mapped
-        if order.order_type is OrderType.STOP and record.get("stop_price") not in (None, ""):
-            price = Decimal(str(record["stop_price"]))
-            if not price.is_finite() or price <= 0:
-                raise RuntimeError("Invalid broker stop price; reconciliation required")
-            order.stop_price = price
         confirmed = order.stop_price is not None and order.pending_stop_price is not None and (
             order.stop_price <= order.pending_stop_price if order.side is OrderSide.BUY
             else order.stop_price >= order.pending_stop_price)
@@ -1135,6 +1124,8 @@ class WebullSandboxBroker:
         if not stop_price.is_finite() or stop_price <= 0:
             raise ValueError("a finite positive stop price is required")
         price = _round_to_tick(stop_price)
+        if price <= 0:
+            raise ValueError("stop price must remain positive after rounding")
         if price > order.stop_price if order.side is OrderSide.BUY else price < order.stop_price:
             raise ValueError("a protective stop cannot be loosened")
         order.pending_stop_price = price
@@ -1143,6 +1134,7 @@ class WebullSandboxBroker:
         )
         if response.status_code != 200:
             raise RuntimeError(f"Webull stop modification failed; HTTP Status: {response.status_code}")
+        _check_order_receipt(response, order.client_order_id)
         record = self.get_order_status(order.client_order_id)
         if record is not None:
             self.apply_order_status(order, record)
@@ -1207,6 +1199,45 @@ class WebullSandboxBroker:
             )
 
 
+def _check_order_receipt(response: Any, client_order_id: str) -> None:
+    if callable(getattr(response, "json", None)):
+        try:
+            receipt = response.json()
+        except ValueError:
+            raise RuntimeError("Unreadable Webull acknowledgment; reconciliation required") from None
+        if isinstance(receipt, dict) and (
+            receipt.get("error_code") or receipt.get("success") is False
+            or receipt.get("client_order_id") not in (None, client_order_id)
+        ):
+            raise RuntimeError("Conflicting Webull acknowledgment; reconciliation required")
+
+
+def _verify_combo_receipt(response: Any, combo: str) -> None:
+    receipt = response.json()
+    if (not isinstance(receipt, dict) or receipt.get("error_code") or receipt.get("success") is False
+            or receipt.get("client_combo_order_id") not in (None, combo)
+            or not any(isinstance(receipt.get(k), str) and receipt[k].strip()
+                       for k in ("client_combo_order_id", "combo_order_id"))):
+        raise RuntimeError("Unverified Webull bracket acknowledgement; reconciliation required")
+
+
+def _matches_order(order: PaperOrder, record: dict[str, Any]) -> bool:
+    """Missing optional fields are allowed. Conflicting identifiers are not."""
+    return (not record.get("error_code") and record.get("success") is not False
+            and record.get("client_order_id", order.client_order_id) == order.client_order_id
+            and (not order.combo_id or record.get("client_combo_order_id") in (None, order.combo_id))
+            and str(record.get("symbol", order.symbol)).upper() == order.symbol
+            and str(record.get("side", order.side.value)).upper() == order.side.value)
+
+
+def _fill_average(record: dict[str, Any]) -> Decimal | None:
+    value = record.get("filled_avg_price") or record.get("avg_price") or record.get("filled_price")
+    if value in (None, ""):
+        return None
+    price = Decimal(str(value))
+    return price if price.is_finite() and price > 0 else None
+
+
 def _open_order_rows(records: list[Any]) -> list[dict[str, Any]]:
     """Resolve each client ID separately, even when both TP/SL legs share one wrapper.
 
@@ -1247,6 +1278,8 @@ def _payload_records(response: Any, *, strict: bool = False) -> list[dict[str, A
         raise RuntimeError(f"Webull API request failed with HTTP {status}")
     payload = response.json()
     if isinstance(payload, dict):
+        if strict and (payload.get("error_code") or payload.get("success") is False):
+            raise RuntimeError("Invalid broker position response; account verification blocked")
         payload = payload.get("data") if strict else payload.get("data", [])
     if not isinstance(payload, list):
         if strict:
@@ -1261,6 +1294,10 @@ class ServiceUnavailableError(RuntimeError):
     status_code = 503
 
 
+def _retry_hint(headers: Any) -> Any:
+    return (headers.get("Retry-After") or headers.get("retry-after")) if hasattr(headers, "get") else None
+
+
 class OrderRateLimit(RuntimeError):
     """Definite HTTP throttle, including non-JSON responses. Retain no sensitive headers."""
 
@@ -1268,8 +1305,29 @@ class OrderRateLimit(RuntimeError):
 
     def __init__(self, headers: Any):
         super().__init__("Webull API returned HTTP 429")
-        self.retry_after = ((headers.get("Retry-After") or headers.get("retry-after"))
-                            if hasattr(headers, "get") else None)
+        self.retry_after = _retry_hint(headers)
+
+
+class _PlacementFailure(RuntimeError):
+    """Expose only the placement status, reason code, and suggested delay."""
+
+    def __init__(self, response: Any, kind: str):
+        self.status_code = getattr(response, "status_code", None)
+        self.retry_after = _retry_hint(getattr(response, "headers", None))
+        try:
+            payload = response.json()
+        except (AttributeError, ValueError):
+            payload = None
+        self.error_code = payload.get("error_code", "") if isinstance(payload, dict) else ""
+        message = payload.get("message", "") if isinstance(payload, dict) else ""
+        super().__init__(f"Webull sandbox {kind} placement failed with HTTP {self.status_code}; "
+                         f"Code: {self.error_code}; Message: {message}")
+
+
+def _check_placement(response: Any, kind: str) -> None:
+    _check_order_throttle(response)
+    if getattr(response, "status_code", None) != 200:
+        raise _PlacementFailure(response, kind)
 
 
 def _check_order_throttle(response: Any) -> None:

@@ -59,7 +59,9 @@ def _executable(book, received, session):
     if not isinstance(book, dict) or book.get("delayed", False) is not False:
         return None
     quote = observed_quote(book, received)
-    if quote and session.market_open <= quote.asof <= received < session.exit_time:
+    # The closing minute still needs exit observations. Entry comparisons
+    # independently require every checkpoint before session.exit_time.
+    if quote and session.market_open <= quote.asof <= received < session.market_close:
         return quote
 
 

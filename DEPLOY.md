@@ -373,8 +373,17 @@ unmeasured. Bars alone cannot authorize a promotion.
 Startup must include `[joint_research_ready] rules=joint-signal-blends-v2`
 and `[ranking_research_ready]` with both active ranking letters.
 `research/report.json` explains the current blocker; `strategy-lab.json` includes
-logger metrics and joint-search progress. Research rules `joint-selection-execution-v37`
+logger metrics and joint-search progress. Research rules `joint-selection-execution-v38`
 and logger rules `four-loggers-net-fallback-v5` invalidate prior replay results.
+The new replay version covers stricter signal inputs and order reconciliation.
+During opening and closing priority windows, optional candidate recording
+uses fresh, unambiguous sandbox stream quotes only. Missing observations
+remain gaps. A confirmed closing order rejection can be retried after the
+persisted cooldown and fresh broker checks. Uncertain submissions still
+require reconciliation. The runner checks for stuck hourly and shadow jobs
+after 60 and 10 minutes respectively. It allows 15 seconds for shutdown
+before forcing a stop and waits for confirmed exit before replacement.
+
 Compaction stays at version 14. Policy v11 retains the current strategy
 epoch, logger batches and journals. The original change to `dual-session-v4` archives all prior
 review batches, adjustments and the active refinement once. All four review

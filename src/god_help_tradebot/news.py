@@ -20,6 +20,7 @@ from email.utils import parsedate_to_datetime
 from math import isfinite
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 import re
@@ -149,9 +150,11 @@ class ExchangeClosureNotice:
 
 
 def _float(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
         return float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -222,66 +225,55 @@ def fetch_exchange_closure_notices(
     month_names = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December")
     month_pattern = re.compile(rf"\b({'|'.join(month_names)})\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,)?\s+(2\d{{3}})\b", re.IGNORECASE)
 
+    exchange = (r"\b(?:nyse|new york stock exchange|nasdaq|u\.?s\.? stock markets?)"
+                r"(?: and (?:nyse|nasdaq))?(?: group)?(?: (?:equity|stock))?(?: markets?)?\s+")
     for item in feed:
         if not isinstance(item, dict):
             continue
-        text = " ".join(str(item.get(field, "") or "") for field in ("title", "summary", "source"))
-        lowered = text.lower()
-        url = str(item.get("url") or "").lower()
-        source_name = str(item.get("source") or "").lower()
-        official_source = (
-            "nyse.com" in url or "nasdaq.com" in url
-            or "official nyse" in source_name or "official nasdaq" in source_name
-        )
-        if not official_source:
+        url = str(item.get("url") or "")
+        try:
+            parsed = urlsplit(url)
+            host = (parsed.hostname or "").lower()
+            if (parsed.scheme != "https" or parsed.username is not None or parsed.port not in (None, 443)
+                    or not any(host == name or host.endswith("." + name) for name in ("nyse.com", "nasdaq.com"))):
+                continue
+        except ValueError:
             continue
-        if not ("nyse" in lowered or "nasdaq" in lowered or "u.s. stock market" in lowered or "us stock market" in lowered):
+        text = " ".join(str(item.get(field) or "") for field in ("title", "summary"))
+        lowered = " ".join(text.lower().split())
+        # A market recap ("Nasdaq closed higher"), speculation, or a dateline
+        # must never disable the next trading session.
+        if re.search(r"\b(?:may close|might|could|if|rumor|not closed|not be closed|correction|cancelled|canceled)\b|\?", lowered):
             continue
-        if not re.search(r"\b(?:closed|close early|early close|closes early|market closure|will remain closed|will be closed|not open)\b", lowered):
+        early = re.search(exchange + r"(?:will |to )?closes? early\b", lowered)
+        full = re.search(exchange + r"(?:(?:will |to )(?:be |remain )closed|will not open|closed all day)\b", lowered)
+        if bool(full) == bool(early):
             continue
-
-        parsed_date = None
-        match = iso_pattern.search(text)
-        if match:
-            try:
-                parsed_date = date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-            except ValueError:
-                parsed_date = None
-        if parsed_date is None:
-            match = month_pattern.search(text)
-            if match:
-                month = month_names.index(match.group(1).title()) + 1
-                try:
-                    parsed_date = date(int(match.group(3)), month, int(match.group(2)))
-                except ValueError:
-                    parsed_date = None
-        if parsed_date is None:
+        try:
+            days = {date(*map(int, m.groups())) for m in iso_pattern.finditer(text)}
+            days.update(date(int(m[3]), month_names.index(m[1].title()) + 1, int(m[2]))
+                        for m in month_pattern.finditer(text))
+        except ValueError:
             continue
-
+        if len(days) != 1:
+            continue
         early_close = None
-        early_time_match = re.search(
-            r"\b([12]?\d):([0-5]\d)\s*(a\.?m\.?|p\.?m\.?)\b",
-            lowered,
-        )
-        if early_time_match and re.search(r"\b(?:early close|close early|closes early)\b", lowered):
-            hour = int(early_time_match.group(1))
-            minute = int(early_time_match.group(2) or 0)
-            meridiem = early_time_match.group(3)
-            if meridiem and "p" in meridiem and hour < 12:
-                hour += 12
-            if meridiem and "a" in meridiem and hour == 12:
-                hour = 0
-            if 1 <= hour <= 23:
-                early_close = time(hour, minute)
-        if early_close is None and re.search(r"\b(?:closed all day|markets? closed|will remain closed|will be closed|not open)\b", lowered):
-            early_close = None
-        source = str(item.get("url") or item.get("title") or "news source")
-        notices.append(ExchangeClosureNotice(parsed_date, early_close, source[:300]))
+        if early:
+            # An incomplete early-close notice must not become a full closure.
+            match = re.match(r"\s+at\s+(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*([ap])\.?m\b", lowered[early.end():])
+            if not match or re.search(r"\b(?:pt|pst|pdt|mt|mst|mdt|ct|cst|cdt|utc|gmt)\b", lowered):
+                continue
+            hour = int(match[1]) % 12 + (12 if match[3] == "p" else 0)
+            early_close = time(hour, int(match[2] or 0))
+            if not time(9, 30) < early_close < time(16):
+                continue
+        notices.append(ExchangeClosureNotice(days.pop(), early_close, url[:300]))
 
-    unique: dict[tuple[date, time | None, str], ExchangeClosureNotice] = {
-        (notice.closed_date, notice.early_close, notice.source): notice for notice in notices
-    }
-    result = list(unique.values())
+    # Do not resolve contradictory notices by feed order.
+    by_day = {}
+    for notice in notices:
+        by_day.setdefault(notice.closed_date, {})[notice.early_close] = notice
+    result = [next(iter(group.values())) for group in by_day.values() if len(group) == 1]
     _MARKET_CLOSURE_CACHE[cache_key] = (wall_time.time(), result)
     return result
 
@@ -359,7 +351,9 @@ def fetch_news_sentiment(
             continue
         if not earliest <= published <= requested_at:
             continue
-        entries = item.get("ticker_sentiment", []) or []
+        entries = item.get("ticker_sentiment")
+        if not isinstance(entries, list):
+            continue
         for entry in entries:
             if not isinstance(entry, dict):
                 continue

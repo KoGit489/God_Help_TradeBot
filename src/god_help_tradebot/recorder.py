@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import copy
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -184,8 +184,35 @@ class SessionRecorder:
                                     allow_nan=False) + "\n")
         self._seed_day = when.date()
 
-    def follow_candidates(self, broker: Any, when: datetime, now_provider: Any = None) -> None:
-        """Follow three observed alternatives after protection; use the real timestamped book endpoint."""
+    def _stream_books(self, symbols, when, session):
+        """Copy only fresh, already received, unambiguous sandbox depth. Never wait on the writer."""
+        from .execution_evidence import fresh, observed_quote
+        from .ranking_books import STREAM
+
+        tape = getattr(self.shadow, "execution_tape", None)
+        if tape is None or tape.session != session or not tape.lock.acquire(blocking=False):
+            return []
+        try:
+            histories = {symbol: tuple(tape.recent.get(symbol, ())) for symbol in symbols}
+        finally:
+            tape.lock.release()
+        result = []
+        for symbol, history in histories.items():
+            available = [(stamp, book) for stamp, received, source, book in history
+                         if source == STREAM and session.market_open <= stamp <= received <= when
+                         and fresh(stamp, when, 12)]
+            if not available:
+                continue
+            stamp, book = max(available, key=lambda item: item[0])
+            if any(other != book for at, other in available if at == stamp):
+                continue
+            quote = observed_quote(book, when)
+            if quote and quote.symbol == symbol and quote.asof == stamp:
+                result.append(quote)
+        return result
+
+    def follow_candidates(self, broker: Any, when: datetime, now_provider: Any = None, *, stream_only=False) -> None:
+        """Follow three observed alternatives after protection without blocking critical order windows."""
         from .execution_evidence import executable
 
         session = get_trading_session(when.date())
@@ -196,14 +223,19 @@ class SessionRecorder:
         self._watch_at = when
         due = [symbol for symbol in self.watched if symbol not in self._last_book
                or not 0 <= (when - self._last_book[symbol]).total_seconds() < 8]
-        quotes = []
-        reserve = 12 if when < session.market_open + REDUCED_WINDOW else 6
-        for symbol in due:
-            if hasattr(broker, "depth_available") and not broker.depth_available(reserve=reserve):
-                break
-            quotes.append(broker.get_execution_quote(symbol))
+        quotes = self._stream_books(due, when, session) if stream_only else []
+        if not stream_only:
+            reserve = 12 if when < session.market_open + REDUCED_WINDOW else 6
+            for symbol in due:
+                if hasattr(broker, "depth_available") and not broker.depth_available(reserve=reserve):
+                    break
+                quote = broker.get_execution_quote(symbol)
+                if quote is not None and quote.symbol == symbol:
+                    quotes.append(quote)
         observed_at = now_provider() if now_provider is not None else when
-        observed = [quote for quote in quotes if quote is not None and executable(quote, observed_at)]
+        observed = [quote for quote in quotes if executable(quote, observed_at)
+                    and session.market_open <= quote.asof < session.market_close
+                    and quote.asof > self._last_book.get(quote.symbol, session.market_open - timedelta(microseconds=1))]
         self.record_step(observed_at, [], observed)
         if (len(observed) < len(due)
                 and (self._warning_at is None or (when - self._warning_at).total_seconds() >= 60)):

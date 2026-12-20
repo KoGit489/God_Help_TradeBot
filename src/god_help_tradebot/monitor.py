@@ -370,11 +370,15 @@ class MonitorLoop:
                         opened_day=trading_period_day(datetime.fromisoformat(trade["opened_at"])).isoformat(),
                         overnight_hold=trade.get("overnight_hold") is True and trade["direction"] == "long",
                     )
-                    if trade["exit_quantity"] and any(
+                    has_protection = any(
                         order["symbol"] == symbol and order["role"] == "PROTECTION"
                         for order in self.performance_store.data["orders"].values()
-                    ):
-                        trigger = trade.get("exit_trigger") or "broker_stop_exit"
+                    )
+                    # A priced partial exit can reach the ledger just before
+                    # a crash, after the last working leg has disappeared.
+                    if trade["exit_quantity"] and (has_protection or (self.config.timed_trailing_mode and remaining > 0)):
+                        trigger = (trade.get("exit_trigger") or self.exit_plans[symbol].exit_trigger
+                                   or ("broker_stop_exit" if has_protection else "latched_exit"))
                         self.exit_plans[symbol] = dataclasses.replace(
                             self.exit_plans[symbol], liquidation_requested=True, exit_trigger=trigger)
                         self.performance_store.note_exit_trigger(symbol, trigger, "restored after a restart")
@@ -583,7 +587,8 @@ class MonitorLoop:
                 "protection_restored", symbol, f"{reason} after {max(0, self._now().timestamp() - gap[0]):.1f}s"))
 
     def _run_cycle(self, summary: LoopSummary) -> None:
-        if not self.protection_urgent:
+        from .schedule import execution_priority
+        if not self.protection_urgent and not (self.config.timed_trailing_mode and execution_priority(self._now())):
             self._maybe_refresh_exchange_calendar(summary)
         self._account_read(self._sync_orders)
         if self.performance_store is not None and self.performance_store.data.get("submission_uncertain"):
@@ -596,6 +601,16 @@ class MonitorLoop:
             self._reconcile_pending_entry(summary)
         self._log_fills(summary)
         positions = self._account_read(self.broker.get_positions)
+        if self.config.timed_trailing_mode and self.performance_store is not None:
+            # A single transiently empty position page must not strip a
+            # recorded holding of all its working protection or exit orders.
+            if any(trade["entry_quantity"] > trade["exit_quantity"]
+                   and not (positions.get(symbol) and positions[symbol].quantity)
+                   and (symbol in self._pending_exits or self._protection_orders(symbol))
+                   for symbol, trade in self.performance_store.data["active"].items()):
+                positions = self._account_read(self.broker.get_positions)
+                summary.events.append(LoopEvent("position_rechecked", "account",
+                                                "first positions read disagreed with outstanding exit coverage"))
         if self._placement.blocked:
             try:
                 verified = self._placement.reconcile(self.broker, self._now())
@@ -1939,9 +1954,22 @@ class MonitorLoop:
                     )
                 return order, requested
             except Exception as exc:
-                if not self._is_deterministic_rejection(exc) or not self._is_quantity_rejection(exc) or requested <= 1:
+                if not self._is_deterministic_rejection(exc):
                     raise
-                if self.config.timed_trailing_mode and not self._reduce_chunk(symbol, requested, exc, summary, "exit"):
+                smaller = self._is_quantity_rejection(exc) and requested > 1
+                if self.config.timed_trailing_mode:
+                    if smaller:
+                        self._reduce_chunk(symbol, requested, exc, summary, "exit")
+                    if self._exit_trading_session(symbol) == "CLOSED":
+                        raise _ExitReconciliationPending("session closed during exit submission") from exc
+                    if self._near_close(EXIT_BLOCK_RETRY_SECONDS) or getattr(exc, "retry_after", None) is not None:
+                        # A normal 120s rejection cooldown could consume the
+                        # entire closing minute. Recheck orders and positions
+                        # after a durable backoff, even for a smaller retry.
+                        delay = self._placement.pause(exc, self._now())
+                        raise _ExitReconciliationPending(
+                            f"market exit rejected ({_error_summary(exc)}); verify account after {delay:g}s") from exc
+                if not smaller:
                     raise
                 requested = max(1, requested // 2)
         raise RuntimeError(f"unable to submit exit for {symbol}")
@@ -2073,6 +2101,10 @@ class MonitorLoop:
 
     def _defer_exit(self, symbol: str, reason: str, summary: LoopSummary) -> None:
         delay = min(15, max(2, self._exit_retry.get(symbol, (0, 0))[1] * 2))
+        if self._near_close():
+            # Recheck acknowledgements promptly. Placement cooldowns and
+            # separate cancellation resend limits still constrain writes.
+            delay = 2
         self._exit_retry[symbol] = (self._now().timestamp() + delay, delay)
         summary.events.append(LoopEvent("exit_reconciliation_wait", symbol, f"{reason}; recheck in {delay}s"))
 
@@ -2082,6 +2114,13 @@ class MonitorLoop:
 
     def _blocked_exit_expires(self, session: str) -> bool:
         return self.config.daily_peak_mode and session == "CORE"
+
+    def _near_close(self, lead_seconds: float = 0.0) -> bool:
+        if not self.config.timed_trailing_mode:
+            return False
+        now = self._now().astimezone(EASTERN)
+        session = get_trading_session(now.date())
+        return session is not None and session.exit_time - timedelta(seconds=lead_seconds) <= now < session.market_close
 
     def _exit_retry_note(self, session: str) -> str:
         return f"will retry in {EXIT_BLOCK_RETRY_SECONDS:.0f}s" if self._blocked_exit_expires(session) else "will retry next session"
@@ -3682,7 +3721,12 @@ class MonitorLoop:
             if not status:
                 summary.events.append(LoopEvent("cancel_pending", symbol, "broker order status unavailable; reconciliation required"))
                 return False
-            if status not in WEBULL_STATUS_MAP and order_id not in self._cancel_requested:
+            # An acknowledged request can later return to working status.
+            # Retry only a confirmed working order, never a pending cancel.
+            clock = self._now().timestamp()
+            resend = (self.config.timed_trailing_mode and status in {"SUBMITTED", "PARTIAL_FILLED"}
+                      and clock - self._cancel_sent_at.get(order_id, 0.0) >= CANCEL_RESEND_SECONDS)
+            if status not in WEBULL_STATUS_MAP and (order_id not in self._cancel_requested or resend):
                 pending = status in {"PENDING_CANCEL", "PENDING_CANCELED", "CANCEL_PENDING", "CANCELLING", "CANCELING"}
                 if not pending:
                     try:
@@ -3692,6 +3736,9 @@ class MonitorLoop:
                             raise
                     finally:
                         order.status = OrderStatus.OPEN
+                        if self.config.timed_trailing_mode:
+                            self._cancel_sent_at[order_id] = clock
+                            self._cancel_requested.add(order_id)
                 self._cancel_requested.add(order_id)
                 if self.performance_store:
                     tracked = self.performance_store.data["orders"].get(self.performance_store.key(order))

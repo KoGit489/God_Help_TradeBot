@@ -20,7 +20,7 @@ from typing import Any, Callable, TypeGuard, TypedDict, cast
 from .broker import US_STOCK_CATEGORY, is_rate_limit_error, webull_error_code
 from .config import BotConfig
 from .orderflow import market_time
-from .patterns import Bar, bars_from_response
+from .patterns import Bar
 from .schedule import EASTERN, get_trading_session
 from .screen import MarketSnapshot, explosive_score, fallback_read_score, rank_opening_profiles, reach_ready
 
@@ -65,37 +65,53 @@ def _series(value: Any) -> TypeGuard[list[dict[str, Any]]]:
 
 def m5_bars(payload: Any, symbol: str) -> list[Bar]:
     """Validate one requested M5 series before assigning its evidence to a ticker."""
+    return history_bars(payload, symbol, "M5")
+
+
+def _unusable(row: dict[str, Any], live: bool) -> bool:
+    return bool(row.get("partial") or row.get("complete") is False or row.get("inferred")
+                or row.get("synthetic") or (live and row.get("delayed")))
+
+
+def _observed_values(row: dict[str, Any]) -> tuple[float, ...] | None:
+    """Never substitute zero for missing volume or convert booleans to prices."""
+    try:
+        raw = (row["open"], row["high"], row["low"], row["close"], row["volume"])
+        if any(isinstance(v, bool) for v in raw):
+            return None
+        values = tuple(map(float, raw))
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return None
+    return values if all(map(isfinite, values)) else None
+
+
+def history_bars(payload: Any, symbol: str, timespan: str, *, live: bool = False) -> list[Bar]:
+    """Check provider metadata at every level, including single-symbol pattern requests."""
     def matches(row: dict[str, Any]) -> bool:
         return (str(row.get("symbol", symbol)).upper() == symbol
-                and str(row.get("timespan", "M5")).upper() == "M5"
-                and not row.get("partial") and row.get("complete") is not False)
+                and str(row.get("timespan", timespan)).upper() == timespan
+                and not _unusable(row, live))
 
     if _object(payload):
         if not matches(payload):
-            raise ValueError("incomplete or mismatched M5 response")
+            raise ValueError(f"incomplete or mismatched {timespan} response")
         payload = payload.get("result", payload.get("data"))
     if not _series(payload) or len(payload) > 1:
-        raise ValueError("invalid M5 series")
+        raise ValueError(f"invalid {timespan} series")
     if not payload:
         return []
     group = payload[0]
     rows = group.get("result", group.get("data"))
     if (not matches(group) or not _series(rows) or len(rows) > 1200
             or any(not matches(row) for row in rows)):
-        raise ValueError("incomplete or mismatched M5 series")
-    # The generic parser substitutes zero for missing values. Never count these
-    # as observed volume, or a boolean as a price, in either live or archived data.
+        raise ValueError(f"incomplete or mismatched {timespan} series")
     valid = []
-    for row in rows:
-        try:
-            if all(not isinstance(row[k], bool) and isfinite(float(row[k]))
-                   for k in ("open", "high", "low", "close", "volume")):
-                valid.append(row)
-        except (KeyError, ValueError, TypeError, OverflowError):
-            continue
+    for row in reversed(rows):
+        if (values := _observed_values(row)) is not None:
+            valid.append(Bar(str(row.get("time", "")), *values))
     if rows and not valid:
-        raise ValueError("no usable M5 prices or volumes")
-    return bars_from_response([{"result": valid}])
+        raise ValueError(f"no usable {timespan} prices or volumes")
+    return valid
 
 
 def window(when: datetime) -> tuple[datetime, datetime] | None:
@@ -198,9 +214,10 @@ def validate(snapshot: MarketSnapshot, when: datetime | None = None) -> MarketSn
         return snapshot
     stamp = market_time(snapshot.selection_asof)
     if (snapshot.selection_rules != SELECTION_RULES or stamp is None
-            or (volume is not None and (not isfinite(volume) or volume < 0
+            or (volume is not None and (type(volume) not in (int, float) or not isfinite(volume) or volume < 0
+                                       or type(snapshot.selection_history_days) is not int
                                        or not MIN_HISTORY <= snapshot.selection_history_days <= MAX_HISTORY))
-            or (strength is not None and not isfinite(strength))):
+            or (strength is not None and (type(strength) not in (int, float) or not isfinite(strength)))):
         raise ValueError("invalid selection-signal evidence")
     if when is not None:
         bounds = window(when)
@@ -303,7 +320,7 @@ def history_priorities(snapshots: list[MarketSnapshot], config: BotConfig) -> tu
 def _batch_series(payload: Any, names: list[str]) -> dict[str, list[Bar]]:
     """Never infer ticker identity from position, nor merge duplicate or partial series."""
     if _object(payload):
-        if (payload.get("partial") or payload.get("complete") is False
+        if (_unusable(payload, live=True)
                 or str(payload.get("timespan", "M5")).upper() != "M5"
                 or ("symbol" in payload and names != [str(payload["symbol"]).upper()])):
             raise ValueError("incomplete batch")
@@ -320,7 +337,7 @@ def _batch_series(payload: Any, names: list[str]) -> dict[str, list[Bar]]:
     result: dict[str, list[Bar]] = {}
     for symbol, series in groups.items():
         try:
-            result[symbol] = m5_bars(series, symbol)
+            result[symbol] = history_bars(series, symbol, "M5", live=True)
         except (ValueError, TypeError, OverflowError):
             LOG.warning("[selection_signal_wait] %s invalid or duplicate M5 series", symbol)
     return result
@@ -532,7 +549,7 @@ class SelectionArchive:
                         raise ValueError("inflated page exceeds limit")
                     page = json.loads(raw)
                     rows = page.get("ohlcv")
-                    if (page.get("version") != 1 or page.get("source") != "Webull OpenAPI"
+                    if (_unusable(page, live=False) or page.get("version") != 1 or page.get("source") != "Webull OpenAPI"
                             or page.get("adjustment") != "unadjusted" or page.get("symbol") != symbol
                             or page.get("timespan") != "M5" or page.get("sessions") != ["PRE", "RTH"]
                             or not isinstance(rows, list) or len(rows) > 1200):
@@ -554,15 +571,17 @@ class SelectionArchive:
                 if path.stat().st_size > 2 * 1024 * 1024:
                     raise ValueError("selection archive page exceeds 2 MB")
                 page = json.loads(path.read_text(encoding="utf-8"))
-                if (page.get("source") != "Webull OpenAPI" or page.get("adjustment") != "unadjusted"
+                if (not _object(page) or _unusable(page, live=False)
+                        or page.get("source") != "Webull OpenAPI" or page.get("adjustment") != "unadjusted"
                         or page.get("symbol", symbol) != symbol or page.get("timespan", "M5") != "M5"):
                     continue
                 for row in page.get("bars", []):
+                    if not _object(row) or _unusable(row, live=False):
+                        continue
                     stamp = market_time(row.get("time"))
                     if (stamp is not None and row.get("symbol", symbol) == symbol
-                            and row.get("timespan", "M5") == "M5"):
+                            and row.get("timespan", "M5") == "M5" and (record := _observed_values(row)) is not None):
                         instant = stamp.timestamp()
-                        record = tuple(float(row[n]) for n in ("open", "high", "low", "close", "volume"))
                         if unique.setdefault(instant, record) != record:
                             conflicts.add(instant)
                 if len(unique) > 100_000:

@@ -362,9 +362,12 @@ class _Stream:
             if not keep_sample and not fast:
                 return
             item = _sample(topic, message, received, self.day.session, self.day.stream_roster())
-            if item and fast and not item[1]:
+            if item and topic == "quote" and not item[1]:
+                # Keep the normal sampled feed available for later chunks and
+                # the closing window without new subscriptions or REST calls.
                 self.day.alternatives.add(item[0]["quotes"][0], received, "webull_sandbox_stream")
-                self.fast_quotes[key] = received
+                if fast:
+                    self.fast_quotes[key] = received
             if item and keep_sample:
                 self.events.put_nowait(item)
                 self.last[key] = received

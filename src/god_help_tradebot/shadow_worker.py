@@ -6,6 +6,7 @@ import subprocess
 import sys
 from time import monotonic
 
+from .worker_health import WorkerWatchdog
 from .schedule import EASTERN, get_trading_session
 
 
@@ -15,6 +16,7 @@ class ShadowWorker:
         self.process = None
         self.next_check = self.next_download = 0
         self.stamp = None
+        self.watchdog = WorkerWatchdog("shadow companion", 600)
 
     def tick(self, when):
         clock = monotonic()
@@ -22,7 +24,7 @@ class ShadowWorker:
             return
         self.next_check = clock + 15
         if self.process is not None:
-            if self.process.poll() is None:
+            if self.watchdog.busy(self.process, clock):
                 return
             if self.process.returncode:
                 logging.getLogger("god_help_tradebot").warning("[shadow_gap] research companion exited %d",
@@ -41,14 +43,13 @@ class ShadowWorker:
             stamp = (file.name, file.stat().st_size, int(local.timestamp() // 60))
             if stamp == self.stamp:
                 return
-            self.stamp = stamp
             self.next_check = clock + 30
         else:
             if (clock < self.next_download or session and
                     session.market_open - timedelta(hours=1) <= local < session.market_close + timedelta(minutes=30)):
                 return
             mode = "download"
-            self.next_download = clock + 3600
+            self.next_download = clock + 60
             keys.update(("WEBULL_API_KEY", "WEBULL_API_SECRET", "APCA_API_KEY_ID", "APCA_API_SECRET_KEY"))
         # Never forward any account identifier. The live replay has no network credentials.
         self.process = subprocess.Popen(
@@ -56,6 +57,11 @@ class ShadowWorker:
              "--data", str(self.data), "--mode", mode], stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             env={k: v for k, v in os.environ.items() if k.upper() in keys})
+        self.watchdog.started(clock)
+        if mode == "live":
+            self.stamp = stamp
+        else:
+            self.next_download = clock + 3600
 
     def close(self):
         if self.process is not None and self.process.poll() is None:

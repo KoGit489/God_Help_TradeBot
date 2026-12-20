@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 from god_help_tradebot.worldnews import (
     MarketNewsReport,
     fetch_market_news,
@@ -19,7 +21,8 @@ class _FakeResponse:
 
 
 def _item(sentiment: float):
-    return {"title": "macro headline", "overall_sentiment_score": str(sentiment)}
+    return {"title": "macro headline", "overall_sentiment_score": str(sentiment),
+            "time_published": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")}
 
 
 def test_market_news_scores_bullish_backdrop(monkeypatch) -> None:

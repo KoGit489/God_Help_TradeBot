@@ -47,36 +47,29 @@ class ConfirmationReport:
 HOSTILE_TAPE_PENALTY = 0.03
 
 
-def _float(value: Any) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return 0.0
+def _first_record(response: Any, symbol: str) -> dict[str, Any] | None:
+    """An endpoint may return a bare record, a list or a data wrapper."""
+    if getattr(response, "status_code", 200) != 200:
+        return None
 
+    def matches(row: Any) -> bool:
+        return (isinstance(row, dict) and str(row.get("symbol", symbol)).upper() == symbol.upper()
+                and not row.get("partial") and row.get("complete") is not False)
 
-def _records(response: Any) -> list[dict[str, Any]]:
     payload = response.json()
-    if isinstance(payload, dict):
-        payload = payload.get("data", [])
-    if not isinstance(payload, list):
-        return []
-    return [item for item in payload if isinstance(item, dict)]
-
-
-def _first_record(response: Any) -> dict[str, Any] | None:
-    """Return the first record whether the payload is a list or a single dict."""
-    payload = response.json()
-    if isinstance(payload, dict):
-        data = payload.get("data")
-        if isinstance(data, dict):
-            return data
-        if isinstance(data, list):
-            return data[0] if data else None
-        # Some endpoints return the record itself without a data wrapper.
-        return payload if payload else None
+    if isinstance(payload, dict) and "data" in payload:
+        if not matches(payload):
+            return None
+        payload = payload["data"]
     if isinstance(payload, list):
-        return payload[0] if payload and isinstance(payload[0], dict) else None
-    return None
+        payload = payload[0] if payload else None
+    return payload if matches(payload) else None
+
+
+def _valid_report(report: Any, symbol: str | None = None) -> bool:
+    score = getattr(report, "score", None)
+    return (type(score) in (int, float) and 0 <= score <= 1
+            and (symbol is None or str(getattr(report, "symbol", symbol)).upper() == symbol.upper()))
 
 
 def capital_flow_score(broker: WebullSandboxBroker, symbol: str) -> tuple[float, float | None, float]:
@@ -86,24 +79,25 @@ def capital_flow_score(broker: WebullSandboxBroker, symbol: str) -> tuple[float,
     share of large inflow within total large flow; None when unavailable.
     """
     try:
-        records = _records(broker.session.data_client.fundamentals.get_capital_flow(symbol, US_STOCK_CATEGORY, count=1))
+        response = broker.session.data_client.fundamentals.get_capital_flow(symbol, US_STOCK_CATEGORY, count=1)
+        record = _first_record(response, symbol)
+        if not record:
+            return 0.5, None, 0.0
+        # Treat missing amounts as unknown. Substituting zero for missing outflow
+        # would otherwise turn a partial record into a perfect bullish signal.
+        amounts = [record[key] for key in ("large_in", "large_out", "medium_in", "medium_out", "small_in", "small_out")]
+        if any(isinstance(v, bool) or not isfinite(float(v)) or float(v) < 0 for v in amounts):
+            return 0.5, None, 0.0
+        large_in, large_out, medium_in, medium_out, small_in, small_out = map(float, amounts)
     except Exception:
         return 0.5, None, 0.0
-    if not records:
-        return 0.5, None, 0.0
-
-    record = records[0]
-    large_in = _float(record.get("large_in"))
-    large_out = _float(record.get("large_out"))
-    medium_in = _float(record.get("medium_in"))
-    medium_out = _float(record.get("medium_out"))
-    small_in = _float(record.get("small_in"))
-    small_out = _float(record.get("small_out"))
 
     total_large = large_in + large_out
     large_ratio = (large_in / total_large) if total_large > 0 else None
     net_flow = (large_in + medium_in + small_in) - (large_out + medium_out + small_out)
 
+    if not isfinite(total_large) or not isfinite(net_flow):
+        return 0.5, None, 0.0
     if large_ratio is None:
         return 0.5, None, net_flow
     # Map 0..1 ratio onto a 0..1 score where 0.5+ (more in than out) scores above half.
@@ -114,7 +108,7 @@ def _rating_shares(broker: WebullSandboxBroker, symbol: str) -> tuple[float | No
     """Count explicit recommendations. A hold is neither a buy nor a sell."""
     try:
         response = broker.session.data_client.instrument.get_analyst_rating(symbol, US_STOCK_CATEGORY)
-        rating = _first_record(response)
+        rating = _first_record(response, symbol)
     except Exception:
         return None, None
     if not rating:
@@ -171,6 +165,9 @@ def confirm_candidate(
         provider = news_provider or fetch_news_sentiment
         try:
             report = provider(symbol)
+            if (not _valid_report(report, symbol) or type(report.article_count) is not int
+                    or report.article_count < 0 or (report.article_count == 0 and report.score != 0.5)):
+                raise ValueError("invalid ticker news report")
             news_score = report.score
             news_articles = report.article_count
             if isinstance(report, NewsReport):
@@ -188,7 +185,8 @@ def confirm_candidate(
                 market = fetch_market_news()
             except Exception:
                 market = None
-        if market is not None:
+        if (market is not None and _valid_report(market) and type(market.article_count) is int
+                and market.article_count >= 0):
             market_score = market.score
             market_articles = market.article_count
             # A hostile macro backdrop raises the bar; a favorable one lowers it.
@@ -202,7 +200,7 @@ def confirm_candidate(
         provider = pattern_provider or (lambda s: pattern_score_for_symbol(broker, s))
         try:
             pattern = provider(symbol)
-            if pattern.has_data and pattern.pattern is not None:
+            if _valid_report(pattern, symbol) and pattern.has_data and pattern.pattern is not None:
                 pattern_score = pattern.score
                 pattern_name = pattern.pattern
         except Exception:
@@ -290,6 +288,9 @@ def confirm_candidate_bearish(
         provider = news_provider or fetch_news_sentiment
         try:
             report = provider(symbol)
+            if (not _valid_report(report, symbol) or type(report.article_count) is not int
+                    or report.article_count < 0 or (report.article_count == 0 and report.score != 0.5)):
+                raise ValueError("invalid ticker news report")
             # Bearish news is the inverse of the bullish sentiment score.
             news_score = round(1.0 - report.score, 4)
             news_articles = report.article_count
@@ -308,7 +309,8 @@ def confirm_candidate_bearish(
                 market = fetch_market_news()
             except Exception:
                 market = None
-        if market is not None:
+        if (market is not None and _valid_report(market) and type(market.article_count) is int
+                and market.article_count >= 0):
             market_score = market.score
             market_articles = market.article_count
             # A hostile backdrop (score < 0.5) helps shorts: lower the bar.
@@ -322,7 +324,7 @@ def confirm_candidate_bearish(
         provider = pattern_provider or (lambda s: bear_pattern_score_for_symbol(broker, s))
         try:
             pattern = provider(symbol)
-            if pattern.has_data and pattern.pattern is not None:
+            if _valid_report(pattern, symbol) and pattern.has_data and pattern.pattern is not None:
                 pattern_score = pattern.score
                 pattern_name = pattern.pattern
         except Exception:

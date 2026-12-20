@@ -28,7 +28,7 @@ GLOBAL_TOPICS = (
     "finance",
 )
 MARKET_RSS_SYMBOLS = "SPY,QQQ,DIA"
-_MARKET_RSS_LOOKBACK = timedelta(hours=24)
+_MARKET_LOOKBACK = timedelta(hours=24)
 
 # Cache the broad market backdrop briefly so rapid successive candidate checks
 # don't hammer the rate-limited API for identical macro news.
@@ -55,11 +55,10 @@ def _label(score: float) -> str:
     return "neutral"
 
 
-def _rss_market_report(now: float) -> MarketNewsReport:
-    latest = datetime.now(timezone.utc)
-    headlines = _news.fetch_rss_headlines(MARKET_RSS_SYMBOLS, earliest=latest - _MARKET_RSS_LOOKBACK, latest=latest)
+def _rss_market_report(now: float, latest: datetime) -> MarketNewsReport:
+    headlines = _news.fetch_rss_headlines(MARKET_RSS_SYMBOLS, earliest=latest - _MARKET_LOOKBACK, latest=latest)
     if not headlines:
-        return MarketNewsReport(0.5, 0, None, 0, 0, 0)
+        return _cache_empty(now)
     scores = [_news.headline_sentiment(text) for _, text in headlines]
     labels = [_label(score) for score in scores]
     average = sum(scores) / len(scores)
@@ -68,6 +67,12 @@ def _rss_market_report(now: float) -> MarketNewsReport:
                               source="yahoo_rss")
     _cache["at"] = now
     _cache["report"] = report
+    return report
+
+
+def _cache_empty(now: float) -> MarketNewsReport:
+    report = MarketNewsReport(0.5, 0, None, 0, 0, 0)
+    _cache.update(at=now, report=report)
     return report
 
 
@@ -85,9 +90,10 @@ def fetch_market_news(
         return cached
 
     key = api_key or _env_api_key() or "demo"
-
+    latest = datetime.now(timezone.utc)
+    earliest = latest - _MARKET_LOOKBACK
     if time.time() < _news._SOURCE_STATE["av_blocked_until"]:
-        return _rss_market_report(now)
+        return _rss_market_report(now, latest)
     try:
         response = requests.get(
             NEWS_ENDPOINT,
@@ -97,27 +103,32 @@ def fetch_market_news(
                 "apikey": key,
                 "limit": str(limit),
                 "sort": "RELEVANCE",
+                "time_from": earliest.strftime("%Y%m%dT%H%M"),
             },
             timeout=timeout,
         )
         response.raise_for_status()
         payload = response.json()
     except Exception:
-        return _rss_market_report(now)
+        return _rss_market_report(now, latest)
 
     feed = payload.get("feed") if isinstance(payload, dict) else None
     if not isinstance(feed, list):
         if _news.alpha_vantage_unavailable(payload):
             _news._SOURCE_STATE["av_blocked_until"] = time.time() + _news._AV_UNAVAILABLE_SECONDS
-        return _rss_market_report(now)
+        return _rss_market_report(now, latest)
 
     scores: list[float] = []
     bullish = bearish = neutral = 0
     for item in feed:
         if not isinstance(item, dict):
             continue
+        try:
+            published = datetime.strptime(item.get("time_published"), _news._NEWS_TIME_FORMAT).replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            continue
         score = _float(item.get("overall_sentiment_score"))
-        if score is None:
+        if not earliest <= published <= latest or score is None or not -1 <= score <= 1:
             continue
         scores.append(score)
         label = _label(score)
@@ -130,7 +141,7 @@ def fetch_market_news(
 
     count = len(scores)
     if count == 0:
-        return MarketNewsReport(0.5, 0, None, 0, 0, 0)
+        return _cache_empty(now)
 
     average = sum(scores) / count
     # Map [-1, 1] to [0, 1]; 0.5 is a neutral backdrop.

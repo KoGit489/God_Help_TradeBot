@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import math
 import os
 import tempfile
@@ -18,6 +19,7 @@ from .execution_evidence import ENTRY_CHAIN_SECONDS, entry_book_symbols, entry_r
 from .logger_evidence import LOGGER_RULES, MAIN_SIDES, MODELED_FEE_PER_SHARE, main_by_side, net_pnl
 from . import ranking_policy
 from .risk import MAX_SHARE_REDUCTIONS, OPENING_CHUNK_LIMIT
+from .worker_health import WorkerWatchdog
 from .schedule import EASTERN, ENTRY_WINDOW_DESCRIPTION, entry_window_open, order_window_open
 from .screen import reach_ready
 from .selection_policy import SELECTION_POLICY_RULES
@@ -34,7 +36,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "joint-selection-execution-v37"
+EXECUTION_RULES = "joint-selection-execution-v38"
 MIN_MAIN_TRADES = 5  # one complete main logger batch per evaluation period
 MIN_SIDE_PERIODS = 2  # across the three walk-forward periods, holdout and prospective shadow
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
@@ -1009,19 +1011,25 @@ class ResearchWorker:
         self.data = data
         self.log_dir = log_dir or root
         self.process = None
-        self.last_launch = 0.0
+        self.watchdog = WorkerWatchdog("hourly research", 3600)
+        self.next_launch = 0.0
 
     def tick(self, config: BotConfig) -> None:
         import subprocess
         import sys
         import time
 
-        if self.process is not None and self.process.poll() is None:
-            return
         clock = time.monotonic()
-        if self.last_launch and clock - self.last_launch < 3600:
+        if self.watchdog.busy(self.process, clock):
             return
-        self.last_launch = clock
+        if self.process is not None:
+            if getattr(self.process, "returncode", 0):
+                logging.getLogger("god_help_tradebot").warning(
+                    "[research_wait] hourly worker exited %d", self.process.returncode)
+            self.process = None
+        if clock < self.next_launch:
+            return
+        self.next_launch = clock + 60  # Startup failure should not lose the entire hour.
         config = regular_session_strategy(config)
         pipeline = ResearchPipeline(self.root, self.data)
         pipeline.initialize(config)
@@ -1032,6 +1040,8 @@ class ResearchWorker:
             self.process = subprocess.Popen([sys.executable, "-m", "god_help_tradebot.research", "--root", str(self.root), "--data", str(self.data),
                                              "--log-dir", str(self.log_dir), "--worker-summary"],
                                             stdin=subprocess.DEVNULL, stdout=output, stderr=output, env=environment)
+        self.watchdog.started(clock)
+        self.next_launch = clock + 3600
 
     def close(self) -> None:
         if self.process is not None and self.process.poll() is None:

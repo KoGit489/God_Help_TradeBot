@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import lru_cache
 import json
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -86,12 +87,21 @@ def order_window_open(now: datetime) -> bool:
     return session is not None and session.market_open <= now < session.exit_time
 
 
+def execution_priority(now: datetime) -> bool:
+    """Keep optional blocking work off the paper loop at the bell and into liquidation."""
+    local = now.astimezone(EASTERN)
+    session = get_trading_session(local.date())
+    return session is not None and (
+        session.market_open - timedelta(minutes=1) <= local < session.market_open + REDUCED_WINDOW
+        or session.exit_time - timedelta(minutes=1) <= local < session.market_close)
+
+
 def opening_entry(now: datetime, *, reduced: bool = False) -> bool:
     """Only a campaign halved after a definite entry share refusal gets the longer window."""
     local = now.astimezone(EASTERN)
     session = get_trading_session(local.date())
     duration = REDUCED_WINDOW if reduced else OPENING_WINDOW
-    return session is not None and session.market_open <= local < session.market_open + duration
+    return session is not None and session.market_open <= local < min(session.market_open + duration, session.exit_time)
 
 
 def fallback_entry(now: datetime) -> bool:
@@ -109,7 +119,7 @@ def opening_scan(now: datetime, lead_minutes: int) -> bool:
     local = now.astimezone(EASTERN)
     session = get_trading_session(local.date())
     return (session is not None and session.market_open - timedelta(minutes=lead_minutes) <= local
-            < session.market_open + OPENING_WINDOW)
+            < min(session.market_open + OPENING_WINDOW, session.exit_time))
 
 
 def last_trading_minute(day: date) -> datetime | None:
@@ -165,7 +175,8 @@ def _new_year_holiday(year: int) -> date | None:
     return day
 
 
-def _holidays(year: int) -> set[date]:
+@lru_cache(maxsize=32)
+def _holidays(year: int) -> frozenset[date]:
     new_year = _new_year_holiday(year)
     independence = _observed(date(year, 7, 4))
     christmas = _observed(date(year, 12, 25))
@@ -195,8 +206,9 @@ def _holidays(year: int) -> set[date]:
     if year >= 2022:
         holidays.add(juneteenth)
     holidays.difference_update(_known_early_close_dates(year))
-    holidays.update(_load_override_calendar().get("closed_dates", set()))
-    return {day for day in holidays if day.year == year}
+    if year == 2025:
+        holidays.add(date(2025, 1, 9))  # NYSE national day of mourning
+    return frozenset(day for day in holidays if day.year == year)
 
 
 def _thanksgiving(year: int) -> date:
@@ -216,12 +228,6 @@ def _known_early_close_dates(year: int) -> set[date]:
     return dates
 
 
-def _early_close(day: date) -> bool:
-    if day.isoformat() in _load_override_calendar().get("early_close_dates", {}):
-        return True
-    return day in _known_early_close_dates(day.year)
-
-
 def _exchange_calendar_path() -> Path:
     return Path.cwd() / "exchange_calendar.json"
 
@@ -232,14 +238,17 @@ def _load_override_calendar() -> dict[str, Any]:
         return {"closed_dates": set(), "early_close_dates": {}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data.get("closed_dates", []), list) or not isinstance(data.get("early_close_dates", {}), dict):
+            raise ValueError("invalid calendar override shape")
         closed = {date.fromisoformat(value) for value in data.get("closed_dates", []) if isinstance(value, str)}
         early = {value: str(close).replace(".", ":") for value, close in data.get("early_close_dates", {}).items() if isinstance(value, str) and isinstance(close, str)}
         if len(closed) != len(data.get("closed_dates", [])) or len(early) != len(data.get("early_close_dates", {})):
             raise ValueError("invalid calendar override entries")
         for day, close in early.items():
-            date.fromisoformat(day)
+            if date.fromisoformat(day).isoformat() != day:
+                raise ValueError("noncanonical early close date")
             parsed = time.fromisoformat(close)
-            if parsed.tzinfo is not None or not time(9, 30) < parsed <= time(16):
+            if parsed.tzinfo is not None or parsed.second or parsed.microsecond or not time(9, 30) < parsed <= time(16):
                 raise ValueError("invalid regular-session close")
         return {"closed_dates": closed, "early_close_dates": early}
     except (OSError, ValueError, TypeError, AttributeError) as error:
@@ -252,9 +261,14 @@ def apply_verified_closure_update(closed_dates: set[date] | None = None, early_c
     closed = set(current["closed_dates"])
     early = dict(current["early_close_dates"])
     if closed_dates:
+        if any(type(day) is not date for day in closed_dates):
+            raise ValueError("invalid calendar day")
         closed.update(closed_dates)
     if early_close_dates:
         for day, close_time in early_close_dates.items():
+            if (type(day) is not date or type(close_time) is not time or close_time.tzinfo is not None
+                    or close_time.second or close_time.microsecond or not time(9, 30) < close_time <= time(16)):
+                raise ValueError("invalid calendar change")
             early[day.isoformat()] = close_time.isoformat(timespec="minutes")
     payload = {
         "closed_dates": sorted(day.isoformat() for day in closed),
@@ -262,8 +276,10 @@ def apply_verified_closure_update(closed_dates: set[date] | None = None, early_c
     }
     new_entries = (
         len(set(closed_dates or set()) - set(current["closed_dates"]))
-        + len(set(early_close_dates or {}) - set(current["early_close_dates"]))
+        + sum(current["early_close_dates"].get(day) != close for day, close in early.items())
     )
+    if not new_entries:
+        return 0
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
@@ -295,11 +311,12 @@ def get_trading_session(session_date: date) -> TradingSession | None:
 def _trading_session(session_date: date) -> TradingSession | None:
     if session_date.weekday() >= 5 or session_date in _holidays(session_date.year):
         return None
-    if session_date.isoformat() in _load_override_calendar().get("early_close_dates", {}):
-        close_text = _load_override_calendar()["early_close_dates"][session_date.isoformat()]
-        close = time.fromisoformat(close_text)
-    else:
-        close = time(13 if _early_close(session_date) else 16)
+    calendar = _load_override_calendar()
+    if session_date in calendar["closed_dates"]:
+        return None
+    close_text = calendar["early_close_dates"].get(session_date.isoformat())
+    close = time.fromisoformat(close_text) if close_text else time(
+        13 if session_date in _known_early_close_dates(session_date.year) else 16)
     return TradingSession(
         session_date,
         datetime.combine(session_date, time(9, 30), EASTERN),

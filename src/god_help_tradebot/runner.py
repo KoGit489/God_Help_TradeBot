@@ -25,7 +25,7 @@ from .monitor import ENTRY_ATTEMPTS_PER_CYCLE, FALLBACK_MIN_VOLUME, LoopEvent, L
 from .recorder import SessionRecorder, list_recorded_days
 from .state import StateStore, EquityPerformanceStore
 from .study import load_study_state, run_study, save_study_state, write_config_file
-from .schedule import EASTERN, ENTRY_WINDOW_DESCRIPTION, REDUCED_WINDOW, get_trading_session, opening_entry
+from .schedule import EASTERN, ENTRY_WINDOW_DESCRIPTION, get_trading_session, opening_entry, execution_priority
 from .topmovers import MoverListArchive
 
 LOG_FILE = Path("bot.log")
@@ -515,14 +515,13 @@ def run_bot(
                 break
             defer_background = getattr(loop, "protection_urgent", False)
             if config.timed_trailing_mode:
-                now = loop._now().astimezone(EASTERN)
-                session = get_trading_session(now.date())
-                defer_background = defer_background or session is not None and (
-                    session.market_open - timedelta(minutes=1) <= now < session.market_open + REDUCED_WINDOW
-                    or session.exit_time - timedelta(minutes=1) <= now < session.market_close)
+                defer_background = defer_background or execution_priority(loop._now())
             if execution_controller is not None and not loop._account_recovery_required and not defer_background:
                 try:
                     execution_controller.tick(loop, summary)
+                except Exception as error:
+                    logger.warning("[research_wait] %s: promotion check unavailable; execution continues", type(error).__name__)
+                try:
                     research_worker.tick(execution_controller.configured_baseline(loop))
                 except Exception as error:
                     logger.warning("[research_wait] %s: research error; account execution continues", type(error).__name__)
@@ -536,7 +535,9 @@ def run_bot(
                     logger.warning("[research_wait] %s: strategy-lab sync error; account execution continues", type(error).__name__)
             loop.run_once(summary)
             urgent = getattr(loop, "protection_urgent", False)
-            defer_background = defer_background or urgent
+            # A slow poll can cross the opening or closing boundary.
+            defer_background = (defer_background or urgent
+                                or config.timed_trailing_mode and execution_priority(loop._now()))
             if shadow is not None and not urgent:
                 try:
                     moment = loop._now().astimezone(EASTERN)
@@ -553,7 +554,7 @@ def run_bot(
             if (config.timed_trailing_mode and loop.recorder is not None and isinstance(broker, WebullSandboxBroker)
                     and not loop._account_recovery_required and not loop._consecutive_errors and not urgent):
                 try:
-                    loop.recorder.follow_candidates(broker, loop._now(), loop._now)
+                    loop.recorder.follow_candidates(broker, loop._now(), loop._now, stream_only=defer_background)
                 except Exception as error:
                     logger.warning("[research_capture_gap] %s; position management continues", type(error).__name__)
             if webull_history is not None and not loop._account_recovery_required and not defer_background:

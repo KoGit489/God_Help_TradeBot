@@ -97,11 +97,12 @@ class PaperBroker:
 
     def __init__(self, starting_cash: float) -> None:
         self.cash = Decimal(str(starting_cash))
-        if self.cash < 0:
+        if not self.cash.is_finite() or self.cash < 0:
             raise ValueError("starting_cash cannot be negative")
         self.realized_pnl = Decimal("0")
         self.positions: dict[str, Position] = {}
         self.orders: dict[int, PaperOrder] = {}
+        self._paper_covers: set[int] = set()
         self.last_quotes: dict[str, Quote] = {}
         # Symbols eligible for Webull's 20:00-04:00 overnight session (none by default).
         self.overnight_symbols: set[str] = set()
@@ -123,10 +124,11 @@ class PaperBroker:
         time_in_force: str = "DAY",
         client_order_id: str | None = None,
     ) -> PaperOrder:
-        if not symbol.strip():
+        symbol = symbol.strip().upper()
+        if not symbol:
             raise ValueError("symbol is required")
-        if quantity < 1:
-            raise ValueError("quantity must be positive")
+        if type(quantity) is not int or quantity < 1:
+            raise ValueError("quantity must be positive whole shares")
         if order_type is OrderType.LIMIT and limit_price is None:
             raise ValueError("limit_price is required for limit orders")
         if order_type is OrderType.STOP and stop_price is None:
@@ -145,6 +147,13 @@ class PaperBroker:
             client_order_id=client_order_id,
             broker_status="SUBMITTED",
         )
+        if any(price is not None and (not price.is_finite() or price <= 0)
+               for price in (order.limit_price, order.stop_price)):
+            raise ValueError("paper order prices must be finite and positive")
+        position = self.positions.get(order.symbol)
+        if side is OrderSide.BUY and position is not None and position.quantity < 0:
+            # Preserve cover intent even if another exit closes the short first.
+            self._paper_covers.add(order.order_id)
         self.orders[order.order_id] = order
         self._next_order_id += 1
         return order
@@ -156,8 +165,9 @@ class PaperBroker:
         stop_price: float,
         target_price: float,
     ) -> tuple[PaperOrder, PaperOrder]:
-        stop = self.submit_order(symbol, OrderSide.SELL, quantity, OrderType.STOP, stop_price=stop_price)
-        target = self.submit_order(symbol, OrderSide.SELL, quantity, OrderType.LIMIT, limit_price=target_price)
+        target, stop = self.submit_position_bracket(
+            symbol, OrderSide.SELL, quantity, take_profit=Decimal(str(target_price)), stop_loss=Decimal(str(stop_price))
+        )
         return stop, target
 
     def submit_position_bracket(
@@ -256,14 +266,16 @@ class PaperBroker:
         for order in list(self.orders.values()):
             if order.status is not OrderStatus.OPEN or order.symbol != quote.symbol.upper():
                 continue
-            if order.leg and order.side is OrderSide.BUY:
-                # A stale protective buy must never turn a previously covered short into a long.
+            if order.leg or order.order_id in self._paper_covers:
+                # A competing leg might have closed part or all of the position.
                 position = self.get_position(order.symbol)
-                if position is None or position.quantity >= 0:
+                held = position.quantity if position else 0
+                closing = -held if order.side is OrderSide.BUY else held
+                if closing <= 0:
                     self.cancel_order(order.order_id)
                     self._settle_combo(order)
                     continue
-                order.quantity = min(order.quantity, -position.quantity)
+                order.quantity = min(order.quantity, closing)
             fill_price = self._fill_price(order, quote)
             if fill_price is None:
                 continue
@@ -309,6 +321,7 @@ class PaperBroker:
             if position.quantity < 0:
                 # Buy-to-cover a short position.
                 cover = min(order.quantity, -position.quantity)
+                order.quantity = cover
                 self.cash -= fill_price * cover
                 self.realized_pnl += (position.average_price - fill_price) * cover
                 position.quantity += cover
@@ -326,6 +339,8 @@ class PaperBroker:
                 position.quantity = total_quantity
         elif order.side is OrderSide.SHORT:
             # Open/add to a short: proceeds credited, quantity goes negative.
+            if position.quantity > 0:
+                raise ValueError("paper short cannot offset an existing long")
             self.cash += fill_price * order.quantity
             existing = -position.quantity
             total_quantity = existing + order.quantity

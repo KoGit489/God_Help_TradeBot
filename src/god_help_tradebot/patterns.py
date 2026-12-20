@@ -10,6 +10,7 @@ Missing bar data degrades to neutral rather than failing the candidate.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
 from .broker import WebullSandboxBroker, US_STOCK_CATEGORY
@@ -109,7 +110,9 @@ def higher_lows_score(bars: list[Bar]) -> float:
         return 0.0
     recent = bars[-6:]
     lows = [b.low for b in recent]
-    rising = sum(1 for i in range(1, len(lows)) if lows[i] >= lows[i - 1])
+    rising = sum(1 for i in range(1, len(lows)) if lows[i] > lows[i - 1])
+    if not rising:
+        return 0.0
     stair = rising / (len(lows) - 1)
 
     drift = (recent[-1].close - recent[0].open) / recent[0].open if recent[0].open else 0.0
@@ -124,7 +127,7 @@ def breakout_score(bars: list[Bar]) -> float:
     prior = bars[:-1]
     last = bars[-1]
     prior_high = max(b.high for b in prior)
-    if prior_high <= 0 or last.close < prior_high:
+    if prior_high <= 0 or last.close <= prior_high:
         return 0.0
 
     prior_vol = _avg(b.volume for b in prior)
@@ -240,7 +243,9 @@ def lower_highs_score(bars: list[Bar]) -> float:
         return 0.0
     recent = bars[-6:]
     highs = [b.high for b in recent]
-    falling = sum(1 for i in range(1, len(highs)) if highs[i] <= highs[i - 1])
+    falling = sum(1 for i in range(1, len(highs)) if highs[i] < highs[i - 1])
+    if not falling:
+        return 0.0
     stair = falling / (len(highs) - 1)
 
     drift = (recent[0].open - recent[-1].close) / recent[0].open if recent[0].open else 0.0
@@ -255,7 +260,7 @@ def breakdown_score(bars: list[Bar]) -> float:
     prior = bars[:-1]
     last = bars[-1]
     prior_low = min(b.low for b in prior)
-    if prior_low <= 0 or last.close > prior_low:
+    if prior_low <= 0 or last.close >= prior_low:
         return 0.0
 
     prior_vol = _avg(b.volume for b in prior)
@@ -282,6 +287,43 @@ def detect_bear_pattern(bars: list[Bar], symbol: str) -> PatternReport:
     return PatternReport(symbol.upper(), best, best_name, f"{best_name} score {best}", has_data=True)
 
 
+def _signal_bars(broker: WebullSandboxBroker, symbol: str, timespan: str, bar_count: int) -> list[Bar]:
+    """Use completed, chronological prints for both trend checks and pattern scores."""
+    from .orderflow import market_time
+    from .selection_signals import BENCHMARKS, history_bars
+
+    symbol, timespan = symbol.upper(), timespan.upper()
+    category = "US_ETF" if symbol in BENCHMARKS else US_STOCK_CATEGORY
+    cutoff = datetime.now(timezone.utc)
+    try:
+        market = broker.session.data_client.market_data
+        options: dict[str, Any] = {"count": str(bar_count)}
+        if getattr(broker, "daily_peak_mode", False):
+            options.update(trading_sessions=["PRE", "RTH", "ATH", "OVN"], real_time_required=True)
+        batch = getattr(market, "get_batch_history_bar", None)
+        if callable(batch):
+            response = batch([symbol], category, timespan, **options)
+        else:
+            response = market.get_history_bar(symbol, category, timespan, **options)
+        if getattr(response, "status_code", 200) != 200:
+            return []
+        bars = history_bars(response.json(), symbol, timespan, live=True)
+        duration = timedelta(minutes=int(timespan[1:])) if timespan.startswith("M") else timedelta()
+        by_time: dict[datetime, Bar] = {}
+        for bar in bars:
+            stamp = market_time(bar.time)
+            if stamp is None or stamp + duration > cutoff or bar.volume <= 0:
+                continue
+            if bar.low <= 0 or bar.low > min(bar.open, bar.close) or bar.high < max(bar.open, bar.close):
+                return []
+            if stamp in by_time and by_time[stamp] != bar:
+                return []  # conflicting revisions cannot be ordered causally
+            by_time[stamp] = bar
+        return [by_time[t] for t in sorted(by_time)[-bar_count:]]
+    except Exception:
+        return []
+
+
 def bear_pattern_score_for_symbol(
     broker: WebullSandboxBroker,
     symbol: str,
@@ -290,14 +332,7 @@ def bear_pattern_score_for_symbol(
     bar_count: int = 30,
 ) -> PatternReport:
     """Fetch recent bars and run bearish pattern detection (5m default)."""
-    try:
-        response = broker.session.data_client.market_data.get_history_bar(
-            symbol.upper(), US_STOCK_CATEGORY, timespan, count=str(bar_count),
-            **({"trading_sessions": ["PRE", "RTH", "ATH", "OVN"], "real_time_required": True} if getattr(broker, "daily_peak_mode", False) else {}),
-        )
-        bars = bars_from_response(response.json())
-    except Exception:
-        bars = []
+    bars = _signal_bars(broker, symbol, timespan, bar_count)
     return detect_bear_pattern(bars, symbol)
 
 
@@ -309,14 +344,7 @@ def trend_direction(
     bar_count: int = 10,
 ) -> str | None:
     """Recent tape direction from 5m bars: 'up', 'down', or None when unknown."""
-    try:
-        response = broker.session.data_client.market_data.get_history_bar(
-            symbol.upper(), US_STOCK_CATEGORY, timespan, count=str(bar_count),
-            **({"trading_sessions": ["PRE", "RTH", "ATH", "OVN"], "real_time_required": True} if getattr(broker, "daily_peak_mode", False) else {}),
-        )
-        bars = bars_from_response(response.json())
-    except Exception:
-        return None
+    bars = _signal_bars(broker, symbol, timespan, bar_count)
     if len(bars) < 3:
         return None
     closes = [b.close for b in bars]
@@ -337,14 +365,7 @@ def pattern_score_for_symbol(
     bar_count: int = 30,
 ) -> PatternReport:
     """Fetch recent bars for a symbol and run pattern detection (5m default)."""
-    try:
-        response = broker.session.data_client.market_data.get_history_bar(
-            symbol.upper(), US_STOCK_CATEGORY, timespan, count=str(bar_count),
-            **({"trading_sessions": ["PRE", "RTH", "ATH", "OVN"], "real_time_required": True} if getattr(broker, "daily_peak_mode", False) else {}),
-        )
-        bars = bars_from_response(response.json())
-    except Exception:
-        bars = []
+    bars = _signal_bars(broker, symbol, timespan, bar_count)
     return detect_pattern(bars, symbol)
 
 
