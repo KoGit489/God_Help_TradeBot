@@ -50,14 +50,15 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
         "generated_at": moment.isoformat(), "status": "waiting_for_data", "days": days,
         "inventory": inventory, "published": {}, "starting_cash": starting_cash,
         "entry_policy": entry_policy(config),
+        "current_rankings": {"main": "ABCDEFG"[config.main_ranking], "fallback": "ABCDEFG"[config.fallback_ranking]},
         "exit_policy": ("Broker-held brackets per filled chunk use +30%/-10% for main and +4%/-2% for fallback. "
                         "The first leg to execute triggers liquidation of the remaining shares. "
                         "Anything still open receives a closing-minute market exit"),
         "limits": [
             "Execution paths measure sampled bid and ask excursions through the first exit. Hypothetical paths, "
             "paired alternatives and sealed validation blocks cannot change orders, logger results or promotion.",
-            "Finalist A-G trials in parallel_research use matched top-three rosters. Only original production "
-            "execution replays count here. No bar proxy or one-share trial satisfies a full-size execution gate.",
+            "Automatic ranking changes require separate full-size execution replays of A-G on recorded days. "
+            "Diagnostic bars, one-share results and shortlist hit rates cannot satisfy an execution gate.",
             "fixed policy audit, not a search for another target, stop percentage or closing exit",
             "observed quotes and the production monitor; a market exit can consume only fresh unused book depth "
             "when data ends; missing closing books or insufficient depth can leave an unresolved exit",
@@ -151,7 +152,7 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
     research = read_json(root / "report.json", {})
     report["joint_research"] = {key: research[key] for key in
                                 ("status", "reason", "training_search", "progress", "significance", "shadow",
-                                 "directional_evidence", "fallback_evidence")
+                                 "directional_evidence", "fallback_evidence", "ranking_tier", "ranking_evidence")
                                 if key in research and research.get("fixed_fingerprint") == fingerprint}
     summary = (f"{BRACKET_RULES} {report['status']} with main +30%/-10% and fallback +4%/-2% "
                "broker brackets, closing-minute market exit and four performance loggers")

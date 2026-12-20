@@ -218,6 +218,8 @@ def refresh(root: Path, data: Path, now: datetime, *, seconds: float = 90):
         {"main": observed, "fallback": fallback.pop("finalists", [])},
         {"main": bad.union(invalid), "fallback": bad.union(fallback.get("impaired_days", []))}, pending,
         schedules={"main": opening.get("session_days"), "fallback": history.get("session_days")})
+    from . import ranking_fit
+    payload["ranking_inputs"] = ranking_fit.capture(root, data, payload["finalist_research"])
     fallback["historical"] = ({k: v for k, v in history.items() if k != "forward_rows"} or
                               dict(status="waiting_for_history", promotion_eligible=False))
     # Preserve full inputs in the audit journal, keep both public reports compact.

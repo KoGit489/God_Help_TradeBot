@@ -114,6 +114,13 @@ class BotConfig:
     fallback_max_spread_percent: float = 5.0
     spread_cap_enabled: bool = True
 
+    # A=0 is the original ranking. Only the paper execution controller can
+    # activate a validated challenger. JSON strings keep frozen configs hashable.
+    main_ranking: int = 0
+    fallback_ranking: int = 0
+    main_rank_model: str = ""
+    fallback_rank_model: str = ""
+
     def accepts_price(self, price: float) -> bool:
         return isfinite(price) and price > 0 and (
             self.account_price_priority or self.min_symbol_price <= price <= self.max_symbol_price
@@ -125,6 +132,10 @@ class BotConfig:
         )
 
     def __post_init__(self) -> None:
+        for arm, model in ((self.main_ranking, self.main_rank_model), (self.fallback_ranking, self.fallback_rank_model)):
+            if (type(arm) is not int or arm not in range(7) or type(model) is not str
+                    or model and arm not in (3, 5, 6) or arm and self.paper_mode is not True):
+                raise ValueError("invalid paper ranking")
         if any(type(value) is not int or not 0 <= value <= 2
                for value in (self.selection_profile, self.confirmation_profile)):
             raise ValueError("signal profiles must be integers from 0 to 2")

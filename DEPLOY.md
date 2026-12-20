@@ -220,15 +220,59 @@ installed bot.
   Promotion still requires the existing training, fold, holdout, stress and prospective
   shadow gates; removing a cap is not evidence that the policy is profitable.
 
-### Joint selection research (current policy v10)
+### Joint selection research (current policy v11)
 
 This supersedes the execution-only and long-only research descriptions below.
 The 27 predeclared combinations use `selection_profile` and `confirmation_profile`
-(0 baseline, 1 volume/flow, 2 continuation/news), plus exit retry cadence. At most
-26 alternatives compete on training only; one winner proceeds to independent
-walk-forward folds, holdout, execution stresses, effect-size/bootstrap checks and
-at least eight later day-paired trades. A different ticker on the same session is a valid
-selection comparison. No holdout result is used to choose another candidate.
+(0 baseline, 1 volume/flow, 2 continuation/news), plus exit retry cadence.
+Six ranking challengers per tier bring the total to 39 settings including
+the incumbent. Only one training winner proceeds to three walk-forward
+periods, holdout, nine stresses, effect-size and bootstrap checks and
+at least eight later day-paired trades. Ranking trials also require ten
+matching dates for the changed tier in fresh shadow. Observed forward
+dates are reserved against future holdout reuse for ranking trials.
+
+#### Automatic paper ranking promotions
+
+A keeps the original order. B tests remaining movement, C stop survival,
+D target probability, E momentum persistence, F profitable closing potential
+and G the head-to-head winner. After promotion, A can challenge the new
+leader. Each ranking trial changes one tier and keeps all other parameters
+fixed. Main compares three distinct names of equal review priority before
+confirmation. It uses the original scan without waiting for later quotes.
+Fallback compares three executable finalists of equal priority after the
+usual price, affordability and direction checks. Mandatory participation
+retains its place in the search. Incomplete inputs preserve ordinary selection.
+
+D, F and G need estimates from complete 20-session blocks ending before
+the first training date. Main uses the original nomination inputs and
+one-share outcomes after the 15-second observation window. Fallback uses
+the first pre-entry directional rosters. Long and short estimates are
+separate. Each candidate keeps the same estimates throughout validation,
+shadow and activation. Preserve `research/shadow/inputs/`,
+`research/shadow/fits/` and the checksummed journals. Changed definitions
+start a new independent series. The controller checks the worker artifact
+against the current evidence manifest. One-share observations can train
+forecasts but cannot authorize a switch.
+
+Inspect `recorded.current_rankings` and `training_search.ranking_trials` in
+the execution report. The Strategy Lab mirrors progress in `joint_research`.
+The changed ranking needs full-position target hits on different picks.
+At least two pre-shadow periods and the new shadow must improve. The
+paired sign test adjusts for 39 settings. No ticker can provide over 20%
+of additional hits. Net gains must survive removal of the best day.
+The trial cannot drop incumbent trading dates or increase aggregate stops
+on switched picks. Check `ranking_evidence` for the result. All ordinary
+gates below still apply. Activation while flat and rollback after failed
+probation happen automatically.
+
+The recorder can retain separate validation and submission books for
+two alternatives in `decision_trace.ranking_books`. Each needs a distinct
+fresh stream tick received by the real checkpoint. Prepared opening picks
+use their earlier ranking and new opening checks. Late or missing quotes
+and unknown short availability cannot support promotion. Checkpoints never
+create fill ticks. The three-name watch prioritizes the paper submission
+and two alternatives. No extra orders are placed.
 
 Inspect `recorded.baseline_objectives` in the execution report and
 `baseline.target_objectives` in the Strategy Lab. Among training results that
@@ -309,11 +353,13 @@ deduplicated and conflicting prints excluded. Only historical rows without a ran
 field can be enriched during compaction. An explicitly unmeasured decision stays
 unmeasured. Bars alone cannot authorize a promotion.
 
-Startup must include `[joint_research_ready] rules=joint-signal-blends-v2`.
+Startup must include `[joint_research_ready] rules=joint-signal-blends-v2`
+and `[ranking_research_ready]` with both active ranking letters.
 `research/report.json` explains the current blocker; `strategy-lab.json` includes
-logger metrics and joint-search progress. Research rules `joint-selection-execution-v35`
+logger metrics and joint-search progress. Research rules `joint-selection-execution-v36`
 and logger rules `four-loggers-net-fallback-v5` invalidate prior replay results.
-Compaction stays at version 14. Starting `dual-session-v4` archives all prior
+Compaction stays at version 14. Policy v11 retains the current strategy
+epoch, logger batches and journals. The original change to `dual-session-v4` archives all prior
 review batches, adjustments and the active refinement once. All four review
 batches start fresh. Trades, fills, recorded data and existing log files stay
 available. An older review seed raises `review_seed_gaps` and cannot qualify
@@ -380,7 +426,8 @@ sections of both reports. All the following comparisons are diagnostic only.
   dependence can still affect this diagnostic. `repeated_for_review` requires
   two consecutive blocks with every date paired, diverse picks, an adjusted
   tail of at most 0.05, improved positive mean net return, no extra stops
-  and no worse drawdown. It grants no automatic approval.
+  and no worse drawdown. It grants no automatic approval. The separate
+  recorded ranking competition handles promotions.
 - `main_research.opening_discovery` compares 1, 3, 5, 10, 20 and all
   nominations against the broader known in-band universe. It tracks
   failed breakouts, lower highs, VWAP rejection, support breaks, selling

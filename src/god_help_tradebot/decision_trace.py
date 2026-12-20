@@ -15,6 +15,7 @@ class DecisionTrace:
         self.entry = None
         self.books = defaultdict(deque)
         self.spread = spread
+        self.alternates = {}
         try:
             self._load(raw, when, roster_at, allocation, final_books)
         except (TypeError, ValueError, ArithmeticError, KeyError, AttributeError):
@@ -51,13 +52,24 @@ class DecisionTrace:
                 if books != [last[2]]:
                     raise ValueError("paper submission book differs from final observed depth")
             self.entry = chosen
+            if not allocation and "ranking_books" in raw:
+                from . import ranking_books
+                try:
+                    observed = ranking_books.replay(raw, when)
+                    if not self.books.keys() & observed.keys():
+                        self.alternates = observed
+                except ranking_books.ERRORS:
+                    pass  # Missing or invalid alternate evidence can never repair the original decision.
 
     def take(self, stage: str, symbol: str, when: datetime):
         books = self.books.get((stage, symbol))
-        if not books:
+        if books:
+            quote, stamp = books.popleft()
+        elif (stage, symbol) in self.alternates:
+            quote, stamp = self.alternates.pop((stage, symbol))
+        else:
             self.gaps += 1
             return None, when
-        quote, stamp = books.popleft()
         if quote and self.spread != 1:
             mid = (quote.bid + quote.ask) / 2
             half = (quote.ask - quote.bid) * self.spread / 2

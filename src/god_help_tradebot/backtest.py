@@ -1350,7 +1350,9 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         {"main": not trade.get("fallback", False),
          **(fallback_outcomes(trade, fee) if trade.get("fallback") else main_outcomes(trade, fee))}
         for trade in completed]
+    from .ranking_policy import trace
     return {"target_objectives": objectives(graded_rows),
+            **({"ranking_trace": trace(config, loop.ranking_decisions)} if config.timed_trailing_mode else {}),
             "execution_paths": campaign_report(loop.campaign_paths.completed if loop.campaign_paths else []),
             **({"logger_evidence": evidence, "review_seed_gaps": seed_gap} if evidence is not None else {}),
             "borrow_gaps": loop.borrow_gaps, "main_by_side": sides, "decision_audit": audit,

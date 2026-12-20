@@ -51,9 +51,21 @@ class SessionRecorder:
         if decision_trace is not None:
             row["decision_trace"] = decision_trace
         if submitted is not None:
-            # Reserve the first slot for the actual pick, including a fallback outside the main cohort.
+            # Bind observed alternates to this submission, never to a later fill.
+            # Allocation chunks must not displace the original two watches.
+            alternatives = []
+            if not allocation and decision_trace and decision_trace.get("entry"):
+                from . import ranking_books
+                try:
+                    alternatives = list(ranking_books.nominees(decision_trace))
+                    captured = ranking_books.capture(decision_trace, when, getattr(self.shadow, "execution_tape", None))
+                    if captured:
+                        row["decision_trace"] = dict(decision_trace, ranking_books=captured)
+                except ranking_books.ERRORS:
+                    pass  # The original entry record remains authoritative.
             self._watch_day = when.date()
-            self.watched = dict.fromkeys([submitted.symbol, *(s for s in self.watched if s != submitted.symbol)][:3])
+            order = dict.fromkeys([submitted.symbol, *alternatives, *self.watched])
+            self.watched = dict.fromkeys(list(order)[:3])
             if submitted.side is OrderSide.SHORT:
                 # A successful HTTP submission alone is not a borrow decision. Join only to a later priced fill.
                 token = self._short_requests[submitted.order_id] = uuid4().hex

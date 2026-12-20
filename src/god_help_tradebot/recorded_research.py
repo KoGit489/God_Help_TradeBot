@@ -30,6 +30,7 @@ from datetime import datetime
 from typing import Any
 
 from .config import BotConfig
+from . import ranking_policy, ranking_evidence
 from .decision_trace import reliable
 from .backtest import research_strategy
 from .target_objective import holds_up, summarize_tier, training_key
@@ -267,7 +268,8 @@ def _begin(old: dict[str, Any], config: BotConfig) -> dict[str, Any]:
     """A clean experiment state that keeps what must outlive an experiment: burned holdouts and the last change."""
     return {"version": 1, "experiments": list(old.get("experiments", [])),
             "prior_holdout_end": old.get("tested_through") or old.get("prior_holdout_end"),
-            "last_change_day": old.get("last_change_day"), "execution_rules": EXECUTION_RULES,
+            "last_change_day": old.get("last_change_day"), "ranking_since": old.get("ranking_since"),
+            "execution_rules": EXECUTION_RULES,
             "fixed_fingerprint": fixed_fingerprint(config), "tier": "recorded",
             "history_bundle": old.get("history_bundle"), "recorded": old.get("recorded")}
 
@@ -301,11 +303,14 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
         }
         recorded.update(summary["replay_window"])
         recorded["entry_policy"] = entry_policy(config)
+        recorded["ranking_policy"] = ranking_policy.POLICY
+        recorded["current_rankings"] = {t: "ABCDEFG"[getattr(config, t + "_ranking")] for t in ranking_policy.TIERS}
         recorded["notes"] = [
             "Execution paths separate sampled movement from actual fills. Opening competitors, paper path "
             "diagnostics and prospective blocks in parallel_research are excluded from promotion evidence.",
-            "Finalist A-G comparisons are sealed separately by tier, side and time. Original execution evidence "
-            "is required for daily participation, drawdown, affordability, borrow, sizing and promotions.",
+            "Rankings A-G compete for promotion in separate full-size recorded execution trials. Sealed prior "
+            "periods may train estimates. Diagnostic results cannot replace execution, borrow, drawdown, "
+            "daily participation or paired prospective evidence.",
             "eligible days have a fresh in-band book matching a candidate in the main or fallback window. "
             "The opening rejection extension permits retries only. Purchases must fit simulated buying power",
             "ranked full-market ordinals in older recordings are not band ranks; unknown ranks stay unknown",
@@ -333,6 +338,8 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
     changed = _stamp_day(feedback.get("at")) if isinstance(feedback, dict) else None
     if changed and changed > (state.get("last_change_day") or ""):
         state["last_change_day"] = changed
+        if feedback.get("ranking_tier"):
+            state["ranking_since"] = changed
     pending = summary["pending_compaction"]
     if pending:
         done = summary["compacted_now"]
@@ -379,6 +386,8 @@ def _after_promotion(pipeline: Any, state: dict[str, Any], now: datetime, today:
         if not state.get("applied_at"):
             state["applied_at"] = now.isoformat()
             state["last_change_day"] = today.isoformat()
+            if state.get("ranking_tier"):
+                state["ranking_since"] = today.isoformat()
         return None
     waited = _since(pipeline.store, state.get("last_change_day"))
     if waited < gates["min_interval_days"]:
@@ -405,6 +414,13 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
     if config.timed_trailing_mode:
         from .recorded_history import seeded_window
         days = seeded_window(days[-180:])
+        # A new baseline cannot reproduce decisions made under a previous ranking.
+        # Retain all complete sessions of the current regime including gaps.
+        boundary = state.get("ranking_since")
+        if boundary:
+            days = [r for r in days if r["day"] > boundary]
+            if not days:
+                return _finish(pipeline, state, "blocked_data", "waiting for full sessions under the current ranking")
     eligible = [item["day"] for item in days if item["eligible"]]
     fingerprints = {item["day"]: item["fingerprint"] for item in days}
     pipeline.activity = "replaying the baseline over recorded days"
@@ -510,6 +526,24 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
         search["with_replay_errors"] += int(result["errors"] != 0)
         if acceptable(base_train, result, quotas["training"], logger_targets=config.timed_trailing_mode):
             candidates.append((result["net_pnl"], parameters, result))
+    # Keep the historical 27-way grid intact. Ranking candidates change one
+    # tier only, compete on the same training dates and share the single holdout.
+    if config.timed_trailing_mode and config.paper_mode:
+        trials = search["ranking_trials"] = {tier: {} for tier in ranking_policy.TIERS}
+        search["ranking_tested"] = 0
+        for tier, arm, parameters in ranking_policy.variants(pipeline.root, baseline_knobs, min(training)):
+            if parameters is None:
+                trials[tier][arm] = "waiting_for_prior_evidence"
+                continue
+            result = evaluate(pipeline, training, replace(config, **parameters), baseline=config)
+            search["ranking_tested"] += 1
+            part = dict(baseline=base_train, candidate=result)
+            passed = (acceptable(base_train, result, quotas["training"], logger_targets=True)
+                      and ranking_evidence.training_improved(tier, base_train, result)
+                      and ranking_policy.traced(tier, baseline_knobs, parameters, part, required=True))
+            trials[tier][arm] = "qualified" if passed else "insufficient_improvement"
+            if passed:
+                candidates.append((result["net_pnl"], parameters, result))
     search["identical_to_baseline"] = pipeline.work["skipped"] - skipped_before
     # Only now (a spent time budget above leaves the old state untouched) does the new experiment replace it.
     old, state = state, _begin(state, config)
@@ -519,7 +553,7 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
                  searched_through=max(plan["holdout"]), searched_knobs=baseline_knobs)
     if not candidates:
         return _finish(pipeline, state, "no_supported_refinement",
-                       f"searched {search['tested']} bounded variants on {len(training)} training days "
+                       f"searched {search['tested'] + search.get('ranking_tested', 0)} bounded variants on {len(training)} training days "
                        f"({base_train['trades']} trades): none beat the baseline on every training gate; the next search needs "
                        f"{gates['search_every_days']} more verified days", None)
     _, parameters, training_result = max(candidates, key=lambda item: (
@@ -535,6 +569,7 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
     state["window"] = window
     state["candidate"] = {"parameters": parameters, "selected_at": now.isoformat(), "dataset_fingerprint": fingerprint,
                           "version": _candidate_version(parameters, fingerprint, fixed_fingerprint(config)), "training": training_result}
+    state["ranking_tier"] = ranking_policy.change(baseline_knobs, parameters)
     state["tested_through"] = window["last_day"]  # the holdout is burned from selection on
     pipeline.save(state, "validating_walk_forward", reason="candidate selected on the training days; validating", progress=None)
     return advance(pipeline, state, config, now, recorded)
@@ -749,7 +784,9 @@ def _shadow(pipeline: Any, state: dict[str, Any], config: BotConfig, candidate: 
             days.append(item["day"])
             base_all = evaluate(pipeline, days, config)
             cand_all = evaluate(pipeline, days, candidate)
-            if _complete_shadow([*state["walk_forward"], state["holdout"]], base_all, cand_all):
+            tier = state.get("ranking_tier")
+            if (_complete_shadow([*state["walk_forward"], state["holdout"]], base_all, cand_all)
+                    and (not tier or ranking_evidence.enough_shadow(tier, base_all, cand_all))):
                 break
         return {"baseline": base_all, "candidate": cand_all, "days": days,
                 "first_day": days[0] if days else None, "last_day": days[-1] if days else None,
@@ -785,6 +822,10 @@ def _shadow_stage(pipeline: Any, state: dict[str, Any], config: BotConfig, candi
     paired = shadow["paired_trades"]
     cutoff = _shadow_cutoff(window["last_day"], selected["selected_at"])
     after = _since(pipeline.store, cutoff)
+    tier = state.get("ranking_tier")
+    if tier and shadow["days"]:
+        # Never recycle observed forward dates as a fresh holdout, even on timeout.
+        state["tested_through"] = max(state["tested_through"], shadow["days"][-1])
     if config.timed_trailing_mode:
         parts = [*state["walk_forward"], state["holdout"], shadow]
         state["directional_evidence"] = directional_evidence(parts)
@@ -815,6 +856,12 @@ def _shadow_stage(pipeline: Any, state: dict[str, Any], config: BotConfig, candi
             return _finish(pipeline, state, "awaiting_forward_shadow", reason,
                            _progress("forward_shadow", have, 5, "fallback trades",
                                      _rate(have, len(shadow["days"])), "evaluates the first complete shadow"))
+    if tier and not ranking_evidence.enough_shadow(tier, shadow["baseline"], shadow["candidate"]):
+        reason = f"{tier} ranking needs {ranking_evidence.SHADOW_PAIRS} paired {tier} dates in fresh shadow"
+        if after >= gates["max_shadow_days"]:
+            _reject(pipeline, state, "rejected_shadow", reason)
+            return state
+        return _finish(pipeline, state, "awaiting_forward_shadow", reason)
     if paired < need:
         if after >= gates["max_shadow_days"]:
             _reject(pipeline, state, "rejected_shadow",
@@ -840,6 +887,11 @@ def _shadow_stage(pipeline: Any, state: dict[str, Any], config: BotConfig, candi
         _reject(pipeline, state, "rejected_shadow",
                 "out-of-sample fallback trades missed four net wins per five, positive expectancy or baseline performance")
         return state
+    if tier:
+        proof = state["ranking_evidence"] = ranking_evidence.assess(tier, parts)
+        if not proof["passed"]:
+            _reject(pipeline, state, "rejected_shadow", f"{tier} failed the paired ranking improvement checks")
+            return state
     last_change = state.get("last_change_day")
     waited = _since(pipeline.store, last_change) if last_change else None
     if waited is not None and waited < gates["min_interval_days"]:
@@ -882,6 +934,13 @@ def _promote(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datet
                               "stress": state["stress"],
                               "shadow": {key: shadow[key] for key in ("baseline", "candidate", "paired_trades", "days")},
                               "interval": {"days_since_last_change": waited, "required": RECORDED_GATES["min_interval_days"]}}}
+    if state.get("ranking_tier"):
+        promotion["evidence"]["ranking_evidence"] = state["ranking_evidence"]
+        if (not valid_recorded_promotion(promotion)
+                or not ranking_policy.bound(pipeline.root, promotion["previous"], selected["parameters"],
+                                            min(window["training_days"]), offline=True)):
+            _reject(pipeline, state, "rejected_shadow", "ranking replay, model journal or paired evidence changed")
+            return state
     write_json(pipeline.root / "promotion.json", promotion)
     state["last_change_day"] = now.astimezone(EASTERN).date().isoformat()
     probation = ("Confirmation requires five main and five fallback paper trades within 30 trades."
@@ -903,6 +962,9 @@ def valid_recorded_promotion(promotion: Any) -> bool:
         joint = "selection_profile" in promotion["parameters"]
         if joint != ("selection_profile" in promotion["previous"]):
             return False
+        if joint and (not ranking_policy.valid(promotion["parameters"]) or not ranking_policy.valid(promotion["previous"])):
+            return False
+        tier = ranking_policy.change(promotion["previous"], promotion["parameters"])
         evidence = promotion["evidence"]
         audit = evidence["audit"]
         hashes = audit["day_hashes"]
@@ -933,6 +995,10 @@ def valid_recorded_promotion(promotion: Any) -> bool:
                     or days[0] <= previous):
                 return False
             previous = days[-1]
+        if tier and (audit["first_day"] != min(training["baseline"]["by_day"])
+                     or previous != audit["last_day"]
+                     or set(hashes) != {day for part in (training, *folds, held) for day in part["baseline"]["by_day"]}):
+            return False
         if not significance(promotion["version"], [*folds, held])["passed"]:
             return False
         stress = evidence["stress"]
@@ -969,7 +1035,12 @@ def valid_recorded_promotion(promotion: Any) -> bool:
             fallback = fallback_evidence([*folds, held, shadow])
             if not fallback["passed"] or fallback != evidence["fallback_evidence"]:
                 return False
-            if _complete_shadow([*folds, held], _before_last_day(base, days[-1]), _before_last_day(cand, days[-1])):
+            if not ranking_policy.eligible(promotion["previous"], promotion["parameters"], training,
+                                           [*folds, held, shadow], stress, evidence.get("ranking_evidence")):
+                return False
+            prefix_base, prefix_cand = _before_last_day(base, days[-1]), _before_last_day(cand, days[-1])
+            if (_complete_shadow([*folds, held], prefix_base, prefix_cand)
+                    and (not tier or ranking_evidence.enough_shadow(tier, prefix_base, prefix_cand))):
                 return False
         waited = evidence["interval"]["days_since_last_change"]
         if evidence["interval"]["required"] != gates["min_interval_days"] or (waited is not None and waited < gates["min_interval_days"]):
@@ -977,5 +1048,5 @@ def valid_recorded_promotion(promotion: Any) -> bool:
         worst = max(float(result["closed_drawdown"]) for result in
                     (training["baseline"], *(fold["baseline"] for fold in folds), held["baseline"], base))
         return 0.0 <= worst <= 1.0 and abs(float(promotion["rollback_drawdown"]) - worst) < 1e-9
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError):
         return False

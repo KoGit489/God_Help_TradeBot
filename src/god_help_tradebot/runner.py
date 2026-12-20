@@ -481,6 +481,9 @@ def run_bot(
                     "27 signal/execution combinations; all four logger targets=4/5; positive fallback net expectancy; "
                     "observed inputs, holdout, stress and prospective shadow required; review history retained",
                     SELECTION_POLICY_RULES, loop.config.selection_profile, loop.config.confirmation_profile)
+        logger.info("[ranking_research_ready] main=%s fallback=%s | A-G paper rankings, one tier at a time, "
+                    "recorded execution and independent forward comparison required",
+                    "ABCDEFG"[loop.config.main_ranking], "ABCDEFG"[loop.config.fallback_ranking])
 
     if config.account_price_priority or config.full_account_allocation:
         buying_power = loop._account_value()

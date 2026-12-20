@@ -201,6 +201,18 @@ The sandbox strategy (`dual-session-v4`) seeks one paper trade every trading day
   minute, then the average fraction of each target retained across all misses,
   then net profit. Stops and losing closes earn zero credit toward the closing
   measures. A profitable close cannot turn a miss into a target hit.
+- **Automatic paper ranking promotions.** Both main and fallback can move
+  between rankings A through G. Each challenger competes on one tier while
+  the other tier and execution settings stay fixed. A can win its position
+  back. The worker selects one training winner, then requires full-size
+  recorded execution, three later evaluation periods, an untouched holdout,
+  nine stresses and a fresh paired shadow. The changed tier needs at least
+  ten paired shadow sessions. The challenger must improve realized targets
+  on different picks, preserve daily participation and pass all four logger
+  requirements. A qualified change takes effect automatically while flat.
+  The bot saves it across restarts and rolls back failed probation.
+  See `training_search.ranking_trials`, `ranking_tier` and `ranking_evidence`.
+  The separate top-three diagnostics cannot authorize a switch.
 - **Joint signal research.** The separate, credential-free worker tests a predeclared
   3 x 3 x 3 grid: three ranking blends, three confirmation blends and
   `exit_chase_polls` (1, 2 or 4). The default blends retain the live strategy;

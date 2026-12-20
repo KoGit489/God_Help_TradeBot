@@ -643,6 +643,9 @@ class ShadowCapture:
             stream = None
             try:
                 day = CaptureDay(self.data_dir, session, self.profiles)
+                # Expose only the bounded, thread-safe buffer of already received depth.
+                # The order owner never waits for the writer or subscribes to more names.
+                self.execution_tape = day.alternatives
                 stream = _Stream(self.config, day, events)
                 if attempt:
                     boundary(self.data_dir, session, "resumed", datetime.now(EASTERN), "writer")

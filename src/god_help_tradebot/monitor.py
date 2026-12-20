@@ -213,6 +213,7 @@ class MonitorLoop:
         self._contenders = {}
         self._prepared_contenders = {}
         self._contest_tier = "main"
+        self.ranking_decisions: list[tuple[str, str, int, str, str]] = []
         self.performance_store = performance_store
         # Day-by-day archive of final Top Gainer/Loser lists for the top-mover reviews.
         self.mover_archive = mover_archive
@@ -318,6 +319,7 @@ class MonitorLoop:
         self._reduced_entries: set[tuple[date, str, OrderSide]] = set()
         self._decision_books: dict[str, Quote] | None = None
         self._decision_stages: list[dict] = []
+        self._primed_stages: list[tuple[datetime, dict]] = []
         self._entry_choice: dict | None = None
         self._decision_checks: dict[str, str] = {}
         self._cohort_trends: dict[str, str | None] = {}
@@ -2659,6 +2661,7 @@ class MonitorLoop:
         if self.config.timed_trailing_mode and hasattr(self.recorder, "record_selection"):
             self._decision_books = {}
             self._decision_stages = []
+            self._primed_stages = []
             self._entry_choice = None
             self._contenders = {}
             self._contest_tier = "allocation" if allocation else "main"
@@ -2675,6 +2678,14 @@ class MonitorLoop:
             if books is not None and self.recorder is not None and (not allocation or books or self._decision_checks):
                 try:
                     when = self._decision_time or self._now()
+                    if self._primed_stages:
+                        from .execution_evidence import ENTRY_CHAIN_SECONDS, fresh
+                        # Priming precedes every actual rank/validate/submit.
+                        # A later real check for the same name takes precedence.
+                        checked = {r["symbol"] for r in self._decision_stages if r["stage"] == "rank"}
+                        self._decision_stages[:0] = [
+                            row for seen, row in self._primed_stages
+                            if row["symbol"] not in checked and fresh(seen, when, ENTRY_CHAIN_SECONDS)]
                     payload = {"version": 1, "stages": self._decision_stages, "entry": self._entry_choice,
                                "tier": self._contest_tier, "contenders": list(self._contenders.values())}
                     self.recorder.record_selection(when, list(books.values()), self._decision_checks,
@@ -2691,6 +2702,24 @@ class MonitorLoop:
                 except (OSError, TypeError, ValueError) as error:
                     logging.getLogger("god_help_tradebot").warning(
                         "[recording_gap] selection inputs: %s", type(error).__name__)
+
+    def _record_ranking(self, when, tier, arm, winner, incumbent, summary):
+        """One usable score per tier and session. Retain the first actual switch when one occurs."""
+        key = when.astimezone(EASTERN).date().isoformat(), tier
+        row = (*key, arm, winner, incumbent)
+        # Decisions arrive chronologically. At most two rows for a date,
+        # bounded across long-running services and the 180-session replay.
+        for pos, previous in enumerate(reversed(self.ranking_decisions[-2:]), 1):
+            if previous[:2] == key:
+                if previous[3] != previous[4] or winner == incumbent:
+                    return
+                self.ranking_decisions[-pos] = row
+                break
+        else:
+            self.ranking_decisions.append(row)
+            del self.ranking_decisions[:-512]
+        summary.events.append(LoopEvent("finalist_ranking", winner,
+                                        f"{tier} arm={'ABCDEFG'[arm]} original_leader={incumbent}"))
 
     def _comparison_roster(self, ranked, tier):
         """Keep the first three distinct names per side in pre-check order. No extra broker requests."""
@@ -2842,7 +2871,7 @@ class MonitorLoop:
                     logging.getLogger("god_help_tradebot").warning("[shadow_gap] fallback: %s", type(error).__name__)
             if not opening_entry(self._now()):
                 if self.config.allow_fallback and fallback_entry(observed) and fallback_entry(self._now()):
-                    return self._select_session_fallback(picks, summary)
+                    return self._select_session_fallback(picks, summary, observed=observed)
                 return None
         if (not self.config.timed_trailing_mode and self.config.daily_peak_mode
                 and self.config.allow_fallback and self._fallback_scan_day == today):
@@ -2857,9 +2886,21 @@ class MonitorLoop:
                 f"{REACH_MIN_PRIOR_RANGE:g}% and premarket range >= {REACH_MIN_PREMARKET_RANGE:g}%); "
                 f"{len(ranked)} main contenders"))
         carried = self._main_review
-        work = sorted((key for key in ranked if not carried.get(key)), key=lambda key: (
-            key not in carried, (key[0], self._profile_side(key[1])) not in self._confirmed_last_poll,
-        ))
+
+        def priority(key):
+            return key not in carried, (key[0], self._profile_side(key[1])) not in self._confirmed_last_poll
+
+        work = sorted((key for key in ranked if not carried.get(key)), key=priority)
+        if self.config.timed_trailing_mode and self.config.main_ranking:
+            from .ranking_runtime import main_choice
+            observed = self._snapshot_time()
+            preferred = main_choice(work, ranked, priority, self.config, observed)
+            if preferred is not None:
+                self._record_ranking(observed, "main", self.config.main_ranking, preferred[0], work[0][0], summary)
+                # Move just this setup. Its confirmation can still fail, in
+                # which case the incumbent and every other check remain.
+                work.remove(preferred)
+                work.insert(0, preferred)
         self._comparison_roster(((symbol, profile, "short" if self._profile_side(profile) == "bearish" else "long")
                                  for symbol, profile in work), "main")
         if (self.config.timed_trailing_mode and self.config.research_enabled and self.recorder is not None
@@ -2972,7 +3013,7 @@ class MonitorLoop:
             )
         return not blocked
 
-    def _select_session_fallback(self, picks: list[FallbackPick], summary: LoopSummary
+    def _select_session_fallback(self, picks: list[FallbackPick], summary: LoopSummary, *, observed: datetime | None = None
                                  ) -> tuple[ProfiledCandidate, bool] | None:
         """Compare fresh books for distinct names. Keep searching if a book cannot trade."""
         if not picks:
@@ -3007,6 +3048,14 @@ class MonitorLoop:
         if not viable:
             return None
         score, winner = max(viable, key=lambda row: (row[1].strategy != "participation", row[0]))
+        if self.config.fallback_ranking:
+            from .ranking_runtime import fallback_choice
+            observed = observed or self._snapshot_time()
+            preferred = fallback_choice(viable, self.config, observed)
+            if preferred is not None:
+                self._record_ranking(observed, "fallback", self.config.fallback_ranking,
+                                     preferred[1].symbol, winner.symbol, summary)
+                score, winner = preferred
         self._selected_fallback = winner
         self._note_candidate((winner.symbol, winner.profile), "selected")
         profile = winner.profile
@@ -4272,6 +4321,19 @@ class MonitorLoop:
                 break
         return list(chosen.items())
 
+    def _record_primed_rank(self, symbol: str, quote: Quote, received: datetime) -> None:
+        """Save an alternative's actual rank observation without creating a new market tick."""
+        from .execution_evidence import observed_quote
+        from .recorder import SessionRecorder
+
+        try:
+            book = SessionRecorder._quote_to_dict(quote)
+            if quote.symbol == symbol and observed_quote(book, received):
+                self._primed_stages.append((received, dict(stage="rank", symbol=symbol,
+                                                          time=received.isoformat(), book=book)))
+        except (ValueError, ArithmeticError, TypeError, AttributeError):
+            return  # Optional alternative. Absence remains a gap in any replay requiring it.
+
     def _prime_research_confirmations(self, work: list[tuple[str, str]]) -> None:
         """Observe a bounded cohort before selection; the live check reuses this poll's same report."""
         prior = self._tape_check
@@ -4291,6 +4353,8 @@ class MonitorLoop:
                     continue
                 quote = self.broker.get_execution_quote(symbol)
                 if quote is not None:
+                    if self._decision_books is not None:
+                        self._record_primed_rank(symbol, quote, self._now())
                     quotes.append(quote)
                     self._cohort_quotes[symbol] = quote
                     if self.config.require_trend_alignment:

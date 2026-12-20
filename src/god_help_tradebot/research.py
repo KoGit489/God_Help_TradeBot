@@ -16,6 +16,7 @@ from .backtest import ExecutionStress, _snapshot_from, load_timeline, merge_obse
 from .config import LAB_BOUNDS, LAB_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .execution_evidence import ENTRY_CHAIN_SECONDS, entry_book_symbols, entry_report_known, observed_borrow, observed_quote
 from .logger_evidence import LOGGER_RULES, MAIN_SIDES, MODELED_FEE_PER_SHARE, main_by_side, net_pnl
+from . import ranking_policy
 from .risk import MAX_SHARE_REDUCTIONS, OPENING_CHUNK_LIMIT
 from .schedule import EASTERN, ENTRY_WINDOW_DESCRIPTION, entry_window_open, order_window_open
 from .screen import reach_ready
@@ -33,7 +34,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "joint-selection-execution-v35"
+EXECUTION_RULES = "joint-selection-execution-v36"
 MIN_MAIN_TRADES = 5  # one complete main logger batch per evaluation period
 MIN_SIDE_PERIODS = 2  # across the three walk-forward periods, holdout and prospective shadow
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
@@ -52,7 +53,7 @@ STRESS_SCENARIOS = (
     ExecutionStress(share_limit=99_999, capital_multiplier=10),
     ExecutionStress(entry_spread_multiplier=3, entry_partial_fraction=0.25, slippage_bps=10),
 )
-POLICY = {"version": 10, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
+POLICY = {"version": 11, "ranking": ranking_policy.POLICY, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
           "minimum_trades": MINIMUMS, "requires_positive_net_pnl": True, "no_worse_drawdown": True,
           "execution_only": False, "requires_flat_promotion": True,
           "signal_bounds": {key: list(value) for key, value in SIGNAL_BOUNDS.items()},
@@ -83,7 +84,8 @@ def execution_grid(config: BotConfig) -> tuple:
 
 
 def research_parameters(config: BotConfig) -> dict[str, Any]:
-    return {key: getattr(config, key) for key in (*BOUNDS, *(SIGNAL_BOUNDS if config.timed_trailing_mode else ()))}
+    joint = (*SIGNAL_BOUNDS, *ranking_policy.KEYS) if config.timed_trailing_mode else ()
+    return {key: getattr(config, key) for key in (*BOUNDS, *joint)}
 
 
 def research_variants(config: BotConfig) -> list[dict[str, Any]]:
@@ -138,9 +140,18 @@ def _archive_report(root: Path, name: str, payload: Any) -> Path:
 
 def valid_parameters(parameters: Any) -> bool:
     bounds = {**BOUNDS, **SIGNAL_BOUNDS}
-    return isinstance(parameters, dict) and set(parameters) in (set(BOUNDS), set(bounds)) and all(
-        type(value) in (int, float) and math.isfinite(value) and bounds[key][0] <= value <= bounds[key][1]
-        and (key == "max_limit_slippage_percent" or type(value) is int) for key, value in parameters.items()
+    if not isinstance(parameters, dict):
+        return False
+    fields = set(parameters)
+    if fields == set(bounds) | set(ranking_policy.KEYS):
+        if not ranking_policy.valid(parameters):
+            return False
+        fields = set(bounds)
+    # Legacy shapes may still be present in an older ledger. A current
+    # promotion additionally requires an exact match to research_parameters.
+    return fields in (set(BOUNDS), set(bounds)) and all(
+        type(parameters[key]) in (int, float) and bounds[key][0] <= parameters[key] <= bounds[key][1]
+        and (key == "max_limit_slippage_percent" or type(parameters[key]) is int) for key in fields
     )
 
 
@@ -161,6 +172,7 @@ def entry_policy(config: BotConfig) -> dict[str, Any]:
             "fallback": {"rules": FALLBACK_RULES, "stop": float(FALLBACK_STOP), "target": float(FALLBACK_TARGET),
                          "starts_et": "09:45", "relax_et": "10:30", "mandatory_et": "11:00"}
             if config.timed_trailing_mode else None,
+            "ranking_trials": ranking_policy.POLICY if config.timed_trailing_mode else None,
             "opening_ranking": "range_room_direction_cost_v1" if config.timed_trailing_mode else None,
             "chunk_at_opposing_depth": config.timed_trailing_mode,
             "decision_trace_version": 1 if config.timed_trailing_mode else None,
@@ -179,7 +191,7 @@ def entry_policy(config: BotConfig) -> dict[str, Any]:
 def fixed_fingerprint(config: BotConfig) -> str:
     from .selection_signals import REACH_RULES, SELECTION_RULES
     fixed = {key: value for key, value in asdict(config).items()
-             if key not in BOUNDS and key not in SIGNAL_BOUNDS and key not in LAB_PARAMETERS}
+             if key not in BOUNDS and key not in SIGNAL_BOUNDS and key not in ranking_policy.KEYS and key not in LAB_PARAMETERS}
     fixed["signal_rules"] = SELECTION_POLICY_RULES
     fixed["execution_rules"] = EXECUTION_RULES
     fixed["selection_rules"] = SELECTION_RULES
@@ -1198,12 +1210,16 @@ class ExecutionController:
                 if net < 0 or drawdown > active["baseline_drawdown"] or logger_failed:
                     if any(position.quantity for position in loop.broker.get_positions().values()):
                         return
+                    if hasattr(loop.broker, "assert_no_remote_open_orders"):
+                        loop.broker.assert_no_remote_open_orders()
                     loop._base_config = replace(loop._base_config, **active["previous"])
                     loop.config = ledger.effective_config(loop._base_config)
                     refinements["rejected"].append(active["version"])
                     refinements["history"].append({"action": "rollback", "version": active["version"], "at": loop._now().isoformat(),
                                                    "net_pnl_after_modeled_fees": net, "closed_drawdown": drawdown,
                                                    "logger_failure": logger_failed})
+                    if tier := active.get("ranking_tier"):
+                        refinements["history"][-1]["ranking_tier"] = tier
                     refinements["active"] = _confirmed_predecessor(active)
                     ledger.save()
                     write_json(self.root / "rollback.json", refinements["history"][-1])
@@ -1214,7 +1230,7 @@ class ExecutionController:
                     ledger.save()
             return
         promotion = read_json(self.root / "promotion.json")
-        if promotion is None or promotion.get("version") in refinements["rejected"]:
+        if not isinstance(promotion, dict) or promotion.get("version") in refinements["rejected"]:
             return
         if (active is not None and promotion.get("version") == active.get("version")) or any(
                 isinstance(item, dict) and item.get("action") == "promotion" and item.get("version") == promotion.get("version")
@@ -1227,6 +1243,16 @@ class ExecutionController:
                 promotion["evidence"]["audit"].get("entry_policy") != entry_policy(loop._base_config)):
             summary.events.append(LoopEvent("research_promotion_blocked", "account", "approved execution bounds or validation evidence failed"))
             return
+        if loop._base_config.timed_trailing_mode:
+            before = min(promotion["training"]["baseline"]["by_day"])
+            values = promotion["parameters"]
+            if getattr(loop, "_opening_pick", None) is not None:
+                return  # Do not change rankers between a prepared choice and its opening checks.
+            if (not loop._base_config.paper_mode or getattr(loop.broker, "live_mode", False)
+                    or not ranking_policy.bound(self.root, promotion["previous"], values, before)):
+                summary.events.append(LoopEvent("research_promotion_blocked", "account",
+                                                "paper-only ranking or sealed model evidence unavailable"))
+                return
         if any(position.quantity for position in loop.broker.get_positions().values()):
             return
         if hasattr(loop.broker, "assert_no_remote_open_orders"):
@@ -1242,10 +1268,15 @@ class ExecutionController:
                                   else promotion["evidence"]["shadow"]["baseline"]["closed_drawdown"]}
         if recorded:
             refinements["active"].update(rollback_trades=promotion["rollback_trades"], probation=True)
+            tier = ranking_policy.change(previous, promotion["parameters"])
+            if tier:
+                refinements["active"]["ranking_tier"] = tier
             if active is not None:
                 refinements["active"]["prior_active"] = {key: value for key, value in active.items() if key != "prior_active"}
         refinements["history"].append({"action": "promotion", "version": promotion["version"], "at": loop._now().isoformat(),
                                        "parameters": promotion["parameters"], "previous": previous})
+        if tier := refinements["active"].get("ranking_tier"):
+            refinements["history"][-1]["ranking_tier"] = tier
         ledger.save()
         loop._base_config = replace(loop._base_config, **promotion["parameters"])
         loop.config = ledger.effective_config(loop._base_config)
@@ -1333,6 +1364,9 @@ def main() -> None:
                 print("[execution_research]", json.dumps({
                     "status": report["status"], "tier": report.get("tier"), "reason": report.get("reason"),
                     "finalist_research": parallel.get("finalist_research", {}).get("status"),
+                    "ranking_inputs": parallel.get("ranking_inputs", {}).get("status"),
+                    "ranking_tier": report.get("ranking_tier"),
+                    "ranking_evidence": report.get("ranking_evidence"),
                     "parallel_research": {key: parallel.get(key) for key in
                                           ("status", "historical_pairs", "tape_status", "promotion_eligible")},
                     "progress": report.get("progress"), "work": report.get("work"),
