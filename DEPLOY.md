@@ -274,6 +274,23 @@ and unknown short availability cannot support promotion. Checkpoints never
 create fill ticks. The three-name watch prioritizes the paper submission
 and two alternatives. No extra orders are placed.
 
+Replays follow later allocation chunks using new observations for the same
+alternatives. Missing final allocation checks disqualify the changed pick.
+The existing feed retains fast depth in memory for two minutes after the
+entry. Main trend checks are single-use. Up to two optional market-data
+readers sample the other contenders during a main check. They use the
+paper endpoint, request M5 bars and never wait on the order thread.
+Only a result available before the corresponding decision can count.
+An earlier ranking check cannot also serve as the later trend check.
+
+A replay timeout preserves the selected candidate, its validation progress
+and the dates reserved for the trial. On Linux a process lock protects the
+research directory while the worker checks for a stale PID after a crash.
+After a ranking change both reports limit the replay window to subsequent
+full days. Earlier observations stay in the archive. Restored input files
+with changed timestamps must match the original observations before a
+separate verification receipt allows later research passes to continue.
+
 Inspect `recorded.baseline_objectives` in the execution report and
 `baseline.target_objectives` in the Strategy Lab. Among training results that
 meet the coverage, profitability and risk checks, selection prioritizes the
@@ -356,7 +373,7 @@ unmeasured. Bars alone cannot authorize a promotion.
 Startup must include `[joint_research_ready] rules=joint-signal-blends-v2`
 and `[ranking_research_ready]` with both active ranking letters.
 `research/report.json` explains the current blocker; `strategy-lab.json` includes
-logger metrics and joint-search progress. Research rules `joint-selection-execution-v36`
+logger metrics and joint-search progress. Research rules `joint-selection-execution-v37`
 and logger rules `four-loggers-net-fallback-v5` invalidate prior replay results.
 Compaction stays at version 14. Policy v11 retains the current strategy
 epoch, logger batches and journals. The original change to `dual-session-v4` archives all prior

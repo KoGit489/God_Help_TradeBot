@@ -304,7 +304,10 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
         recorded.update(summary["replay_window"])
         recorded["entry_policy"] = entry_policy(config)
         recorded["ranking_policy"] = ranking_policy.POLICY
-        recorded["current_rankings"] = {t: "ABCDEFG"[getattr(config, t + "_ranking")] for t in ranking_policy.TIERS}
+        active = _live_config(pipeline.root)
+        if active is None or fixed_fingerprint(active) != fixed_fingerprint(config):
+            active = config
+        recorded["current_rankings"] = {t: "ABCDEFG"[getattr(active, t + "_ranking")] for t in ranking_policy.TIERS}
         recorded["notes"] = [
             "Execution paths separate sampled movement from actual fills. Opening competitors, paper path "
             "diagnostics and prospective blocks in parallel_research are excluded from promotion evidence.",
@@ -340,6 +343,16 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
         state["last_change_day"] = changed
         if feedback.get("ranking_tier"):
             state["ranking_since"] = changed
+    if config.timed_trailing_mode:
+        # Report the applied ranking immediately, even during compaction or the
+        # post-promotion interval when baseline.json deliberately remains frozen.
+        if (selected and state.get("stage") == "promoted" and state.get("ranking_tier")
+                and not state.get("applied_at") and _knobs(active) == selected["parameters"]
+                and not (isinstance(feedback, dict) and feedback.get("version") == selected["version"])):
+            state.update(applied_at=now.isoformat(), last_change_day=today.isoformat(), ranking_since=today.isoformat())
+        if state.get("ranking_since"):
+            from .recorded_history import replay_days, replay_coverage
+            recorded.update(replay_coverage(replay_days(store.days(), state["ranking_since"])))
     pending = summary["pending_compaction"]
     if pending:
         done = summary["compacted_now"]
@@ -412,15 +425,10 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
     prior = state.get("tested_through") or state.get("prior_holdout_end")
     days = store.days()
     if config.timed_trailing_mode:
-        from .recorded_history import seeded_window
-        days = seeded_window(days[-180:])
-        # A new baseline cannot reproduce decisions made under a previous ranking.
-        # Retain all complete sessions of the current regime including gaps.
-        boundary = state.get("ranking_since")
-        if boundary:
-            days = [r for r in days if r["day"] > boundary]
-            if not days:
-                return _finish(pipeline, state, "blocked_data", "waiting for full sessions under the current ranking")
+        from .recorded_history import replay_days
+        days = replay_days(days, state.get("ranking_since"))
+        if not days:
+            return _finish(pipeline, state, "blocked_data", "waiting for full sessions under the current ranking")
     eligible = [item["day"] for item in days if item["eligible"]]
     fingerprints = {item["day"]: item["fingerprint"] for item in days}
     pipeline.activity = "replaying the baseline over recorded days"
@@ -546,9 +554,13 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
                 candidates.append((result["net_pnl"], parameters, result))
     search["identical_to_baseline"] = pipeline.work["skipped"] - skipped_before
     # Only now (a spent time budget above leaves the old state untouched) does the new experiment replace it.
-    old, state = state, _begin(state, config)
-    if old.get("candidate"):
-        _archive_report(pipeline.root, str(old["candidate"]["version"]), old)
+    # The replay-budget handler holds this same dict. It must checkpoint the
+    # selected candidate and burned holdout if validation stops mid-run.
+    fresh = _begin(state, config)
+    if state.get("candidate"):
+        _archive_report(pipeline.root, str(state["candidate"]["version"]), state)
+    state.clear()
+    state.update(fresh)
     state.update(recorded=recorded, baseline_training=base_train, training_search=search,
                  searched_through=max(plan["holdout"]), searched_knobs=baseline_knobs)
     if not candidates:

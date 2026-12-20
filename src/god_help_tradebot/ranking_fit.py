@@ -155,6 +155,24 @@ def _input_directory(directory, methods):
     return directory.parents[2] / "inputs" / _digest([directory.parent.name, methods])[:20]
 
 
+def _verified_source(directory, saved, source, *, publish=False):
+    """Remember a rechecked copy without editing the original model inputs."""
+    from .locked_validation import _load, _seal
+
+    if saved["source"] == source:
+        return True
+    # A restore can change every source timestamp. Bind each receipt to both
+    # the exact immutable projection and the new file signature so the next
+    # bounded pass can advance past already verified dates.
+    receipt = _digest([saved, source])
+    path = directory / ("verified-" + receipt[:24] + ".json")
+    if not publish and not path.exists():
+        return False
+    if (_seal(path, receipt) if publish else _load(path)) != receipt:
+        raise ValueError("inconsistent source verification")
+    return True
+
+
 def capture(root, data, report):
     """Bind original main features at first closed audit. Never revise earlier input locks."""
     from .locked_validation import BLOCK, _load, _seal
@@ -179,7 +197,8 @@ def capture(root, data, report):
                 lock = destination / (key + ".json")
                 source = _signature(path)
                 saved = _load(lock) if lock.exists() else None
-                if not saved or saved["source"] != source:
+                recheck = not saved or not _verified_source(destination, saved, source)
+                if recheck:
                     if not budget:
                         return dict(result, status="processing")
                     budget -= 1
@@ -191,6 +210,8 @@ def capture(root, data, report):
                         return dict(result, status="source_changed")
                 if saved["day"] != key or saved["record"] != _digest(record):
                     return dict(result, status="source_changed")
+                if recheck:
+                    _verified_source(destination, saved, source, publish=True)
                 signed.append(saved)
             if block["complete"]:
                 result["blocks"].append(_digest(signed))

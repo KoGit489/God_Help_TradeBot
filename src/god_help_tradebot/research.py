@@ -34,7 +34,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "joint-selection-execution-v36"
+EXECUTION_RULES = "joint-selection-execution-v37"
 MIN_MAIN_TRADES = 5  # one complete main logger batch per evaluation period
 MIN_SIDE_PERIODS = 2  # across the three walk-forward periods, holdout and prospective shadow
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
@@ -628,7 +628,14 @@ class ResearchPipeline:
     def prune_cache(self) -> None:
         labels = {f"{item['day']}:{item['fingerprint']}" for item in self.store.days()}
         windows = [entry["day"] for entry in self.cache.items.values() if entry["day"].startswith("window:")]
-        labels.update(windows[-100:])
+        # A prospective trial reuses two continuous replays per prefix. The
+        # Strategy Lab shares this cache for its baseline and stress tests.
+        keep = max(100, 2 * RECORDED_GATES["max_shadow_days"] + 1 + len(STRESS_SCENARIOS))
+        labels.update(windows[-keep:])
+        # Interleaved daily lab runs should not evict the early prefixes of
+        # a long trial. Bound these separately as well as the overall tail.
+        shadow = [label for label in windows if label.startswith("window:shadow:")]
+        labels.update(shadow[-2 * RECORDED_GATES["max_shadow_days"]:])
         if self.cache.dirty or any(entry["day"] not in labels for entry in self.cache.items.values()):
             self.cache.rewrite(labels)
 
@@ -656,7 +663,8 @@ class ResearchPipeline:
             result = self.evaluator(chain.from_iterable(self.store.steps(item["day"]) for item in members),
                                     config, Path(directory), stress, recorded=True, starting_cash=starting_cash,
                                     **({"logger_data": self.live_data} if config.timed_trailing_mode else {}))
-        self.cache.put(key, f"window:{key}", result)
+        prefix = "window:shadow:" if self.activity == "replaying the forward shadow" else "window:"
+        self.cache.put(key, prefix + key, result)
         return result
 
     def save(self, state: dict[str, Any], status: str, **details: Any) -> dict[str, Any]:
@@ -679,6 +687,32 @@ class ResearchPipeline:
 
     def run(self, now: datetime | None = None) -> dict[str, Any]:
         now = now or datetime.now(timezone.utc)
+        if os.name != "posix":
+            return self._run_exclusive(now)
+        # On the VPS the OS releases this guard even after a kill or reboot.
+        # Serialize stale PID recovery as well as the entire research run.
+        import fcntl
+        guard = os.open(self.root, os.O_RDONLY)
+        try:
+            try:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return {"status": "worker_already_running"}
+            lock = self.root / ".worker-lock"
+            if lock.is_file() and not lock.is_symlink():
+                pid = lock.read_text().strip()
+                if pid.isascii() and pid.isdigit() and 0 < int(pid) <= 2**31 - 1:
+                    try:
+                        os.kill(int(pid), 0)  # existence check only, never signal the process
+                    except ProcessLookupError:
+                        lock.unlink(missing_ok=True)
+                    except PermissionError:
+                        pass
+            return self._run_exclusive(now)
+        finally:
+            os.close(guard)
+
+    def _run_exclusive(self, now: datetime) -> dict[str, Any]:
         lock = self.root / ".worker-lock"
         try:
             descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -704,7 +738,7 @@ class ResearchPipeline:
         _archive_report(self.root, f"{previous}-{label}", old)
         return {"version": 1, "experiments": list(old.get("experiments", [])),
                 "prior_holdout_end": old.get("tested_through") or old.get("prior_holdout_end"),
-                "last_change_day": old.get("last_change_day")}
+                "last_change_day": old.get("last_change_day"), "ranking_since": old.get("ranking_since")}
 
     def _run(self, now: datetime) -> dict[str, Any]:
         config = _config_from(read_json(self.root / "baseline.json"))

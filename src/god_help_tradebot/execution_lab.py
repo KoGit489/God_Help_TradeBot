@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 from .config import STRATEGY_EPOCH, BotConfig
 from .logger_evidence import LOGGER_RULES, fallback_passed
-from .recorded_history import seeded_window
+from .recorded_history import replay_coverage, replay_days
 from .research import (LAB_FINDINGS_VERSION, STRESS_SCENARIOS, ResearchPipeline, _archive_report, entry_policy, fixed_fingerprint,
                        _BudgetExceeded, read_json, write_json)
 from .exits import BRACKET_RULES
@@ -42,8 +42,12 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
             "promotion_eligible": False,
         }
     inventory["any_price_book_days"] = inventory["eligible_days"]
+    research = read_json(root / "report.json", {})
+    boundary = research.get("ranking_since") if research.get("fixed_fingerprint") == fingerprint else None
+    window = replay_days(pipeline.store.days(), boundary)
+    inventory["replay_window"] = replay_coverage(window)
     inventory["eligible_days"] = inventory["replay_window"]["eligible_days"]
-    days = [item["day"] for item in seeded_window(pipeline.store.days()[-180:])]
+    days = [item["day"] for item in window]
     report: dict[str, Any] = {
         "version": 4, "strategy_epoch": STRATEGY_EPOCH, "rules": BRACKET_RULES, "fixed_fingerprint": fingerprint,
         "logger_rules": LOGGER_RULES,
@@ -149,7 +153,6 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
         report["status"] = "time_budget_exceeded"
         log("lab_progress", "recorded replay budget reached; completed windows cached for the next run")
     report["work"] = pipeline.work
-    research = read_json(root / "report.json", {})
     report["joint_research"] = {key: research[key] for key in
                                 ("status", "reason", "training_search", "progress", "significance", "shadow",
                                  "directional_evidence", "fallback_evidence", "ranking_tier", "ranking_evidence")

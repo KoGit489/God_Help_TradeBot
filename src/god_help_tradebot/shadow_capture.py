@@ -676,7 +676,9 @@ class ShadowCapture:
                     elif item[0] == "books":
                         day.books(*item[1:])
                     elif item[0] == "decision":
-                        day.fast_until = item[1]
+                        # Follow the first allocation chunks on the existing
+                        # subscriptions. Only the in-memory depth buffer runs faster.
+                        day.fast_until = item[1] + timedelta(minutes=2)
                         try:
                             day.alternatives.record(self.data_dir, *item[1:])
                         except (OSError, ArithmeticError, KeyError, TypeError, ValueError) as error:

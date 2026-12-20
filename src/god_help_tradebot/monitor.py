@@ -2394,6 +2394,8 @@ class MonitorLoop:
             self._allocation_event(allocation, summary, "allocation_wait", summary.events[-1].kind)
             return
         direction = "short" if side is OrderSide.SHORT else "long"
+        if not fallback:
+            self._observe_alternate_trends(symbol, allocation=True)
         if fallback and self.config.daily_peak_mode:
             if not self._fallback_direction_valid(symbol, self._entry_quote, summary):
                 self._stop_allocation(summary, "fallback setup no longer valid")
@@ -2661,6 +2663,7 @@ class MonitorLoop:
         if self.config.timed_trailing_mode and hasattr(self.recorder, "record_selection"):
             self._decision_books = {}
             self._decision_stages = []
+            self._alternative_trends = {}
             self._primed_stages = []
             self._entry_choice = None
             self._contenders = {}
@@ -2688,6 +2691,9 @@ class MonitorLoop:
                             if row["symbol"] not in checked and fresh(seen, when, ENTRY_CHAIN_SECONDS)]
                     payload = {"version": 1, "stages": self._decision_stages, "entry": self._entry_choice,
                                "tier": self._contest_tier, "contenders": list(self._contenders.values())}
+                    if self._alternative_trends:
+                        # A late background result cannot mutate the finished decision.
+                        payload["ranking_trends"] = self._alternative_trends.copy()
                     self.recorder.record_selection(when, list(books.values()), self._decision_checks,
                                                    self._rejected_sizes, allocation=allocation,
                                                    submitted=self._decision_entry, borrow_denied=self._borrow_denied,
@@ -3881,6 +3887,28 @@ class MonitorLoop:
                 return False
         return True
 
+    def _observe_alternate_trends(self, symbol: str, *, allocation: bool = False) -> None:
+        """Start optional market-data checks alongside the real main trend recheck."""
+        if (self._decision_books is None or not self.config.require_trend_alignment
+                or not isinstance(self.broker, WebullSandboxBroker)):
+            return
+        try:
+            from .ranking_books import nominees
+            from .ranking_trends import TrendObserver
+            shadow = getattr(self.recorder, "shadow", None)
+            if not getattr(shadow, "config", None):
+                return
+            if allocation:
+                names = self.recorder.allocation_nominees(self._now(), symbol)
+            else:
+                names = nominees(dict(entry={"symbol": symbol}, contenders=list(self._contenders.values())))
+            if names:
+                if not hasattr(self, "_trend_observer"):
+                    self._trend_observer = TrendObserver(shadow.config)
+                self._alternative_trends = self._trend_observer.observe(names)
+        except Exception as error:
+            logging.getLogger("god_help_tradebot").warning("[research_capture_gap] trend: %s", type(error).__name__)
+
     def _enter(
         self,
         chosen: tuple[ProfiledCandidate, bool],
@@ -3890,6 +3918,8 @@ class MonitorLoop:
         # Timed picks carry the actual execution side. Legacy profiles may still invert it.
         paradox = is_fallback and self.config.paradox_fallback
         symbol = profiled.candidate.snapshot.symbol
+        if not is_fallback:
+            self._observe_alternate_trends(symbol)
         go_short = (
             profiled.profile in ("fade", "loser")
             or (is_fallback and profiled.profile.endswith("_short"))

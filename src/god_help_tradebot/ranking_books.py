@@ -7,7 +7,8 @@ comparison archive and its hypothetical outcomes are not inputs.
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 
 from .execution_evidence import ENTRY_CHAIN_SECONDS, fresh, observed_quote, source_time
 from .schedule import EASTERN, OPENING_WINDOW, get_trading_session
@@ -86,11 +87,70 @@ def _plan(raw, when, session):
     return result
 
 
-def capture(raw, when, tape):
+@dataclass(frozen=True)
+class _Allocation:
+    """Only alternatives observed on the original paper submission may follow its chunks."""
+    selected: str
+    side: str
+    fallback: bool
+    started: datetime
+    previous: datetime
+    nominees: tuple[tuple[str, str], ...]
+
+    def eligible(self, when, symbol):
+        return (symbol == self.selected and self.previous < when
+                and self.started.astimezone(EASTERN).date() == when.astimezone(EASTERN).date())
+
+
+def next_allocation(raw, captured, when, prior=None):
+    """Advance from validated or freshly captured observations only, never an invented order."""
+    if not captured:
+        return None
+    # The final book can predate the submission. A subsequent chunk may
+    # consume only observations newer than the end of the previous check.
+    names = tuple((s, item["side"]) for s, item in captured["alternatives"].items())
+    if prior:
+        return _Allocation(prior.selected, prior.side, prior.fallback, prior.started, when, names)
+    entry = raw["entry"]
+    stamp = source_time(raw["stages"][-1]["time"])
+    return _Allocation(entry["symbol"], entry["side"], entry["fallback"], stamp, when, names)
+
+
+def _allocation_plan(raw, when, session, prior):
+    """Use real allocation checkpoints. A budget-only check supplies no submission book."""
+    stages, entry = raw["stages"], raw["entry"]
+    if (not prior or not session or not _clean(raw) or raw["tier"] != "allocation"
+            or not session.market_open <= prior.started < when < session.exit_time
+            or not isinstance(stages, list) or len(stages) != (1 if entry is None else 2)):
+        return {}
+    if entry is not None and (not _clean(entry) or entry["symbol"] != prior.selected
+                              or entry["side"] != prior.side or entry["fallback"] is not prior.fallback):
+        return {}
+    previous, checkpoints = prior.previous, []
+    for phase, stage in zip(("allocation", "submit"), stages):
+        stamp = source_time(stage["time"])
+        if (not _clean(stage) or stage["stage"] != phase or stage["symbol"] != prior.selected
+                or not fresh(stamp, when, ENTRY_CHAIN_SECONDS) or stamp <= previous
+                or not _clean(stage["book"]) or stage["book"]["symbol"] != prior.selected
+                or not observed_quote(stage["book"], stamp)):
+            return {}
+        checkpoints.append(stamp)
+        previous = stamp
+    return {symbol: (side, prior.previous, checkpoints) for symbol, side in prior.nominees}
+
+
+def _plans(raw, when, session, prior):
+    if prior is None:
+        return PHASES, _plan(raw, when, session)
+    phases = ("allocation", "submit") if raw["entry"] else ("allocation",)
+    return phases, _allocation_plan(raw, when, session, prior)
+
+
+def capture(raw, when, tape, *, allocation_context=None):
     """Read at most two bounded buffers. Contention leaves the optional path unknown."""
     if tape is None:
         return None
-    plans = _plan(raw, when, tape.session)
+    phases, plans = _plans(raw, when, tape.session, allocation_context)
     if not plans or not tape.lock.acquire(blocking=False):
         return None
     try:
@@ -100,7 +160,7 @@ def capture(raw, when, tape):
     selected = {}
     for symbol, (side, previous, checkpoints) in plans.items():
         books = []
-        for phase, at in zip(PHASES, checkpoints):
+        for phase, at in zip(phases, checkpoints):
             available = [(stamp, received, book) for stamp, received, source, book in histories[symbol]
                          if source == STREAM and previous < stamp <= received <= at
                          and fresh(stamp, at, 30)]
@@ -114,29 +174,35 @@ def capture(raw, when, tape):
             books.append(dict(stage=phase, time=at.isoformat(), received=received.isoformat(),
                               source=STREAM, book=book))
             previous = at
-        if len(books) == len(PHASES):
+        if len(books) == len(phases):
             selected[symbol] = dict(side=side, stages=books)
     if selected:
-        return dict(rules=RULES, tier=raw["tier"], alternatives=selected)
+        result = dict(rules=RULES, tier=raw["tier"], alternatives=selected)
+        if allocation_context:
+            result["initial_submit_at"] = allocation_context.started.isoformat()
+        return result
     return None
 
 
-def replay(raw, when):
+def replay(raw, when, *, allocation_context=None):
     """Revalidate provenance, source freshness and both clocks before exposing any paired books."""
     extra = raw["ranking_books"]
     rows = extra["alternatives"]
     if (not _clean(extra) or extra["rules"] != RULES or extra["tier"] != raw["tier"]
             or not isinstance(rows, dict) or not 1 <= len(rows) <= 2):
         return {}
-    plans = _plan(raw, when, get_trading_session(when.astimezone(EASTERN).date()))
+    if allocation_context and source_time(extra.get("initial_submit_at")) != allocation_context.started:
+        return {}
+    session = get_trading_session(when.astimezone(EASTERN).date())
+    phases, plans = _plans(raw, when, session, allocation_context)
     result = {}
     for symbol, pair in rows.items():
-        if symbol not in plans or not _clean(pair) or len(pair["stages"]) != len(PHASES):
+        if symbol not in plans or not _clean(pair) or len(pair["stages"]) != len(phases):
             return {}
         side, previous, checkpoints = plans[symbol]
         if pair["side"] != side:
             return {}
-        for phase, at, item in zip(PHASES, checkpoints, pair["stages"]):
+        for phase, at, item in zip(phases, checkpoints, pair["stages"]):
             receipt = source_time(item["received"])
             book = item["book"]
             if (not _clean(item) or not _clean(book) or item["stage"] != phase

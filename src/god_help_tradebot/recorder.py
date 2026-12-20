@@ -35,11 +35,18 @@ class SessionRecorder:
         self._last_book: dict[str, datetime] = {}
         self._warning_at: datetime | None = None
         self._short_requests: dict[int, str] = {}
+        self._allocation_context = None
         # Attached only by the paper runner. Historical replay never starts a stream.
         self.shadow = None
 
     def _path_for(self, when: datetime) -> Path:
         return self.data_dir / f"{when.date().isoformat()}.jsonl"
+
+    def allocation_nominees(self, when: datetime, symbol: str) -> tuple[str, ...]:
+        prior = self._allocation_context
+        if prior is None or not prior.eligible(when, symbol):
+            return ()
+        return tuple(name for name, _ in prior.nominees)
 
     def record_selection(self, when: datetime, quotes: list[Quote], checks: dict[str, str],
                          rejected_sizes: dict[str, int], *, allocation: bool = False,
@@ -50,19 +57,25 @@ class SessionRecorder:
                "selection_checks": checks, "rejected_sizes": rejected_sizes, "allocation_check": allocation}
         if decision_trace is not None:
             row["decision_trace"] = decision_trace
-        if submitted is not None:
-            # Bind observed alternates to this submission, never to a later fill.
-            # Allocation chunks must not displace the original two watches.
-            alternatives = []
-            if not allocation and decision_trace and decision_trace.get("entry"):
-                from . import ranking_books
-                try:
+        # A last allocation check can conclude that there is no deployable
+        # balance. Retain its independent books even when no new order follows.
+        alternatives = []
+        prior = self._allocation_context if allocation else None
+        self._allocation_context = None
+        if decision_trace and (prior or not allocation and submitted is not None and decision_trace.get("entry")):
+            from . import ranking_books
+            try:
+                if not allocation:
                     alternatives = list(ranking_books.nominees(decision_trace))
-                    captured = ranking_books.capture(decision_trace, when, getattr(self.shadow, "execution_tape", None))
-                    if captured:
-                        row["decision_trace"] = dict(decision_trace, ranking_books=captured)
-                except ranking_books.ERRORS:
-                    pass  # The original entry record remains authoritative.
+                captured = ranking_books.capture(decision_trace, when, getattr(self.shadow, "execution_tape", None),
+                                                 allocation_context=prior)
+                if captured:
+                    self._allocation_context = ranking_books.next_allocation(decision_trace, captured, when, prior)
+                    row["decision_trace"] = dict(decision_trace, ranking_books=captured)
+            except ranking_books.ERRORS:
+                pass  # The original entry record remains authoritative.
+        if submitted is not None:
+            # Allocation chunks must not displace the original two watches.
             self._watch_day = when.date()
             order = dict.fromkeys([submitted.symbol, *alternatives, *self.watched])
             self.watched = dict.fromkeys(list(order)[:3])

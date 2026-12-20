@@ -1,6 +1,7 @@
 """Synthetic prospective fixtures, including explicit sidecar clocks and corrupted locks."""
 from datetime import date
 import json
+import os
 
 import pytest
 import recorded_days as rd
@@ -87,6 +88,39 @@ def test_sidecar_nominations_replace_fifteen_second_inputs_and_detect_revisions(
     assert result["ranking_inputs"]["status"] == "source_changed"
     assert not models.freeze(tmp_path, "main", SECOND[0])
     assert not models.bound(tmp_path, text, "main", SECOND[0], 3)
+
+
+def test_restored_sidecars_resume_beyond_capture_budget_without_rewriting_inputs(tmp_path):
+    data = tmp_path / "data"
+    days = FIRST + SECOND + THIRD[:1]
+    initial, samples = series(tmp_path, data, "main", days=days)
+    assert initial["ranking_inputs"]["status"] == "processing"
+
+    def refresh():
+        return publish(tmp_path, data, at(days[-1]), {"main": samples})["ranking_inputs"]
+
+    ready = refresh()
+    original = models.freeze(tmp_path, "main", THIRD[0])
+    assert original and ready["status"] == "collecting"
+    locks = {p: p.read_bytes() for p in (tmp_path / "shadow" / "inputs").glob("*/*.json")}
+    assert len(locks) == 41
+    for p in (data / "shadow").glob("*.jsonl"):
+        stat = p.stat()
+        os.utime(p, ns=(stat.st_atime_ns, stat.st_mtime_ns - 10**10))
+
+    # A single pass can only reopen 40 recordings. Dates already rechecked
+    # must not repeatedly consume the next pass's budget.
+    assert refresh()["status"] == "processing"
+    assert refresh() == ready
+    assert models.freeze(tmp_path, "main", THIRD[0]) == original
+    assert all(p.read_bytes() == raw for p, raw in locks.items())
+
+    path = data / "shadow" / (days[0] + ".jsonl")
+    records = [json.loads(x) for x in path.read_text().splitlines()]
+    records[0]["snapshot"]["day_high"] = 120
+    rd.write_lines(path.parent, date.fromisoformat(days[0]), records)
+    assert refresh()["status"] == "source_changed"
+    assert not models.bound(tmp_path, original, "main", THIRD[0], 3)
 
 
 def test_unmeasured_impaired_concentrated_and_post_entry_dates_do_not_train(tmp_path):

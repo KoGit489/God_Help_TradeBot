@@ -560,7 +560,13 @@ def seeded_window(days: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return days[first:]
 
 
-def _coverage(days: list[dict[str, Any]]) -> dict[str, Any]:
+def replay_days(days: list[dict[str, Any]], ranking_since: str | None = None) -> list[dict[str, Any]]:
+    """Use one window for both reports and the experiment, including every gap after a change."""
+    window = seeded_window(days[-180:])
+    return [item for item in window if item["day"] > ranking_since] if ranking_since else window
+
+
+def replay_coverage(days: list[dict[str, Any]]) -> dict[str, Any]:
     """Count actual books and decision inputs for the specified sessions, independently of bar studies."""
     reach: Counter[str] = Counter()
     for item in days:
@@ -877,13 +883,13 @@ class RecordedStore:
             compacted += 1
         self._prune(today, set(protect))
         completed = self.days()
-        archive = _coverage(completed)
+        archive = replay_coverage(completed)
         return {"raw_days": len(raws), "completed_days": len(completed), "compacted_now": compacted,
                 "pending_compaction": pending, "partial_days": sorted(partial),
                 "eligible_days": sum(bool(item["eligible"]) for item in completed),
                 "band_eligible_days": archive["eligible_days"],
                 "reach_evidence": archive["reach_evidence"], "entry_evidence": archive["entry_evidence"],
-                "replay_window": _coverage(seeded_window(completed[-180:]))}
+                "replay_window": replay_coverage(replay_days(completed))}
 
     def _prune(self, today: date, protect: set[str]) -> None:
         cutoff = today - timedelta(days=KEEP_CALENDAR_DAYS)

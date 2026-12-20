@@ -785,7 +785,10 @@ class _RecordedMonitor(MonitorLoop):
     def _symbol_trend(self, symbol: str) -> str | None:
         if self.selection_checks is None:
             return None
-        trend = self.selection_checks.get(symbol)
+        # A recorded check is single-use. Legacy timelines without a trace
+        # remain diagnostic only and cannot supply promotion evidence.
+        trend = (self.selection_checks.pop(symbol, None) if self.trace is not None
+                 else self.selection_checks.get(symbol))
         recheck = self.selection_checks.pop(f"{symbol}:recheck", None)
         if recheck is not None:
             self.selection_checks[symbol] = recheck
@@ -1016,6 +1019,8 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     entry_quote_gaps = 0
     share_limit_retries = 0
     audit = audit_counts()
+    allocation_context = None
+    pending_alternative = None
     depth_slices = protection_gaps = 0
     flat_by_day: dict[str, bool] = {}
 
@@ -1238,9 +1243,15 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                                  and (loop.recorded_decisions or "selection_checks" in step) else None)
         broker.rejected_sizes = step.get("rejected_sizes", {}) if checks else {}
         loop.trace = (DecisionTrace(step["decision_trace"], when, loop.roster_observed_at, spread_multiplier,
-                                    allocation=loop.allocation_check, final_books=step.get("quotes", []))
+                                    allocation=loop.allocation_check, final_books=step.get("quotes", []),
+                                    allocation_context=allocation_context)
                       if checks and "decision_trace" in step else None)
+        if loop.allocation_check or (loop.trace is not None and loop.trace.entry is not None):
+            allocation_context = loop.trace.allocation_context if loop.trace is not None else None
         if loop.selection_checks is not None:
+            if loop.trace is not None and loop.trace.alternate_symbols:
+                from .ranking_trends import replay_checks
+                replay_checks(loop.selection_checks, step["decision_trace"], loop.trace, when, loop.allocation_check)
             # An earlier poll's cached book cannot stand in for this comparison.
             for symbol in {s.symbol for s in snapshots} | set(loop.selection_checks):
                 if symbol not in quote_map:
@@ -1263,6 +1274,19 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                 replayed.append(dict(symbol=entry.symbol, side=entry.side.value, quantity=entry.quantity,
                                      fallback=bool(record.get("fallback"))))
                 entries.append((entry, "fallback" if record.get("fallback") else "main"))
+            # A different name may need another allocation check after
+            # the paper account finished buying. A missing checkpoint cannot
+            # turn a partial allocation into validated full-budget evidence.
+            if pending_alternative is not None and not ledger.data.get("allocation"):
+                if not (loop.allocation_check and loop.trace is not None
+                        and pending_alternative in loop.trace.alternate_symbols
+                        and ("allocation", pending_alternative) not in loop.trace.alternates):
+                    audit["gaps"] += 1
+                pending_alternative = None
+            if loop.trace and not loop.allocation_check and ledger.data.get("allocation"):
+                name = ledger.data["allocation"]["symbol"]
+                if name in loop.trace.alternate_symbols and any(r["symbol"] == name for r in replayed):
+                    pending_alternative = name
             if checks and (loop.recorded_decisions or "decision_trace" in step):
                 compare(audit, loop.trace, replayed, allocation=loop.allocation_check)
             for event in poll.events:
@@ -1278,7 +1302,9 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                     share_limit_retries += 1
                 elif (config.timed_trailing_mode and event.kind == "quote_rejected"
                       and (scan_window_open(when, config.scan_lead_minutes) or (loop.allocation_check and entry_window))
-                      and (loop.selection_checks or {}).get(event.symbol) != "no_book"):
+                      # Use the immutable recording. The single-use trend queue
+                      # may already have consumed this observed no-book event.
+                      and (step.get("selection_checks") or {}).get(event.symbol) != "no_book"):
                     entry_quote_gaps += 1
         for symbol, trade in ledger.data["active"].items():
             if "research_intent" not in trade:
@@ -1290,6 +1316,8 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         if peak_equity > 0:
             drawdown = max(drawdown, (peak_equity - equity) / peak_equity)
         flat_by_day[when.date().isoformat()] = not bool(ledger.data["active"] or ledger.data["orders"])
+    if pending_alternative is not None:
+        audit["gaps"] += 1
     session = get_trading_session(broker.now.date())
     truncated_peak_replay = int(bool(recorded and config.daily_peak_mode and not config.timed_trailing_mode and ledger.data["active"]
                                     and session is not None and broker.now < session.exit_time))

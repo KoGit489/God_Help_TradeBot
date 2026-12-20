@@ -92,12 +92,14 @@ def traced(tier, previous, params, part, *, required=False):
                 return False
             seen.add((day, group))
             if group == tier and winner != prior:
-                switched.setdefault(day, set()).add(winner)
+                switched[label, day] = winner
     if not required:
         return True
     a, b = ({r["day"]: (r["symbol"], r["direction"]) for r in part[k]["logger_evidence"]["rows"]
              if r["main"] is (tier == "main")} for k in ("baseline", "candidate"))
-    return all(switched.get(day, set()).intersection((a[day][0], b[day][0]))
+    # Either side can be the ranker that displaced the original order. Its
+    # own fill must match the switch, even when A is the returning challenger.
+    return all(switched.get(("baseline", day)) == a[day][0] or switched.get(("candidate", day)) == b[day][0]
                for day in a.keys() & b.keys() if a[day] != b[day])
 
 

@@ -11,7 +11,8 @@ from god_help_tradebot import MonitorLoop, PaperBroker, ranking_policy as policy
 from god_help_tradebot.config import BotConfig, STRATEGY_EPOCH, regular_session_strategy
 from god_help_tradebot.logger_evidence import summarize, main_by_side
 from god_help_tradebot.monitor import LoopSummary
-from god_help_tradebot.research import (ResearchPipeline, ExecutionController, read_json, write_json,
+from god_help_tradebot.research import (RECORDED_GATES, STRESS_SCENARIOS, _BudgetExceeded,
+                                       ResearchPipeline, ExecutionController, read_json, write_json,
                                        valid_promotion, compatible_parameters, research_parameters, fixed_fingerprint)
 from god_help_tradebot.state import EquityPerformanceStore
 
@@ -86,13 +87,16 @@ def test_automated_paper_ranking_full_lifecycle(tmp_path, tier, arm):
     assert approval["evidence"]["ranking_evidence"]["passed"]
     assert len(approval["evidence"]["shadow"]["days"]) >= 18
     assert approval["parameters"][tier + "_ranking"] == arm
-    for damage in ("evidence", "trace", "clock", "arm", "source"):
+    for damage in ("evidence", "trace", "wrong_fill", "clock", "arm", "source"):
         bad = deepcopy(approval)
         proof = bad["evidence"]
         if damage == "evidence":
             proof["ranking_evidence"]["gained"] += 1
         elif damage == "trace":
             proof["walk_forward"][0]["candidate"]["ranking_trace"]["decisions"].clear()
+        elif damage == "wrong_fill":
+            switch = proof["walk_forward"][0]["candidate"]["ranking_trace"]["decisions"][0]
+            switch[3], switch[4] = switch[4], switch[3]
         elif damage == "clock":
             bad["selected_at"] = bad["promoted_at"]
         elif damage == "arm":
@@ -140,6 +144,65 @@ def test_automated_paper_ranking_full_lifecycle(tmp_path, tier, arm):
     controller.tick(loop, LoopSummary())
     assert loop._base_config == BASE
     assert ledger.data["execution_refinements"]["rejected"] == [approval["version"]]
+
+
+def test_original_order_can_return_only_when_the_incumbent_switch_matches_its_own_fill():
+    days = ["2026-12-16", "2026-12-17"]
+    active = replace(BASE, main_ranking=4)
+    part = dict(baseline=execution_result(days, active, "main", 4),
+                candidate=execution_result(days, BASE, "main", 4))
+    args = ("main", research_parameters(active), research_parameters(BASE), part)
+    assert policy.traced(*args, required=True)
+    switch = part["baseline"]["ranking_trace"]["decisions"][0]
+    switch[3], switch[4] = switch[4], switch[3]
+    assert not policy.traced(*args, required=True)
+
+
+def test_first_run_budget_stop_preserves_frozen_selection_and_holdout_across_restart(tmp_path):
+    root, data = tmp_path / "research", tmp_path / "data"
+    days = rd.trading_days(74)
+    for day in days[:-2]:
+        rd.write_day(data, day)
+
+    def evaluator(timeline, config, directory, stress, **kw):
+        if interrupt and pipeline.activity.startswith("stress scenario 2 "):
+            raise _BudgetExceeded()
+        dates = sorted({step["time"][:10] for step in timeline})
+        return execution_result(dates, config, "main", 4)
+
+    interrupt = True
+    pipeline = ResearchPipeline(root, data, evaluator=evaluator)
+    pipeline.initialize(BASE)
+    assert pipeline.run(rd.after(days[-3]))["status"] == "blocked_replay_budget"
+    saved = read_json(root / "state.json")
+    assert saved["stage"] == "validating_stress" and len(saved["stress"]) == 1
+    assert saved["ranking_tier"] == "main"
+    assert saved["tested_through"] == days[-3].isoformat()
+    assert not (root / "promotion.json").exists()
+
+    # A later recording belongs to forward shadow, never to a reselected holdout.
+    for day in days[-2:]:
+        rd.write_day(data, day)
+    interrupt = False
+    pipeline = ResearchPipeline(root, data, evaluator=evaluator)
+    resumed = pipeline.run(rd.after(days[-1]))
+    assert resumed["status"] == "awaiting_forward_shadow"
+    assert resumed["candidate"] == saved["candidate"]
+    assert resumed["window"] == saved["window"]
+    assert len(resumed["stress"]) == len(STRESS_SCENARIOS)
+    assert resumed["shadow"]["last_day"] == days[-1].isoformat()
+
+
+def test_cache_retains_a_full_shadow_and_lab_pass_but_drops_older_windows(tmp_path):
+    pipeline = ResearchPipeline(tmp_path / "research", tmp_path / "data")
+    count = 2 * RECORDED_GATES["max_shadow_days"] + 1 + len(STRESS_SCENARIOS)
+    for index in range(count + 1):
+        pipeline.cache.put(str(index), f"window:{index}", {"trades": index})
+    pipeline.prune_cache()
+    reopened = ResearchPipeline(pipeline.root, pipeline.live_data)
+    assert reopened.cache.get("0") is None
+    for index in range(1, count + 1):
+        assert reopened.cache.get(str(index)) == {"trades": index}
 
 
 def test_search_is_bounded_and_single_change_only(tmp_path):

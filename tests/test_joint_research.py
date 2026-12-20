@@ -289,6 +289,7 @@ def test_fourth_comparison_stays_with_its_scan_and_replay_requires_the_observed_
     later = {"time": fill.isoformat(), "quotes": [rd.quote_row("DDD", 10, fill)]}
     # The mocked _enter above intentionally stopped before validation. No later fill
     # may be inferred until both the validation and the two submission books exist.
+    step["selection_checks"]["DDD:recheck"] = "unknown"  # separately observed submission trend
     incomplete = run_research_backtest([step, later], config, tmp_path / "incomplete", recorded=True, logger_data=data)
     assert incomplete["decision_audit"]["gaps"] and not incomplete["order_attempts"]
     stages = step["decision_trace"]["stages"]

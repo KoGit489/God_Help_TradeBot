@@ -10,17 +10,31 @@ from .execution_evidence import ENTRY_CHAIN_SECONDS, fresh, observed_quote, sour
 
 
 class DecisionTrace:
-    def __init__(self, raw, when, roster_at=None, spread=Decimal(1), *, allocation=False, final_books=None):
+    def __init__(self, raw, when, roster_at=None, spread=Decimal(1), *, allocation=False, final_books=None,
+                 allocation_context=None):
         self.gaps = 0
         self.entry = None
         self.books = defaultdict(deque)
         self.spread = spread
         self.alternates = {}
+        self.allocation_context = None
         try:
             self._load(raw, when, roster_at, allocation, final_books)
         except (TypeError, ValueError, ArithmeticError, KeyError, AttributeError):
             self.books.clear()
             self.gaps = 1
+        if not self.gaps and "ranking_books" in raw and (
+                allocation and allocation_context is not None or not allocation and self.entry is not None):
+            from . import ranking_books
+            try:
+                prior = allocation_context if allocation else None
+                observed = ranking_books.replay(raw, when, allocation_context=prior)
+                if observed and not self.books.keys() & observed.keys():
+                    self.allocation_context = ranking_books.next_allocation(raw, raw["ranking_books"], when, prior)
+                    self.alternates = observed
+            except ranking_books.ERRORS:
+                pass  # Missing or invalid alternate evidence can never repair the original decision.
+        self.alternate_symbols = frozenset(symbol for _, symbol in self.alternates)
 
     def _load(self, raw, when, prior, allocation, final_books):
         if type(raw["version"]) is not int or raw["version"] != 1 or not isinstance(raw["stages"], list):
@@ -52,14 +66,6 @@ class DecisionTrace:
                 if books != [last[2]]:
                     raise ValueError("paper submission book differs from final observed depth")
             self.entry = chosen
-            if not allocation and "ranking_books" in raw:
-                from . import ranking_books
-                try:
-                    observed = ranking_books.replay(raw, when)
-                    if not self.books.keys() & observed.keys():
-                        self.alternates = observed
-                except ranking_books.ERRORS:
-                    pass  # Missing or invalid alternate evidence can never repair the original decision.
 
     def take(self, stage: str, symbol: str, when: datetime):
         books = self.books.get((stage, symbol))
