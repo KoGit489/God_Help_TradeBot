@@ -22,7 +22,8 @@ CFG = regular_session_strategy(BotConfig())
 
 
 def pulse(now):
-    return dict(at=now.isoformat(), polls=4, errors=0, backoff=False, protection_urgent=False,
+    return dict(at=now.isoformat(), polls=int(now.timestamp()), instance="a"*32, release=REV,
+                errors=0, backoff=False, protection_urgent=False,
                 account_recovery=False, contract=[], elapsed_ms=60,
                 broker=dict(positions={}, asof=now.isoformat(), orders={}, transition=False))
 
@@ -103,12 +104,26 @@ def test_retry_only_while_flat_then_require_verified_restoration(tmp_path):
     save(root/"pulse.json", dict(pulse(future), accepted=req["at"]))
     sup.tick(tmp_path, future, checks, REV)
     assert not [i for i in sup.history(root,future) if i.get("outcome")=="recovered"]
-    save(path,original)
+    restored = future.isoformat()
+    original["work"]["checked_at"] = restored
+    save(path, original)
+    for name in ("strategy-lab", "shadow/summary"):
+        file = tmp_path / "research" / (name + ".json")
+        save(file, dict(maybe(file), generated_at=restored))
+    receipt = dict(id=req["id"], pid=37, completed=restored,
+                   statuses=dict(research="blocked_data", lab="incomplete_evidence", parallel="audited"),
+                   stamps=dict(research=restored, lab=restored, parallel=restored))
+    save(tmp_path / "research/retry_research.receipt.json", receipt)
+    worker = dict(id=req["id"], accepted=req["at"], pid=37, exit=0)
     future += timedelta(minutes=1)
-    save(root/"pulse.json", pulse(future))
+    save(root/"pulse.json", dict(pulse(future), worker=worker))
+    sup.tick(tmp_path, future, checks, REV)
+    assert not [i for i in sup.history(root,future) if i.get("outcome")=="recovered"]
+    future += timedelta(minutes=1)
+    save(root/"pulse.json", dict(pulse(future), worker=worker))
     sup.tick(tmp_path, future, checks, REV)
     match = [i for i in sup.history(root,future) if i.get("outcome")=="recovered"]
-    assert len(match)==1 and match[0]["action"]=="retry_research"
+    assert len(match)==1 and match[0]["action"]=="retry_research" and match[0]["verified"]
     assert not maybe(root/"state.json")["pending"]
 
 
@@ -167,7 +182,7 @@ def test_frozen_nightly_without_regression_pass_and_private_ledger_unchanged(tmp
         sup.nightly(tmp_path,NOW.replace(day=21,hour=10),REV,checks)
 
 
-def test_worker_observation_in_thread_without_broker_call(tmp_path):
+def test_worker_observation_in_thread_without_broker_call(tmp_path, monkeypatch):
     root,_ = setup(tmp_path)
     broker=NS(live_mode=False,sandbox_mode=True,_orders={})
     now=datetime.now(EASTERN)
@@ -176,9 +191,10 @@ def test_worker_observation_in_thread_without_broker_call(tmp_path):
             _rate_limit_backoff_active=False,_service_unavailable_backoff_active=False)
     capture_account(loop,{"TEST":NS(quantity=-4)})
     assert snapshot(loop,now,1,True)["broker"]["positions"]=={"TEST":-4}
-    save(root/"status.json",dict(at=now.isoformat(),promotion_checks=True))
+    monkeypatch.setenv("TRADEBOT_RELEASE", REV)
     writer=PaperPulse(root)
     try:
+        save(root/"status.json",dict(at=now.isoformat(),promotion_checks=True,release=REV,instance=writer.instance))
         writer.observe(loop,NS(polls=12,events=[]),0,True,None,None,False,.10)
         for _ in range(200):
             if writer.ready(now):

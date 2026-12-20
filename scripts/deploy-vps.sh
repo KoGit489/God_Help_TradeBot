@@ -84,7 +84,7 @@ if ! preflight; then
   exit 1
 fi
 cp -p equity_performance.json "$release/"
-for file in bot_state.json bot_config.json study_state.json exchange_calendar.json; do
+for file in equity_performance.orders.log bot_state.json bot_config.json study_state.json exchange_calendar.json; do
   if [[ -f $file ]]; then cp -p "$file" "$release/"; fi
 done
 mkdir "$release/research"

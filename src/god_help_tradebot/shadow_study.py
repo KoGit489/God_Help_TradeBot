@@ -220,6 +220,11 @@ def refresh(root: Path, data: Path, now: datetime, *, seconds: float = 90):
         schedules={"main": opening.get("session_days"), "fallback": history.get("session_days")})
     from . import ranking_fit
     payload["ranking_inputs"] = ranking_fit.capture(root, data, payload["finalist_research"])
+    from . import shadow_diagnostics
+    payload["selection_diagnostics"] = shadow_diagnostics.review(
+        root, data, now, recorded, campaigns,
+        bad.union(invalid, fallback.get("impaired_days", []), payload["paper_paths"].get("invalid", [])),
+        pending, payload["finalist_research"], min(deadline, monotonic() + 10))
     fallback["historical"] = ({k: v for k, v in history.items() if k != "forward_rows"} or
                               dict(status="waiting_for_history", promotion_eligible=False))
     # Preserve full inputs in the audit journal, keep both public reports compact.
@@ -326,6 +331,8 @@ def main():
         result = tick_history.import_files(args.root / "ticks", args.day, args.symbol, args.quotes, args.trades)
     elif args.mode == "live":
         result = live(args.root, args.data, now)
+        from .repair_evidence import worker_done
+        worker_done(args.root, "retry_shadow", result)
     elif args.mode == "download":
         result = download(args.root, args.data, now)
     else:

@@ -10,7 +10,7 @@ dest=$checks/releases/$rev
 units=/etc/systemd/system
 umask 022
 [[ ! -L "$checks" && ! -L "$PWD/maintenance" ]]
-test -x "$checks/env/bin/python"
+test -x "$checks/aligned-312/bin/python"
 if [[ $mode == stage ]]; then
   install -d -m 0755 "$checks/releases"
   if [[ -e "$dest" ]]; then
@@ -37,10 +37,10 @@ with tarfile.open(mode="r|", fileobj=sys.stdin.buffer) as archive:
   unit="tradebot-stage-${rev:0:12}-$$"
   result=0
   systemd-run --quiet --wait --unit="$unit" --collect \
-    -p DynamicUser=yes -p StateDirectory=tradebot-checks -p ProtectHome=yes -p PrivateNetwork=yes \
+    -p DynamicUser=yes -p User=tradebot-checks -p StateDirectory=tradebot-checks -p ProtectHome=yes -p PrivateNetwork=yes \
     -p NoNewPrivileges=yes -p ProtectSystem=strict -p PrivateTmp=yes -p PrivateDevices=yes \
     -p MemoryMax=400M -p CPUQuota=85% -p Nice=15 -p RuntimeMaxSec=1350 \
-    "$checks/env/bin/python" -IB "$dest/scripts/check-release.py" full || result=$?
+    "$checks/aligned-312/bin/python" -IB "$dest/scripts/check-release.py" full || result=$?
   journalctl --no-pager -u "$unit.service" -o cat -n 30
   exit "$result"
 fi
@@ -49,14 +49,17 @@ fi
 from pathlib import Path
 from datetime import datetime, timezone
 import sys, json
-result=json.loads(Path('/var/lib/tradebot-checks/full.json').read_text())
-assert result["release"]==sys.argv[1] and result["passed"] is True and result["count"]>=2105
+result=json.loads((Path('/var/lib/tradebot-checks')/sys.argv[1]/'full.json').read_text())
+assert result["release"]==sys.argv[1] and result["passed"] is True and result["count"]>=2278
+import importlib.metadata
+assert result["environment"]["python"]==list(sys.version_info[:3])
+assert all(importlib.metadata.version(k)==v for k,v in result["environment"]["dependencies"].items())
 assert 0 <= (datetime.now(timezone.utc)-datetime.fromisoformat(result["at"])).total_seconds() < 86400
 PY
 install -d -m 0700 "$PWD/maintenance" "$units/tradebot.service.d"
 if [[ $mode == arm ]]; then
   # Only the installed release understands this switch. Restart via deploy-vps.sh.
-  printf '[Service]\nEnvironment=TRADEBOT_SUPERVISED=1\n' > "$units/tradebot.service.d/paper-health.conf"
+  printf '[Service]\nEnvironment=TRADEBOT_SUPERVISED=1\nEnvironment=TRADEBOT_RELEASE=%s\n' "$rev" > "$units/tradebot.service.d/paper-health.conf"
   systemctl daemon-reload
   exit
 fi
@@ -67,8 +70,9 @@ cat > "$units/tradebot-tests@.service" <<UNIT
 Description=Credential-free paper bot regression tests (%i)
 [Service]
 Type=oneshot
-ExecStart=$checks/env/bin/python -IB $dest/scripts/check-release.py %i
+ExecStart=$checks/aligned-312/bin/python -IB $dest/scripts/check-release.py %i
 StateDirectory=tradebot-checks
+User=tradebot-checks
 DynamicUser=yes
 PrivateNetwork=yes
 PrivateTmp=yes
@@ -120,13 +124,31 @@ Persistent=false
 WantedBy=timers.target
 UNIT
 }
+cat > "$units/tradebot-catchup.service" <<UNIT
+[Unit]
+Description=Reconcile missed paper inspections
+[Service]
+Type=oneshot
+WorkingDirectory=$PWD
+ExecStart=$PWD/.venv/bin/python -IB $dest/scripts/catch-up.py $rev
+PrivateNetwork=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=$PWD/maintenance
+InaccessiblePaths=-/root/.ssh -/root/.config -$PWD/.env -$PWD/.git
+UMask=0077
+TimeoutStartSec=45
+UNIT
+create_timer tradebot-catchup '*-*-* *:04,14,24,34,44,54:30'
 create_timer tradebot-tests@preopen '*-*-* 08:20:00 America/New_York'
 create_timer tradebot-tests@full '*-*-* 17:15:00 America/New_York'
 create_timer tradebot-observer@nightly '*-*-* 18:15:00 America/New_York'
 create_timer tradebot-observer@tick '*-*-* *:*:15'
 systemctl daemon-reload
 systemd-analyze verify tradebot-observer@tick.service tradebot-tests@full.service
-systemctl enable --now tradebot-{observer@tick,observer@nightly,tests@preopen,tests@full}.timer
+systemctl enable --now tradebot-{observer@tick,observer@nightly,tests@preopen,tests@full,catchup}.timer
 systemctl start tradebot-tests@preopen.service
 systemctl start tradebot-observer@nightly.service
 systemctl start tradebot-observer@tick.service

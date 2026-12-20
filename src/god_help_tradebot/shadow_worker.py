@@ -52,11 +52,15 @@ class ShadowWorker:
             self.next_download = clock + 60
             keys.update(("WEBULL_API_KEY", "WEBULL_API_SECRET", "APCA_API_KEY_ID", "APCA_API_SECRET_KEY"))
         # Never forward any account identifier. The live replay has no network credentials.
+        from .repair_evidence import worker_environment
+        environment = {k: v for k, v in os.environ.items() if k.upper() in keys}
+        if mode == "live":
+            environment.update(worker_environment(self, clock))
         self.process = subprocess.Popen(
             [sys.executable, "-B", "-m", "god_help_tradebot.shadow_study", "--root", str(self.root),
              "--data", str(self.data), "--mode", mode], stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            env={k: v for k, v in os.environ.items() if k.upper() in keys})
+            env=environment)
         self.watchdog.started(clock)
         if mode == "live":
             self.stamp = stamp

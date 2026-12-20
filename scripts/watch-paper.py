@@ -81,11 +81,18 @@ def process(directory, payload, now):
     except (OSError, ValueError):
         old={}
     faults=classify(payload,now)
-    repeat=faults and old.get("alerts")==faults
-    count=old.get("count")
-    count=count+1 if repeat and type(count) is int else int(bool(faults))
-    alert=count in (2, 12) or (count>12 and count%144==0)
-    row=dict(at=now.isoformat(),alerts=faults,count=count,notified=bool(alert))
+    # Each ongoing fault keeps its own notification clock even as others clear.
+    before=old.get("counts", {})
+    counts={}
+    for code in faults:
+        count=before.get(code) if isinstance(before,dict) else None
+        counts[code]=count+1 if type(count) is int and count>0 else 1
+    notices=[k for k,n in counts.items() if n in (2,12) or n>12 and n%144==0 or
+             n==1 and k in {"protection_urgent","account_uncertain","trading_loop_unavailable",
+                              "reconciliation_required","ledger_missing","loop_frozen","bot_stale"}]
+    alert=bool(notices)
+    row=dict(at=now.isoformat(),alerts=faults,counts=counts,count=max(counts.values(),default=0),
+             notices=notices,notified=alert)
     if not faults or "connection_unverified" not in faults:
         for key in ("tested","verified"):
             if type(payload.get(key)) is int:
@@ -105,11 +112,24 @@ def process(directory, payload, now):
 
 
 def main():
-    row=process(Path(__file__).resolve().parent,probe(sys.argv[1]),datetime.now(timezone.utc))
+    folder=Path(__file__).resolve().parent
+    now=datetime.now(timezone.utc)
+    payload=probe(sys.argv[1])
+    if (folder/"paper-backup.py").is_file() and isinstance(payload.get("alerts"),list):
+        try:
+            check=json.loads((folder/"recovery"/"verified.json").read_text())
+            elapsed=(now-datetime.fromisoformat(check["verified"])).total_seconds()
+            if not -30<=elapsed<=48*3600:
+                raise ValueError
+        except (OSError,TypeError,ValueError,KeyError):
+            payload["alerts"].append("offsite_copy_due")
+    row=process(folder,payload,now)
     if row["notified"] and os.name=="nt":
         import ctypes
-        ctypes.windll.user32.MessageBoxTimeoutW(None, "Please check the paper bot.\n"+", ".join(row["alerts"][:5]),
+        ctypes.windll.user32.MessageBoxTimeoutW(None, "Please check the paper bot.\n"+", ".join(row["notices"][:5]),
                                                "God Help TradeBot", 0x30,0,30000)
+    elif row["notified"]:
+        print("Paper bot alert", ", ".join(row["notices"]), file=sys.stderr)
     return 1 if row["alerts"] else 0
 
 

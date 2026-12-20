@@ -1015,23 +1015,14 @@ class WebullSandboxBroker:
         if missing_price:
             self._recover_filled_prices_from_history(missing_price)
 
-    def _recover_filled_prices_from_history(self, orders: list[PaperOrder]) -> None:
+    def history_records(self, requested_ids: set[str]) -> dict[str, list[dict[str, Any]]] | None:
+        """A partial or throttled traversal cannot prove the identity or price of an order."""
         now = monotonic()
         last = getattr(self, "_last_order_history_lookup_at", None)
         if last and now - last < 300:
             return
         self._last_order_history_lookup_at = now
         today = date.today()
-        response = self.session.trade_client.order_v3.get_order_history(
-            self._resolve_account_id(),
-            page_size=100,
-            start_date=(today - timedelta(days=30)).isoformat(),
-            end_date=today.isoformat(),
-        )
-        if getattr(response, "status_code", 200) != 200:
-            return
-        history = response.json()
-        requested_ids = {order.client_order_id for order in orders}
         matching: dict[str, list[dict[str, Any]]] = {}
 
         def collect(value: Any) -> None:
@@ -1045,9 +1036,55 @@ class WebullSandboxBroker:
                 for child in value:
                     collect(child)
 
-        if isinstance(history, dict) and (history.get("error_code") or history.get("success") is False):
+        cursor = {}
+        seen = set()
+        for _ in range(MAX_OPEN_ORDER_PAGES):
+            response = self.session.trade_client.order_v3.get_order_history(
+                self._resolve_account_id(), page_size=100,
+                start_date=(today - timedelta(days=30)).isoformat(),
+                end_date=today.isoformat(), **cursor)
+            _check_order_throttle(response)
+            if getattr(response, "status_code", 200) != 200:
+                return
+            history = response.json()
+            rows = history
+            more = False
+            if isinstance(history, dict):
+                if history.get("error_code") or history.get("success") is False:
+                    return
+                rows = history.get("orders", history.get("data"))
+                more = history.get("has_more", False)
+            if not isinstance(rows, list) or type(more) is not bool:
+                return
+            collect(rows)
+            # A grouped response can contain more than page_size children.
+            # Finish every page before accepting even an apparently exact price.
+            if not rows:
+                if more:
+                    return
+                break
+            if not more and len(rows) < 100 and not any(
+                    isinstance(row, dict) and "orders" in row for row in rows):
+                break
+            try:
+                legs = _open_order_rows(rows)
+            except RuntimeError:
+                return
+            if not more and len(legs) < 100:
+                break
+            key = legs[-1]["client_order_id"]
+            if key in seen:
+                return
+            seen.add(key)
+            cursor = {"last_client_order_id": key}
+        else:
             return
-        collect(history)
+        return matching
+
+    def _recover_filled_prices_from_history(self, orders: list[PaperOrder]) -> None:
+        matching = self.history_records({order.client_order_id for order in orders if order.client_order_id})
+        if not matching:
+            return
         for order in orders:
             prices = set()
             for record in matching.get(order.client_order_id, []):
@@ -1160,10 +1197,14 @@ class WebullSandboxBroker:
 
     def assert_no_remote_open_orders(self, *, allowed_client_order_ids: frozenset[str] = frozenset()) -> None:
         """Block startup rather than duplicate orders lost from the local cache."""
+        self.remote_open_orders(allowed_client_order_ids)
+
+    def remote_open_orders(self, allowed_client_order_ids=None) -> dict[str, dict]:
+        """Read every distinct leg. No authority to cancel an unfamiliar broker order."""
         self._require_session()
         account_id = self._resolve_account_id()
         cursor = None
-        seen_ids: set[str] = set()
+        found = {}
         for _page_index in range(MAX_OPEN_ORDER_PAGES):
             params: dict[str, Any] = {"page_size": 100}
             if cursor is not None:
@@ -1178,17 +1219,17 @@ class WebullSandboxBroker:
             if not isinstance(records, list):
                 raise RuntimeError("Unexpected open-order response; startup blocked")
             if not records:
-                return
+                return found
             for record in _open_order_rows(records):
                 client_id = record["client_order_id"]
-                if client_id in seen_ids:
+                if client_id in found:
                     raise RuntimeError("Invalid or repeated open-order page; startup blocked")
-                if client_id not in allowed_client_order_ids:
+                if allowed_client_order_ids is not None and client_id not in allowed_client_order_ids:
                     raise RuntimeError(
                         "Server-side working orders exist; startup blocked to prevent duplicates. "
                         "Resolve existing orders before restarting."
                     )
-                seen_ids.add(client_id)
+                found[client_id] = record
             cursor = client_id
         raise RuntimeError("Open-order pagination limit reached; startup blocked")
 

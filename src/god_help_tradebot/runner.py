@@ -21,6 +21,7 @@ from typing import Callable
 
 from .broker import WebullSandboxBroker, is_service_unavailable_error
 from .config import BotConfig
+from .execution_guard import exclusive_runner
 from .confirm import confirm_candidate
 from .monitor import ENTRY_ATTEMPTS_PER_CYCLE, FALLBACK_MIN_VOLUME, LoopEvent, LoopSummary, MonitorLoop
 from .recorder import SessionRecorder, list_recorded_days
@@ -139,6 +140,13 @@ def _poll_interval(loop, config: BotConfig, poll_seconds: float) -> float:
     return poll_seconds
 
 
+def _closing_reserve(now: datetime) -> bool:
+    """Reserve the last three pre-liquidation minutes and closing minute for account I/O."""
+    local = now.astimezone(EASTERN)
+    session = get_trading_session(local.date())
+    return bool(session and session.exit_time - timedelta(minutes=3) <= local < session.market_close)
+
+
 def _setup_logging(log_file: str | Path = LOG_FILE) -> logging.Logger:
     logger = logging.getLogger("god_help_tradebot")
     logger.setLevel(logging.INFO)
@@ -158,7 +166,8 @@ def _log_events(logger: logging.Logger, summary: LoopSummary, seen: int,
     for event in summary.events[seen:]:
         log = logger.warning if event.kind in {"service_unavailable_backoff", "exit_delayed", "bracket_degraded",
                                                "bracket_target_lost", "rate_limit_backoff"} else logger.info
-        if event.kind in {"protection_gap", "placement_unverified", "order_submission_uncertain"}:
+        if event.kind in {"protection_gap", "placement_unverified", "order_submission_uncertain",
+                          "position_disputed", "broker_discrepancy", "closing_deadline_risk"}:
             log = logger.critical
         log("[%s] %s: %s", event.kind, event.symbol, event.detail)
         if review_loggers:
@@ -280,6 +289,7 @@ def _retry_account_read(operation: Callable, logger: logging.Logger, stop_flag: 
                 raise _StartupStopped()
 
 
+@exclusive_runner()
 def run_bot(
     *,
     config: BotConfig | None = None,
@@ -529,7 +539,7 @@ def run_bot(
                 loop._maintenance_block_promotion = not pulse.ready(loop._now())
             defer_background = getattr(loop, "protection_urgent", False)
             if config.timed_trailing_mode:
-                defer_background = defer_background or execution_priority(loop._now())
+                defer_background = defer_background or execution_priority(loop._now()) or _closing_reserve(loop._now())
             if execution_controller is not None and not loop._account_recovery_required and not defer_background:
                 try:
                     execution_controller.tick(loop, summary)
@@ -550,7 +560,8 @@ def run_bot(
             loop.run_once(summary)
             urgent = getattr(loop, "protection_urgent", False)
             # A slow poll can cross the opening or closing boundary.
-            defer_background = (defer_background or urgent
+            closing = config.timed_trailing_mode and _closing_reserve(loop._now())
+            defer_background = (defer_background or urgent or closing
                                 or config.timed_trailing_mode and execution_priority(loop._now()))
             if shadow is not None and not urgent:
                 try:
@@ -562,7 +573,8 @@ def run_bot(
                         if any(datetime.fromisoformat(t["opened_at"]).astimezone(EASTERN).date() == moment.date()
                                for t in recent):
                             shadow.after_entry(moment, loop.config)
-                    shadow_worker.tick(moment)
+                    if not closing:
+                        shadow_worker.tick(moment)
                 except Exception as error:
                     logger.warning("[shadow_gap] recorder unavailable (%s)", type(error).__name__)
             if (config.timed_trailing_mode and loop.recorder is not None and isinstance(broker, WebullSandboxBroker)

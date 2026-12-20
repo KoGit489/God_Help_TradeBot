@@ -52,14 +52,15 @@ class PlacementCooldown:
             self.retry_at = saved["retry_at"]
             self.blocked = True
 
-    def pause(self, error: Exception, now: datetime) -> float:
+    def pause(self, error: Exception, now: datetime, *, save=True) -> float:
         self.attempts += 1
         delay = retry_delay(error, self.attempts, now)
         self.retry_at = now.timestamp() + delay
         self.blocked = True
         if self.ledger is not None:
             self.ledger.data["placement_cooldown"] = {"attempts": self.attempts, "retry_at": self.retry_at}
-            self.ledger.save()
+            if save:
+                self.ledger.save()
         return delay
 
     def reconcile(self, broker: Any, now: datetime) -> bool:

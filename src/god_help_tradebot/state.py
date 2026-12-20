@@ -8,6 +8,8 @@ required for a single-machine bot.
 from __future__ import annotations
 
 import json
+import logging
+import os
 import time
 import uuid
 from dataclasses import replace
@@ -20,6 +22,7 @@ from .config import EARLIER_EPOCHS, STRATEGY_EPOCH, BotConfig
 from .logger_evidence import (LOGGER_RULES, fallback_metrics, fallback_outcomes, fallback_passed,
                               net_pnl, realized_target, trade_diagnostic)
 from .monitor import ExitPlan
+from .execution_guard import append_event, sync_directory
 from .paper import PaperOrder, Position
 from .peak import SENSITIVITY_LIMIT, PeakParams
 from .risk import MAX_ORDER_QUANTITY
@@ -46,6 +49,17 @@ def replace_state_file(temp: Path, target: Path) -> None:
                 raise
             time.sleep(delay)
     temp.replace(target)
+
+
+def _publish(path: Path, content: str) -> None:
+    """Commit a full generation before permitting the corresponding broker operation."""
+    temp = path.with_suffix(path.suffix + ".tmp")
+    with temp.open("w", encoding="utf-8") as output:
+        output.write(content)
+        output.flush()
+        os.fsync(output.fileno())
+    replace_state_file(temp, path)
+    sync_directory(path.parent)
 
 
 def peak_allowed_percent(extreme: Decimal, high: Decimal, low: Decimal, tolerance: float, range_fraction: float) -> Decimal:
@@ -135,9 +149,9 @@ class StateStore:
                 for symbol, plan in plans.items()
             }
         }
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        replace_state_file(tmp, self.path)
+        content = json.dumps(payload, indent=2)
+        if not self.path.exists() or self.path.read_text(encoding="utf-8") != content:
+            _publish(self.path, content)
 
     def clear(self, symbol: str, plans: dict[str, ExitPlan]) -> None:
         """Drop one symbol's plan and persist the rest."""
@@ -391,13 +405,66 @@ class EquityPerformanceStore:
             except (OSError, ValueError, TypeError, KeyError, InvalidOperation) as error:
                 raise RuntimeError("Equity performance ledger unreadable or belongs to another account; reconcile before startup") from error
         else:
+            if self.path.with_suffix(".orders.log").exists() or self.path.with_suffix(self.path.suffix + ".tmp").exists():
+                raise RuntimeError("Missing paper ledger with prior activity. Reconcile before startup.")
             self.save()
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        temp = self.path.with_suffix(self.path.suffix + ".tmp")
-        temp.write_text(json.dumps(self.data, indent=2) + "\n", encoding="utf-8")
-        replace_state_file(temp, self.path)
+        _publish(self.path, json.dumps(self.data, indent=2) + "\n")
+
+    def begin_submission(self, orders, role, now, *, campaign=None, closing_reason=None, **meta):
+        """Save both legs and the uncertainty barrier in a single atomic publication."""
+        first = orders[0]
+        ids = [order.client_order_id for order in orders]
+        if (self.data.get("submission_uncertain") or not all(ids) or len(ids) != len(set(ids))
+                or any(key in self.data["orders"] or key in self.data["fills"] for key in ids)):
+            raise RuntimeError("Duplicate or unresolved paper intent")
+        intent = dict(symbol=first.symbol, role=role, client_order_id=ids[0], ids=ids,
+                      side=first.side.value, quantity=first.quantity, at=now.isoformat(),
+                      error_type="awaiting_receipt")
+        if first.combo_id:
+            intent["combo_id"] = first.combo_id
+        if campaign is not None:
+            intent["campaign"] = campaign
+        if closing_reason:
+            intent["closing_reason"] = closing_reason
+        self.data["submission_uncertain"] = intent
+        for order in orders:
+            self.track_order(order, role, _batch=True, **meta)
+            self.data["orders"][order.client_order_id]["submitted_at"] = now.isoformat()
+        self.save()
+        for key in ids:
+            append_event(self.path.with_suffix(".orders.log"), key, self.data["orders"][key], "intent", now)
+
+    def _observation(self, key, record, event, now, order=None):
+        try:
+            append_event(self.path.with_suffix(".orders.log"), key, record, event, now, order)
+        except OSError:
+            # The authoritative intent and fill ledger still protect the position.
+            logging.getLogger("god_help_tradebot").error("[recording_gap] paper order observation unavailable")
+
+    def submission_result(self, event, now, error=None):
+        intent = self.data["submission_uncertain"]
+        if event not in {"accepted", "uncertain", "recovered", "rejected", "throttled", "expired"}:
+            raise ValueError("Unknown submission outcome")
+        records = {key: self.data["orders"][key] for key in intent["ids"]}
+        if event == "uncertain":
+            intent["error_type"] = type(error).__name__
+        else:
+            if event in {"rejected", "throttled", "expired"}:
+                for key in records:
+                    del self.data["orders"][key]
+            elif intent.get("campaign") is not None and intent["role"] == "ENTRY":
+                self.data["allocation"] = intent["campaign"]
+            elif intent["role"] == "EXIT" and intent.get("closing_reason") in ("closing_minute", "missed_prior_close"):
+                trade = self.data["active"].get(intent["symbol"])
+                if trade:
+                    trade.setdefault("exit_trigger", intent["closing_reason"])
+            del self.data["submission_uncertain"]
+        self.save()
+        for key, record in records.items():
+            self._observation(key, record, event, now)
 
     def key(self, order: PaperOrder) -> str:
         return order.client_order_id or str(order.order_id)
@@ -467,7 +534,7 @@ class EquityPerformanceStore:
 
     def track_order(self, order: PaperOrder, role: str, *, fallback: bool = False,
                     chase_anchor: Decimal | None = None, overnight_hold: bool = False,
-                    basis: Decimal | None = None, entry_profile: str | None = None) -> None:
+                    basis: Decimal | None = None, entry_profile: str | None = None, _batch=False) -> None:
         key = self.key(order)
         if key not in self.data["orders"]:
             self.data["orders"][key] = {
@@ -489,10 +556,13 @@ class EquityPerformanceStore:
                 self.data["orders"][key]["entry_profile"] = entry_profile
             if role == "ENTRY" and overnight_hold and order.side.value == "BUY":
                 self.data["orders"][key]["overnight_hold"] = True
-            self.save()
+            if not _batch:
+                self.save()
 
     def record_fill(self, order: PaperOrder, role: str, now: datetime) -> None:
         key = self.key(order)
+        tracked = self.data["orders"].get(key)
+        journaled = tracked and tracked.get("submitted_at")
         quantity = getattr(order, "filled_quantity", 0)
         if not quantity and order.status.value == "FILLED":
             quantity = order.quantity
@@ -504,6 +574,9 @@ class EquityPerformanceStore:
             if order.status.value == "CANCELED" and not quantity:
                 if self.data["orders"].pop(key, None) is not None:
                     self.save()
+                    if journaled:
+                        event = "rejected" if order.broker_status in ("REJECTED", "FAILED") else "canceled"
+                        self._observation(key, tracked, event, now, order)
             return
         price = Decimal(str(order.fill_price))
         if not price.is_finite() or price <= 0:
@@ -521,6 +594,8 @@ class EquityPerformanceStore:
             if order.status.value != "OPEN":
                 if self.data["orders"].pop(key, None) is not None:
                     self.save()
+                    if journaled:
+                        self._observation(key, tracked, order.status.value.lower(), now, order)
             return
         notional = price * quantity
         incremental = notional - Decimal(prior["notional"])
@@ -535,6 +610,12 @@ class EquityPerformanceStore:
                 }
                 if self.data["orders"].get(key, {}).get("fallback") is True:
                     trade["fallback"] = True
+                if journaled and (submitted := datetime.fromisoformat(tracked["submitted_at"])).astimezone(
+                        EASTERN).date() != now.astimezone(EASTERN).date():
+                    # A prior-session DAY entry discovered late is overdue.
+                    # Preserve the observation time and exclude it from promotion.
+                    trade["submitted_session"] = submitted.astimezone(EASTERN).date().isoformat()
+                    trade["promotion_eligible"] = False
                 if profile := self.data["orders"].get(key, {}).get("entry_profile"):
                     trade["entry_profile"] = profile
                 if self.data["orders"].get(key, {}).get("overnight_hold") is True:
@@ -563,6 +644,8 @@ class EquityPerformanceStore:
         if order.status.value != "OPEN":
             self.data["orders"].pop(key, None)
         self.save()
+        if journaled:
+            self._observation(key, tracked, "partial" if order.status.value == "OPEN" else order.status.value.lower(), now, order)
 
     def finalize(self, positions: dict[str, Position], now: datetime, config: BotConfig,
                  min_confirmation: float) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:

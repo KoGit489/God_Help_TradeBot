@@ -2,6 +2,47 @@
 
 Runs the bot 24/7 without your home PC. Sandbox-only; live trading stays off.
 
+## Paper execution recovery
+
+The installed opening strategy has one order owner. On Linux the runner
+holds an abstract Unix socket for its entire lifetime, including startup
+verification. Other checkouts in that network namespace cannot start a second
+runner. Windows uses a kernel file lock in the user temporary directory.
+This is a single-host installation. Never run another host against the same
+account or trade in it manually while the service is running.
+
+The runner saves each client order ID, order terms, both protective legs
+and the pending allocation or closing reason in the paper ledger before
+dispatch. Ledger and exit plan writes flush a complete replacement before
+publishing it. The runner rebuilds active plans from priced ledger fills
+after restart, keeping exit requests latched. Private append-only observations
+in `equity_performance.orders.log` include intents, acknowledgments, refusals,
+recoveries and cumulative fills. An intent alone never proves submission or
+execution. Keep the journal together with the ledger, logs and recordings.
+
+On an unanswered submission the runner blocks new writes. It checks the
+account, exact order identity and terms, working orders, priced fill quantities
+and two position reads. Every leg must match. If detail has disappeared,
+a single matching terminal record from the bounded history search may supply
+the missing evidence. It resumes normal protection and closing only after
+agreement. A missing ID, unknown submission from an older release, interrupted
+write before transmission or persistent mismatch can still require manual
+reconciliation. Never clear a marker based on an empty orders page.
+
+While holding, the runner checks the full working list every two minutes
+outside critical periods. It continues direct order monitoring when a page
+lags. Unknown or contradictory orders require resolution before further writes.
+Two empty position reads cannot cancel protection if priced fills still
+indicate exposure. The last three minutes before the scheduled exit reserve
+account access for risk management, including on shortened sessions. Delays
+that reach the closing window produce a critical warning. These safeguards
+cannot ensure a fill or overcome a broker outage.
+
+The isolated suite includes `tests/test_execution_guard.py`. It rehearses
+interrupted writes, missing acknowledgments, partial exits, delayed inventory,
+disputed positions, restart recovery, conflicting history pages and overlapping
+runner processes using a fake SDK. No account credentials are required.
+
 ## Paper order protection
 
 A definite placement throttle pauses new orders across the paper account. Retry

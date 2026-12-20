@@ -16,15 +16,17 @@ from .schedule import EASTERN
 
 
 TRADE_FAULTS = ("fill_quantity", "pnl_mismatch", "average_mismatch", "outcome_mismatch", "late_exit")
-BRACKET_FAULTS = ("stop_coverage", "target_coverage", "protection_price", "protection_side")
+BRACKET_FAULTS = ("stop_coverage", "target_coverage", "protection_price", "protection_side", "compound_protection")
 BOOK_FAULTS = ("stale_quote", "future_quote", "synthetic_quote", "missing_depth", "crossed_quote")
 REJECTION_FAULTS = ("ambiguous_timeout", "misleading_502", "throttle")
 PULSE_FAULTS = ("bot_stale", "future_pulse", "contract_drift", "protection_urgent")
 REPAIR_FAULTS = ("request_during_close", "duplicate_request", "stale_request", "unknown_request")
+RECOVERY_FAULTS = ("unrelated_worker", "stale_output", "migrating_failure", "loop_frozen")
 FAULTS = (*TRADE_FAULTS, *BRACKET_FAULTS, *BOOK_FAULTS, *REJECTION_FAULTS,
-          *PULSE_FAULTS, *REPAIR_FAULTS, "outage_on_retry", "over_cover", "position_response_error")
+          *PULSE_FAULTS, *REPAIR_FAULTS, *RECOVERY_FAULTS, "outage_on_retry", "over_cover", "position_response_error")
 CONTROLS = ("valid_settlement", "valid_protection", "fresh_quote", "explicit_rejection",
-            "paper_target", "paper_stop", "paper_close", "valid_pulse", "valid_request")
+            "paper_target", "paper_stop", "paper_close", "valid_pulse", "valid_request",
+            "valid_recovery", "valid_progress")
 RECIPES = FAULTS + CONTROLS
 
 
@@ -80,8 +82,14 @@ def _audit(case, seed):
             orders["target"]["limit_price"] = str(target + 1)
         elif case == "protection_side":
             orders["stop"]["side"] = "SELL" if short else "BUY"
+        elif case == "compound_protection":
+            orders["stop"]["quantity"] -= 1
+            orders["target"]["limit_price"] = str(target + 1)
+            orders["stop"]["side"] = "SELL" if short else "BUY"
         issues = check_protection(trade, orders, {})
     codes = {issue["code"] for issue in issues}
+    if case == "compound_protection":
+        return {"stop_coverage", "protection_price", "protection_pair", "protection_side"} <= codes
     return not codes if case in CONTROLS else case in codes
 
 
@@ -196,6 +204,43 @@ def _retry_guard(case, seed):
     return not allowed and research.next_launch == observer.next_check == 100 and observer.stamp == 123
 
 
+def _recovery(case, when, seed):
+    from .maintenance_tracking import incidents, progress
+    from .repair_evidence import output_confirmed
+
+    key = f"{seed:032x}"
+    if case in ("loop_frozen", "valid_progress"):
+        backoff = bool(seed % 2)
+        state = {}
+        pulse = dict(instance=key, polls=seed + 1, backoff=backoff)
+        if progress(state, pulse, when):
+            return False
+        stamp = when + timedelta(seconds=(361 if backoff else 151) + seed % 90)
+        pulse.update(polls=pulse["polls"] + int(case == "valid_progress"), at=stamp.isoformat())
+        return progress(state, pulse, stamp) == (case == "loop_frozen")
+    if case == "migrating_failure":
+        rows, state = [], {}
+        for i, code in enumerate(("lab_stale", "research_stale", "research_failed")):
+            incidents(state, {code}, when + timedelta(seconds=60*i + seed % 30), rows.append)
+        return (len({r["incident"] for r in rows}) == 1 and state["incidents"]["hourly"]["changes"] == 2
+                and all(r["outcome"] in ("detected", "changed") for r in rows))
+    def stamp(seconds):
+        return (when - timedelta(seconds=seconds)).isoformat()
+
+    prior = dict(id=key, action="retry_research", at=stamp(120), release="r", instance=key)
+    child = dict(id=key, pid=1+seed % 8000, exit=0, accepted=stamp(116))
+    pulse = dict(at=stamp(2), worker=child, instance=key, release="r")
+    stamps = dict(research=stamp(85), lab=stamp(66), parallel=stamp(91))
+    receipt = dict(id=key, pid=child["pid"], completed=stamp(15), stamps=stamps,
+                   statuses={name: "ok" for name in stamps})
+    if case == "unrelated_worker":
+        receipt.update(pid=child["pid"] + 5, id=f"{seed+1:032x}")
+    if case == "stale_output":
+        stamps["lab"] = stamp(121 + seed % 600)
+    reports = {k: dict(at=v, status="ok") for k, v in stamps.items()}
+    return output_confirmed(prior, pulse, reports, receipt, when) == (case == "valid_recovery")
+
+
 def passes(case: str, seed: int) -> bool:
     """True requires the expected reaction, including no warning on healthy inputs."""
     if case in TRADE_FAULTS + BRACKET_FAULTS or case in ("valid_settlement", "valid_protection"):
@@ -207,6 +252,8 @@ def passes(case: str, seed: int) -> bool:
         return _health(case, when, seed)
     if case in REPAIR_FAULTS or case == "valid_request":
         return _retry_guard(case, seed)
+    if case in RECOVERY_FAULTS or case in ("valid_recovery", "valid_progress"):
+        return _recovery(case, when, seed)
     if case in BOOK_FAULTS or case == "fresh_quote":
         age = {"stale_quote": 31 + seed % 200, "future_quote": -1 - seed % 20}.get(case, seed % 31)
         row = dict(symbol="TEST", bid=9, ask=8 if case == "crossed_quote" else 10, last=9,

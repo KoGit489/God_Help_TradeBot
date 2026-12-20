@@ -31,7 +31,7 @@ def maybe(path: Path, limit: int = 2 * MiB) -> dict:
         return {}
 
 
-def save(path: Path, data: dict) -> None:
+def save(path: Path, data: dict, *, durable=False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if path.parent.is_symlink() or path.is_symlink():
         raise ValueError("unsafe maintenance destination")
@@ -40,7 +40,16 @@ def save(path: Path, data: dict) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf8") as f:
             f.write(buf)
+            if durable:
+                f.flush()
+                os.fsync(f.fileno())
         os.replace(name, path)
+        if durable and os.name == "posix":
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     finally:
         Path(name).unlink(missing_ok=True)
 

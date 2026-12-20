@@ -552,6 +552,10 @@ class ResearchBroker(_ReplayBroker):
         self.settling = False  # recorded days end at the last decision quote: see _settle_recorded_end
         self._entry_cutoffs: dict[int, datetime] = {}
         self._submitted_at: dict[int, datetime] = {}
+        # Observation only. Compare first attempts, including rejected and unfilled
+        # ones, rather than selecting whichever retry happened to fill.
+        self.first_entries: dict[str, dict] = {}
+        self.entry_fallback = False
 
     def get_latest_quote(self, symbol: str) -> Quote | None:
         if self.outage or symbol in self.halted:
@@ -571,6 +575,13 @@ class ResearchBroker(_ReplayBroker):
         entry = side is OrderSide.SHORT or (side is OrderSide.BUY and (not position or position.quantity >= 0))
         if entry:
             self.max_entry_request = max(self.max_entry_request, quantity)
+        sample = None
+        if entry and self._now is not None:
+            day = self.now.astimezone(EASTERN).date().isoformat()
+            if day not in self.first_entries:
+                sample = self.first_entries[day] = dict(
+                    at=self.now.isoformat(), symbol=symbol, side=side.value, quantity=quantity,
+                    fallback=self.entry_fallback, event="rejected", filled_quantity=0)
         refused = self.rejected_sizes.get(f"{symbol}:{side.value}") if entry else None
         if quantity > min(self.stress.share_limit, MAX_ORDER_QUANTITY) or (refused is not None and quantity >= refused):
             self.share_limit_rejections += 1
@@ -592,6 +603,8 @@ class ResearchBroker(_ReplayBroker):
             raise RuntimeError("OPENAPI_SIM_REJECTION: modeled rejection")
         order = super().submit_order(symbol, side, quantity, order_type, trading_session=trading_session, **kwargs)
         self._submitted_at[order.order_id] = self.now
+        if sample is not None:
+            sample.update(event="accepted", order_id=order.order_id)
         if not entry and side is OrderSide.BUY:
             self._covers.add(order.order_id)
         if side is OrderSide.SHORT and symbol in self.short_outcomes:
@@ -733,6 +746,12 @@ class ResearchBroker(_ReplayBroker):
             order.filled_quantity += quantity
             order.fill_price = notional / order.filled_quantity
             order.status = OrderStatus.FILLED if order.filled_quantity == order.quantity else OrderStatus.OPEN
+            sample = self.first_entries.get(self.now.astimezone(EASTERN).date().isoformat())
+            if sample and sample.get("order_id") == order.order_id:
+                sample.setdefault("first_fill", self.now.isoformat())
+                sample.setdefault("partial", order.filled_quantity < order.quantity)
+                sample.update(filled_quantity=order.filled_quantity, fill_price=float(order.fill_price),
+                              event="filled" if order.status == OrderStatus.FILLED else "partial")
             self._settle_combo(order)
             fee = fee_per_share * quantity
             self.cash -= fee
@@ -764,6 +783,10 @@ def _same_roster_chain(observed: datetime, decision: datetime) -> bool:
 
 
 class _RecordedMonitor(MonitorLoop):
+    def _submit_execution_order(self, *args, **kwargs):
+        self.broker.entry_fallback = bool(kwargs.get("fallback"))
+        return super()._submit_execution_order(*args, **kwargs)
+
     observed_confirmation: Callable[[str, str], Any]
     observed_borrow_required = False
     known_borrow: dict[str, bool] = {}
@@ -1381,7 +1404,12 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
          **(fallback_outcomes(trade, fee) if trade.get("fallback") else main_outcomes(trade, fee))}
         for trade in completed]
     from .ranking_policy import trace
+    for sample in broker.first_entries.values():
+        order = broker.orders.get(sample.get("order_id"))
+        if order is not None and order.status is OrderStatus.CANCELED:
+            sample["event"] = "canceled"
     return {"target_objectives": objectives(graded_rows),
+            "first_entries": broker.first_entries,
             **({"ranking_trace": trace(config, loop.ranking_decisions)} if config.timed_trailing_mode else {}),
             "execution_paths": campaign_report(loop.campaign_paths.completed if loop.campaign_paths else []),
             **({"logger_evidence": evidence, "review_seed_gaps": seed_gap} if evidence is not None else {}),

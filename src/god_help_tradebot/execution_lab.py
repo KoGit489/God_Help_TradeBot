@@ -109,6 +109,9 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
         if days:
             base = pipeline.replay_window(days, config, starting_cash=starting_cash)
             report["baseline"] = base
+            from .validation_health import execution_fit
+            report["execution_calibration"] = execution_fit(
+                data.parent / "equity_performance.orders.log", base.get("first_entries", {}), days)
             for tier, result in base.get("target_objectives", {}).items():
                 log("lab_execution", f"{tier} realized targets={result['realized_targets']}/{result['trades']} "
                                      f"profitable closing misses={result['positive_closes']}/{result['misses']} "
@@ -153,6 +156,10 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
         report["status"] = "time_budget_exceeded"
         log("lab_progress", "recorded replay budget reached; completed windows cached for the next run")
     report["work"] = pipeline.work
+    from .validation_health import forecast, power
+    report["detection_study"] = power()
+    report["validation_progress"] = forecast(
+        research if research.get("fixed_fingerprint") == fingerprint else {}, report.get("baseline"))
     report["joint_research"] = {key: research[key] for key in
                                 ("status", "reason", "training_search", "progress", "significance", "shadow",
                                  "directional_evidence", "fallback_evidence", "ranking_tier", "ranking_evidence")

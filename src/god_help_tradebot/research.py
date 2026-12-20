@@ -653,7 +653,7 @@ class ResearchPipeline:
             raise ValueError("recorded window lost a required day")
         stamps = [(item["day"], item["hash"], item["compact_version"], item["fingerprint"]) for item in members]
         key = self.cache.key(stamps, asdict(config), fixed_fingerprint(config), asdict(stress) if stress else None,
-                             starting_cash, "continuous")
+                             starting_cash, "continuous-with-attempts-v1")
         cached = self.cache.get(key)
         if cached is not None:
             self.work["cache_hits"] = self.work.get("cache_hits", 0) + 1
@@ -677,13 +677,17 @@ class ResearchPipeline:
             if not self.work["replays"] and self.work.get("cache_hits") and not self.work.get("reuse"):
                 self.work["reuse"] = "cached_replays"
         state.update(status=status, work=self.work, **details)
+        from .validation_health import forecast
+        if state.get("tier") == "recorded":
+            state["validation_progress"] = forecast(state)
         write_json(self.root / "state.json", state)
         # The price study is report-only. No research state or promotion consumes it.
         from .historical_study import summary
         prices = summary(self.root / "webull")
         from .shadow_study import summary as shadow_summary
         parallel = shadow_summary(self.root)
-        write_json(self.root / "report.json", {**state, **({"historical_prices": prices} if prices else {}),
+        write_json(self.root / "report.json", {**state,
+                                               **({"historical_prices": prices} if prices else {}),
                                                **({"parallel_research": parallel} if parallel else {})})
         return state
 
@@ -1044,6 +1048,8 @@ class ResearchWorker:
         write_json(self.root / "active-baseline.json", asdict(config))
         environment = {key: value for key, value in os.environ.items() if key.upper() in
                        ("PATH", "PYTHONPATH", "SYSTEMROOT", "WINDIR", "HOME", "LANG", "LC_ALL", "TMP", "TEMP")}
+        from .repair_evidence import worker_environment
+        environment.update(worker_environment(self, clock))
         with (self.root / "worker.log").open("a", encoding="utf-8") as output:
             self.process = subprocess.Popen([sys.executable, "-m", "god_help_tradebot.research", "--root", str(self.root), "--data", str(self.data),
                                              "--log-dir", str(self.log_dir), "--worker-summary"],
@@ -1439,7 +1445,7 @@ def main() -> None:
             try:
                 from .strategy_lab import run_strategy_lab
 
-                run_strategy_lab(pipeline.root, config, log_dir=args.log_dir or pipeline.root, data_dir=Path(args.data))
+                lab_report = run_strategy_lab(pipeline.root, config, log_dir=args.log_dir or pipeline.root, data_dir=Path(args.data))
             except Exception as error:  # the audit cannot hide the joint pipeline's result
                 companion_errors["strategy_lab"] = type(error).__name__
                 write_json(pipeline.root / "strategy-lab-error.json", {"error": type(error).__name__, "detail": str(error)})
@@ -1468,6 +1474,9 @@ def main() -> None:
                     "fallback_evidence": report.get("fallback_evidence"),
                     "shadow_reason": report.get("shadow", {}).get("reason"), "companion_errors": companion_errors,
                 }, allow_nan=False))
+                if not companion_errors:
+                    from .repair_evidence import worker_done
+                    worker_done(pipeline.root, "retry_research", report, lab_report, parallel)
             else:
                 print(json.dumps(report, indent=2, allow_nan=False))
     except Exception as error:

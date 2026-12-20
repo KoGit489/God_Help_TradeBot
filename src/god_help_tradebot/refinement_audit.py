@@ -207,7 +207,8 @@ def _assessment(parts, plan, tier, trial):
                   effect=significance(_digest(plan), parts)["passed"], paired_hits=tail <= alpha,
                   diversity=len(names) >= 5 and max(names.values()) * 5 <= gains,
                   robust=bool(changes) and fsum(changes) > max(0, max(changes)))
-    return dict(status="revert" if all(checks.values()) else "healthy", checks=checks,
+    declining = all(fsum(a["net_pnl"] for a, _ in _pairs(part, tier)) < 0 for part in parts)
+    return dict(status="revert" if all(checks.values()) else "inconclusive" if declining else "healthy", checks=checks,
                 cohorts=stats, gains=gains, losses=losses, tail=tail, alpha=alpha)
 
 
@@ -228,11 +229,11 @@ def _sources(store, days):
     return sources
 
 
-def _compute(pipeline, config, plan, now):
+def _compute(pipeline, config, plan, now, *, through=None):
     folder = pipeline.root / "continuity"
     identity = _digest(plan)
     tier = _check_plan(plan, config)
-    days = _completed(plan, now)
+    days = _completed(plan, now)[:through]
     trial = 1 + (max(1, len(days)) - 1) // HORIZON
     dates = days[(trial-1)*HORIZON:]
     result = dict(identity=identity, trial=trial, sessions=len(dates), required=HORIZON,
@@ -271,6 +272,27 @@ def _compute(pipeline, config, plan, now):
     return result
 
 
+def _scheduled(pipeline, config, plan, now):
+    """Retain each scheduled look. Never move a window, choose by results, or issue a stale action."""
+    folder = pipeline.root / "continuity" / _digest(plan)[:20]
+    total = len(_completed(plan, now))
+    closed = total // HORIZON
+    overdue = next((i for i in range(1, closed + 1)
+                    if not (folder / f"review-{i:06}.json").exists()), None)
+    caught = None
+    if overdue and overdue * HORIZON < total:
+        # One backlog block per hourly pass. Prior sealed missing evidence stays missing.
+        caught = _compute(pipeline, config, plan, now, through=overdue * HORIZON)
+        _seal(folder / f"review-{overdue:06}.json", dict(caught, late=True, actionable=False))
+    result = _compute(pipeline, config, plan, now)
+    path = folder / f"review-{closed:06}.json"
+    if closed and total % HORIZON == 0 and not path.exists():
+        _seal(path, dict(result, late=False))
+    if caught is not None:
+        result["late_review"] = dict(trial=overdue, status=caught["status"], actionable=False)
+    return result
+
+
 def audit(pipeline, now, *, pending=False, budget_error=_BudgetExceeded):
     """Called only inside the hourly worker lock, after compaction. No access to broker state."""
     folder = pipeline.root / "continuity"
@@ -289,7 +311,7 @@ def audit(pipeline, now, *, pending=False, budget_error=_BudgetExceeded):
             config = _config_from(read_json(pipeline.root / "active-baseline.json"))
             if pipeline.store.today != now.astimezone(EASTERN).date():
                 raise ValueError("no fresh compaction")
-            result = _compute(pipeline, config, plan, now)
+            result = _scheduled(pipeline, config, plan, now)
     except budget_error:
         result = {"status": "collecting", "reason": "replay budget exhausted"}
     except Exception as exc:

@@ -15,7 +15,7 @@ DAY = timedelta(days=1)
 
 def event(day, code="research_failed", outcome="recovered", **extra):
     return dict(at=(NOW + DAY * day).isoformat(), code=code, outcome=outcome,
-                action=lab.TEMPLATES.get(code), **extra)
+                action=lab.TEMPLATES.get(code), verified=outcome == "recovered", id=f"{day+10000:032x}", **extra)
 
 
 def activate(root, code="research_failed"):

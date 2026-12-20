@@ -661,6 +661,7 @@ def _holdout(pipeline: Any, state: dict[str, Any], config: BotConfig, candidate:
 
 
 def _significance_stage(pipeline: Any, state: dict[str, Any], config: BotConfig, candidate: BotConfig) -> bool:
+    from .validation_health import clusters
     result = state["significance"] = significance(state["candidate"]["version"], [*state["walk_forward"], state["holdout"]])
     if not result["passed"]:
         bootstrap = result["bootstrap"]
@@ -668,6 +669,10 @@ def _significance_stage(pipeline: Any, state: dict[str, Any], config: BotConfig,
                        f"not persistent enough: effect {result['effect_bps']:.1f} bps (needs {result['required_effect_bps']:g}), "
                        f"bootstrap lower bound {bootstrap['lower']:.2f} (must be > 0), {result['improved_days']} days improved vs "
                        f"{result['worsened_days']} worsened over {result['days']} out-of-sample days")
+    if config.timed_trailing_mode:
+        result["weeks"] = clusters([*state["walk_forward"], state["holdout"]], state["candidate"]["version"])
+        if not result["weeks"]["passed"]:
+            return _reject(pipeline, state, "rejected_significance", "gain not robust across independent market weeks")
     pipeline.save(state, "validating_stress", reason="significance passed; stress testing the holdout days", progress=None)
     return True
 
@@ -1012,6 +1017,9 @@ def valid_recorded_promotion(promotion: Any) -> bool:
                      or set(hashes) != {day for part in (training, *folds, held) for day in part["baseline"]["by_day"]}):
             return False
         if not significance(promotion["version"], [*folds, held])["passed"]:
+            return False
+        from .validation_health import clusters
+        if joint and not clusters([*folds, held], promotion["version"])["passed"]:
             return False
         stress = evidence["stress"]
         if (len(stress) != len(STRESS_SCENARIOS)

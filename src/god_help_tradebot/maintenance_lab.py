@@ -18,10 +18,11 @@ from tempfile import NamedTemporaryFile
 
 from . import maintenance_sim as sim
 from .maintenance_io import fresh, read
+from .repair_evidence import token
 from .schedule import EASTERN, replay_calendar
 
 
-RULES = "offline-maintenance-v1"
+RULES = "offline-maintenance-v2"
 TEMPLATES = {"research_stale": "retry_research", "lab_stale": "retry_research",
              "research_failed": "retry_research", "shadow_stale": "retry_shadow",
              "shadow_failed": "retry_shadow"}
@@ -108,6 +109,11 @@ def _load(root):
     state = saved["state"]
     if saved["digest"] != _digest(state):
         raise ValueError("maintenance state integrity")
+    if state.get("rules") == "offline-maintenance-v1":
+        # Earlier hints used acceptance alone. Retain detector regressions and
+        # history, but require new verified outcomes before enabling any hint.
+        _validate(dict(state, rules=RULES))
+        state.update(rules=RULES, passed=False, programs={})
     _validate(state)
     return state
 
@@ -179,6 +185,8 @@ def _incident(row):
     action = row.get("action")
     if outcome not in ("recovered", "persistent") or action != TEMPLATES[code]:
         return None
+    if outcome == "recovered" and (row.get("verified") is not True or not token(row.get("id"))):
+        return None
     try:
         return code, _stamp(row.get("at")), outcome
     except ERRORS:
@@ -225,7 +233,7 @@ def _unnecessary(incidents, now):
         except ERRORS:
             continue
         if now - timedelta(days=60) <= at <= now:
-            rows.append((at, code, outcome, item.get("action") is None))
+            rows.append((at, code, outcome, item.get("action") is None and item.get("natural", True) is True))
     open_at = {}
     for at, code, outcome, unaided in sorted(rows, key=lambda r: r[0].timestamp()):
         if outcome == "detected":
@@ -246,6 +254,7 @@ def _learn(state, incidents, now):
     """
     recovered = defaultdict(set)
     failed = dict(_unnecessary(incidents, now))
+    credited = {}
     for raw in incidents:
         event = _incident(raw)
         if event is None:
@@ -257,7 +266,13 @@ def _learn(state, incidents, now):
             if code not in failed or at > failed[code]:
                 failed[code] = at
         else:
-            recovered[code].add(at.date())
+            # A crash after journal append but before state publication may
+            # repeat the same receipt after midnight. Spend the original date once.
+            key = raw["id"]
+            if key not in credited or at < credited[key][1]:
+                credited[key] = (code, at)
+    for code, at in credited.values():
+        recovered[code].add(at.date())
     changes = []
     for code, action in TEMPLATES.items():
         retired = state["retired"].get(code)

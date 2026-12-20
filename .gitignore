@@ -233,3 +233,7 @@ equity_performance.json.tmp
 
 # Local supervisory evidence and private snapshots
 /maintenance/
+equity_performance.orders.log
+/scripts/recovery/
+/scripts/alerts.jsonl
+/scripts/health.json

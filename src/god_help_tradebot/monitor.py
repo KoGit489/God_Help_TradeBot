@@ -234,6 +234,9 @@ class MonitorLoop:
         self._service_unavailable_backoff_active = False
         self._service_unavailable_attempts = 0
         self._account_recovery_required = False
+        self._account_disputed = False
+        self._next_active_audit = 0.0
+        self._resolve_after = 0.0
         self._exchange_calendar_refresh_at = 0.0
         # Symbols whose exit was rejected for the current session; retried when the session changes.
         self._exit_blocked: dict[str, str] = {}
@@ -366,9 +369,22 @@ class MonitorLoop:
                     self._persist_plans()
                 if self.config.daily_peak_mode and symbol in self.exit_plans:
                     from datetime import datetime
+                    if self._paper_journal() and remaining > 0:
+                        # A priced fill and its derived exit plan live in different files.
+                        # Rebuild the latter from the authoritative account generation,
+                        # retaining an irreversible exit latch even after a torn restart.
+                        saved = self.exit_plans[symbol]
+                        exiting = any(record["symbol"] == symbol and record["role"] == "EXIT"
+                                      for record in self.performance_store.data["orders"].values())
+                        triggered = trade.get("exit_trigger") or saved.exit_trigger
+                        rebuilt = self._fill_exit_plan(
+                            symbol, self._entry_fills[symbol], remaining, trade["direction"],
+                            liquidation_requested=bool(saved.liquidation_requested or exiting or triggered))
+                        self.exit_plans[symbol] = dataclasses.replace(
+                            rebuilt, exit_trigger=triggered, exit_requested_at=saved.exit_requested_at)
                     self.exit_plans[symbol] = dataclasses.replace(
                         self.exit_plans[symbol],
-                        opened_day=trading_period_day(datetime.fromisoformat(trade["opened_at"])).isoformat(),
+                        opened_day=trade.get("submitted_session") or trading_period_day(datetime.fromisoformat(trade["opened_at"])).isoformat(),
                         overnight_hold=trade.get("overnight_hold") is True and trade["direction"] == "long",
                     )
                     has_protection = any(
@@ -399,19 +415,22 @@ class MonitorLoop:
                 if checkpoint is not None and checkpoint["quantity"]:
                     order.filled_quantity = checkpoint["quantity"]
                     order.fill_price = Decimal(checkpoint["notional"]) / checkpoint["quantity"]
-                if record["role"] == "ENTRY":
-                    self._entry_order_ids.add(order.order_id)
-                    self._pending_entry = order.symbol
-                    self._pending_limit = {"order_id": order.order_id, "symbol": order.symbol, "side": order.side,
-                                           "quantity": order.quantity, "polls": 0,
-                                           "anchor": Decimal(record["chase_anchor"]) if record.get("chase_anchor") else order.limit_price}
-                elif record["role"] == "PROTECTION":
-                    self._protection_order_ids.add(order.order_id)
-                    self._exit_order_ids.add(order.order_id)
-                else:
-                    self._exit_order_ids.add(order.order_id)
-                    self._pending_exits[order.symbol] = {"order_id": order.order_id, "side": order.side,
-                                                        "quantity": order.quantity, "polls": 0}
+                self._watch_order(order, record)
+
+    def _watch_order(self, order, record):
+        if record["role"] == "ENTRY":
+            self._entry_order_ids.add(order.order_id)
+            self._pending_entry = order.symbol
+            self._pending_limit = {"order_id": order.order_id, "symbol": order.symbol, "side": order.side,
+                                   "quantity": order.quantity, "polls": 0,
+                                   "anchor": Decimal(record["chase_anchor"]) if record.get("chase_anchor") else order.limit_price}
+        elif record["role"] == "PROTECTION":
+            self._protection_order_ids.add(order.order_id)
+            self._exit_order_ids.add(order.order_id)
+        else:
+            self._exit_order_ids.add(order.order_id)
+            self._pending_exits[order.symbol] = {"order_id": order.order_id, "side": order.side,
+                                                "quantity": order.quantity, "polls": 0}
 
     def run_once(self, summary: LoopSummary | None = None) -> LoopSummary:
         """Run one poll cycle; returns the cumulative summary.
@@ -467,6 +486,14 @@ class MonitorLoop:
                     f"Webull rate limit ({webull_error_code(exc)}); retrying after {self.error_backoff_seconds:.0f}s",
                 ))
                 self._start_read_pause(summary)
+                return summary
+            if self._paper_journal() and self.performance_store.data.get("submission_uncertain"):
+                # A lost write needs prompt *read-only* checks, not the generic
+                # 30-second poll sleep. Explicit broker delays still win above.
+                self._consecutive_errors = 0
+                summary.events.append(LoopEvent("order_submission_uncertain", "account",
+                                                f"read-only recovery pending ({type(exc).__name__})"))
+                self._deadline_warning(5, summary)
                 return summary
             self._consecutive_errors += 1
             summary.events.append(
@@ -524,11 +551,22 @@ class MonitorLoop:
 
     @property
     def protection_urgent(self) -> bool:
-        return self._placement.blocked or bool(self._protection_gaps or self._account_retry_at)
+        return self._placement.blocked or bool(self._protection_gaps or self._account_retry_at or self._account_disputed
+                                                or self.performance_store and self.performance_store.data.get("submission_uncertain"))
+
+    def _deadline_warning(self, delay, summary):
+        if not self.config.timed_trailing_mode:
+            return
+        now = self._now().astimezone(EASTERN)
+        session = get_trading_session(now.date())
+        if session and now < session.market_close and now + timedelta(seconds=delay) >= session.exit_time:
+            summary.events.append(LoopEvent("closing_deadline_risk", "account",
+                                            f"broker delay reaches closing window {session.exit_time.isoformat()}"))
 
     def _start_read_pause(self, summary: LoopSummary) -> None:
         if self.config.timed_trailing_mode and self.performance_store and self.performance_store.data["active"]:
             self._account_retry_at = self._now().timestamp() + self.error_backoff_seconds
+            self._deadline_warning(self.error_backoff_seconds, summary)
             self._observe_during_read_pause(summary)
 
     def _observe_during_read_pause(self, summary: LoopSummary) -> None:
@@ -562,8 +600,9 @@ class MonitorLoop:
         remaining = (self._account_retry_at or self._placement.retry_at) - self._now().timestamp()
         return min(interval, 2.5, remaining if remaining > 0 else 2.5)
 
-    def _placement_throttled(self, symbol: str, error: Exception, summary: LoopSummary) -> None:
-        delay = self._placement.pause(error, self._now())
+    def _placement_throttled(self, symbol: str, error: Exception, summary: LoopSummary, *, batch=False) -> None:
+        delay = self._placement.pause(error, self._now(), save=not batch)
+        self._deadline_warning(delay, summary)
         summary.events.append(LoopEvent(
             "rate_limit_backoff", symbol,
             f"order placement throttled for {delay:g}s, monitoring fills and prices, no new exposure"))
@@ -587,17 +626,73 @@ class MonitorLoop:
             summary.events.append(LoopEvent(
                 "protection_restored", symbol, f"{reason} after {max(0, self._now().timestamp() - gap[0]):.1f}s"))
 
+    def _recover_submission(self, summary):
+        from .execution_guard import reconcile
+        now = self._now().timestamp()
+        reason = "exact order, fills and holdings not yet confirmed"
+        if isinstance(self.broker, WebullSandboxBroker) and now >= self._resolve_after:
+            self._resolve_after = now + 5
+            try:
+                recovered = self._account_read(lambda: reconcile(self))
+            except Exception as exc:
+                if isinstance(exc, _AccountReadUnavailable) or is_rate_limit_error(exc):
+                    raise
+                reason = f"identity or account read unavailable ({type(exc).__name__})"
+            else:
+                if recovered:
+                    self._resolve_after = 0
+                    summary.events.append(LoopEvent("submission_reconciled", "account",
+                                                    "exact order identity, working set and holdings verified"))
+                    return True
+        summary.events.append(LoopEvent("order_submission_uncertain", "account",
+                                        f"{reason}, orders blocked, reconcile directly if persistent"))
+        self._deadline_warning(max(5, self._resolve_after - now), summary)
+        return False
+
+    def _verify_active_orders(self, summary):
+        """Audit only after risk management. Conflicting remote orders need positive reconciliation."""
+        from .execution_guard import matches_remote
+        if not isinstance(self.broker, WebullSandboxBroker) or not getattr(self.broker, "session", None):
+            return True
+        now = self._now().timestamp()
+        if now < self._next_active_audit:
+            return not self._account_disputed
+        self._next_active_audit = now + (5 if self._account_disputed else 120)
+        working = {order.client_order_id: order for order in self.broker.open_orders()}
+        try:
+            remote = self.broker.remote_open_orders()
+            if matches_remote(working, remote):
+                if self._account_disputed:
+                    summary.events.append(LoopEvent("broker_reconciled", "account", "working set now agrees"))
+                self._account_disputed = False
+                return True
+            # Known orders can vanish temporarily while fills/cancels settle.
+            # Missing rows alone cannot disprove direct order detail.
+            if remote.keys() <= working.keys() and matches_remote({k: working[k] for k in remote}, remote):
+                summary.events.append(LoopEvent("broker_inventory_lag", "account",
+                                                "working list incomplete, retaining direct detail checks"))
+                self._next_active_audit = now + 15
+                return not self._account_disputed
+            self._account_disputed = True
+            self._next_active_audit = now + 5
+            summary.events.append(LoopEvent("broker_discrepancy", "account",
+                                            "unknown or conflicting broker orders, no blind cancellations"))
+        except Exception as exc:
+            summary.events.append(LoopEvent("broker_inventory_gap", "account",
+                                            f"working list unavailable ({type(exc).__name__})"))
+            self._next_active_audit = now + max(15, retry_delay(exc, 1, self._now()))
+        return not self._account_disputed
+
     def _run_cycle(self, summary: LoopSummary) -> None:
         from .schedule import execution_priority
-        if not self.protection_urgent and not (self.config.timed_trailing_mode and execution_priority(self._now())):
+        if not self.protection_urgent and not (self.config.timed_trailing_mode and (
+                execution_priority(self._now()) or self._near_close(180))):
             self._maybe_refresh_exchange_calendar(summary)
-        self._account_read(self._sync_orders)
         if self.performance_store is not None and self.performance_store.data.get("submission_uncertain"):
-            summary.events.append(LoopEvent(
-                "order_submission_uncertain", "account",
-                "broker acceptance of an order is unknown; reconcile in Webull before clearing submission_uncertain; no new orders",
-            ))
-            return
+            if not self._recover_submission(summary):
+                return
+        else:
+            self._account_read(self._sync_orders)
         if not self.config.daily_peak_mode:
             self._reconcile_pending_entry(summary)
         self._log_fills(summary)
@@ -612,17 +707,27 @@ class MonitorLoop:
                 positions = self._account_read(self.broker.get_positions)
                 summary.events.append(LoopEvent("position_rechecked", "account",
                                                 "first positions read disagreed with outstanding exit coverage"))
+                for symbol, trade in self.performance_store.data["active"].items():
+                    shares = trade["entry_quantity"] - trade["exit_quantity"]
+                    if shares > 0 and not (positions.get(symbol) and positions[symbol].quantity):
+                        self._protection_gap(symbol, shares, summary, "holdings disagree with priced fills")
+                        summary.events.append(LoopEvent("position_disputed", symbol,
+                                                       "two empty reads without matching exit fills, retaining protection"))
+                        return
         if getattr(self, "_maintenance_enabled", False):
             try:
                 from .paper_health import capture_account
                 capture_account(self, positions)
             except Exception:
                 self._observed_account = (None, {})  # observations never gate exits
+        if self._account_disputed and not self._verify_active_orders(summary):
+            return
         if self._placement.blocked:
             try:
                 verified = self._placement.reconcile(self.broker, self._now())
             except Exception as error:
                 delay = self._placement.pause(error, self._now())
+                self._deadline_warning(delay, summary)
                 summary.events.append(LoopEvent(
                     "placement_unverified", "account",
                     f"cannot verify open orders ({type(error).__name__}), writes blocked, recheck in {delay:g}s"))
@@ -786,10 +891,14 @@ class MonitorLoop:
             self._maybe_enter(summary)
 
         self._persist_plans()
+        if self.config.timed_trailing_mode and self.performance_store and self.performance_store.data["active"]:
+            if not self.protection_urgent and not execution_priority(self._now()) and not self._near_close(180):
+                self._verify_active_orders(summary)
         if self.config.daily_peak_mode and self.performance_store is not None:
             if not self.config.timed_trailing_mode:
                 self._review_peaks(summary)
-            self._review_top_movers(summary)
+            if not self._near_close(180):
+                self._review_top_movers(summary)
         if self.performance_store is not None and not self.config.daily_peak_mode:
             for day, hit, hits, count in self.performance_store.review_take_profit(
                 self._now(), observe=self.allow_entries and not self.performance_store.data["paused"],
@@ -1117,7 +1226,8 @@ class MonitorLoop:
                                 order_type: OrderType, summary: LoopSummary, *,
                                 trading_session: str, limit_price: float | None = None,
                                 entry: bool = False, fallback: bool = False,
-                                main_pick: ProfiledCandidate | None = None) -> PaperOrder:
+                                main_pick: ProfiledCandidate | None = None,
+                                entry_profile: str | None = None, campaign_value: float | None = None) -> PaperOrder:
         """Fall back only after a definite rejection, never an uncertain write."""
         if self._placement.blocked or (entry and self._protection_gaps):
             if entry:
@@ -1208,11 +1318,48 @@ class MonitorLoop:
                 self._exit_trading_session(symbol) != trading_session or not self._entry_order_open(symbol, side, fallback=fallback)
             ):
                 raise _EntryPricingUnavailable("entry window changed before submission; no order sent")
+            journal = self._paper_journal()
+            identity = {}
+            if journal:
+                identity = {"client_order_id": uuid.uuid4().hex}
+                intent = PaperOrder(0, symbol, side, requested, order_type, trading_session=trading_session,
+                                    limit_price=Decimal(str(limit_price)) if limit_price is not None else None,
+                                    **identity)
+                campaign = None
+                if entry and self.config.full_account_allocation:
+                    earlier = journal.data.get("allocation")
+                    if earlier:
+                        campaign = dict(earlier, key=intent.client_order_id, quantity=requested)
+                        if self._entry_quote.asof:
+                            campaign["last_depth_at"] = self._entry_quote.asof.isoformat()
+                    elif campaign_value is not None:
+                        campaign = self._campaign(intent, fallback, campaign_value)
+                closing_reason = None
+                if not entry:
+                    day = self._now().astimezone(EASTERN).date()
+                    if symbol in self._overdue_symbols(day):
+                        closing_reason = "missed_prior_close"
+                    elif self._near_close():
+                        closing_reason = "closing_minute"
+                journal.begin_submission([intent], "ENTRY" if entry else "EXIT", self._now(),
+                                         fallback=fallback, entry_profile=entry_profile, campaign=campaign,
+                                         closing_reason=closing_reason)
+                if entry and (not self._entry_order_open(symbol, side, fallback=fallback)
+                              or not self._entry_quote or not self._entry_quote.asof
+                              or not 0 <= (self._now() - self._entry_quote.asof).total_seconds() <= 30):
+                    journal.submission_result("expired", self._now())
+                    raise _EntryPricingUnavailable("entry window or book expired during durable write, no submission")
             try:
                 placed = self.broker.submit_order(
                     symbol, side, requested, order_type, trading_session=trading_session,
+                    **identity,
                     **({"limit_price": limit_price} if limit_price is not None else {}),
                 )
+                if journal:
+                    if placed.client_order_id != identity["client_order_id"]:
+                        raise RuntimeError("Contradictory order receipt")
+                    self._watch_order(placed, journal.data["orders"][placed.client_order_id])
+                    journal.submission_result("accepted", self._now())
                 if entry and self._decision_books is not None:
                     self._entry_choice = {"symbol": symbol, "side": side.value, "fallback": fallback,
                                           "quantity": placed.quantity}
@@ -1222,8 +1369,20 @@ class MonitorLoop:
                 self._placement.accepted()
                 return placed
             except Exception as exc:
+                if journal:
+                    if not journal.data.get("submission_uncertain"):
+                        raise
+                    outcome = ("throttled" if is_placement_throttle(exc) else
+                               "rejected" if self._is_deterministic_rejection(exc) else "uncertain")
+                    if outcome == "throttled":
+                        self._placement_throttled(symbol, exc, summary, batch=True)
+                    elif outcome == "uncertain":
+                        summary.events.append(LoopEvent("order_submission_uncertain", symbol,
+                                                        "unanswered order, checking broker before further writes"))
+                    journal.submission_result(outcome, self._now(), exc)
                 if self.config.timed_trailing_mode and is_placement_throttle(exc):
-                    self._placement_throttled(symbol, exc, summary)
+                    if not journal:
+                        self._placement_throttled(symbol, exc, summary)
                     if entry:
                         raise _EntryPricingUnavailable("entry throttled, waiting for reconciliation") from exc
                     self._protection_gap(symbol, requested, summary, "exit placement throttled", urgent=True)
@@ -1243,7 +1402,7 @@ class MonitorLoop:
                     continue  # refresh buying power, depth and session before every smaller attempt
                 if not (self.config.daily_peak_mode and not self.config.timed_trailing_mode and order_type is OrderType.MARKET
                         and self._market_unavailable(exc)):
-                    if (self.performance_store is not None and not self._is_deterministic_rejection(exc)
+                    if (self.performance_store is not None and not journal and not self._is_deterministic_rejection(exc)
                             and not is_placement_throttle(exc)):
                         # A throttled request was never processed; only an unanswered one is uncertain.
                         self.performance_store.data["submission_uncertain"] = {
@@ -1262,6 +1421,11 @@ class MonitorLoop:
                     "market_limit_fallback", symbol,
                     "market order explicitly rejected; retrying as a freshly priced limit",
                 ))
+
+    def _paper_journal(self):
+        if self.config.timed_trailing_mode and isinstance(self.broker, WebullSandboxBroker):
+            return self.performance_store
+        return None
 
     def _maybe_stop_exit(self, symbol: str, position: Position, plan: ExitPlan,
                          quote: Quote, session: str, summary: LoopSummary) -> None:
@@ -1461,6 +1625,8 @@ class MonitorLoop:
                 and order.status is OrderStatus.OPEN and (symbol is None or order.symbol == symbol)]
 
     def _cancel_protection(self, symbol: str, summary: LoopSummary) -> bool:
+        if self._account_disputed or self.performance_store and self.performance_store.data.get("submission_uncertain"):
+            return False
         if self.config.timed_trailing_mode and isinstance(self.broker, WebullSandboxBroker):
             return self._request_leg_cancels(symbol, summary)
         reconciled = True
@@ -1752,8 +1918,12 @@ class MonitorLoop:
                     intents.append(PaperOrder(0, symbol, side, quantity, OrderType.LIMIT, limit_price=take_profit,
                                               client_order_id=target_id, trading_session="CORE", time_in_force="GTC",
                                               combo_id=combo_id, leg=TAKE_PROFIT_LEG))
-                for intent in intents:
-                    self.performance_store.track_order(intent, "PROTECTION", basis=basis)
+                journal = self._paper_journal()
+                if journal:
+                    journal.begin_submission(intents, "PROTECTION", self._now(), basis=basis)
+                else:
+                    for intent in intents:
+                        self.performance_store.track_order(intent, "PROTECTION", basis=basis)
                 try:
                     if bracket:
                         placed = self.broker.submit_position_bracket(
@@ -1765,13 +1935,21 @@ class MonitorLoop:
                                                            time_in_force="GTC", client_order_id=stop_id),)
                 except Exception as error:
                     throttled = is_placement_throttle(error)
-                    if isinstance(error, CoverCheckFailed) or throttled or self._is_deterministic_rejection(error):
-                        for intent in intents:
-                            self.performance_store.data["orders"].pop(intent.client_order_id, None)
+                    if journal:
+                        outcome = ("throttled" if throttled else "rejected"
+                                   if isinstance(error, CoverCheckFailed) or self._is_deterministic_rejection(error)
+                                   else "uncertain")
                         if throttled:
-                            self._placement_throttled(symbol, error, summary)
-                        else:
-                            self.performance_store.save()
+                            self._placement_throttled(symbol, error, summary, batch=True)
+                        journal.submission_result(outcome, self._now(), error)
+                    if isinstance(error, CoverCheckFailed) or throttled or self._is_deterministic_rejection(error):
+                        if not journal:
+                            for intent in intents:
+                                self.performance_store.data["orders"].pop(intent.client_order_id, None)
+                            if throttled:
+                                self._placement_throttled(symbol, error, summary)
+                            else:
+                                self.performance_store.save()
                         self._unguarded_levels[symbol] = stop_loss, take_profit
                     if isinstance(error, CoverCheckFailed):
                         summary.events.append(LoopEvent("protection_wait", symbol, str(error)))
@@ -1781,6 +1959,10 @@ class MonitorLoop:
                         self._protection_gap(symbol, uncovered, summary, "broker throttled protection", urgent=True)
                         return False  # same-cycle quote checks can latch a market exit
                     if not self._is_deterministic_rejection(error):
+                        if journal:
+                            self._protection_gap(symbol, uncovered, summary,
+                                                 "unanswered protection, reconciling exact legs", urgent=True)
+                            raise
                         self.performance_store.data["submission_uncertain"] = {
                             "symbol": symbol, "client_order_id": stop_id, "role": "PROTECTION",
                             **({"combo_id": combo_id} if bracket else {}),
@@ -1816,6 +1998,10 @@ class MonitorLoop:
                 for order in placed:
                     self._protection_order_ids.add(order.order_id)
                     self._exit_order_ids.add(order.order_id)
+                if journal:
+                    if {o.client_order_id for o in placed} != {o.client_order_id for o in intents}:
+                        raise RuntimeError("Contradictory protection receipt")
+                    journal.submission_result("accepted", self._now())
                 if self._placement.attempts:
                     self._placement.accepted()
                     self.performance_store.save()
@@ -1898,6 +2084,13 @@ class MonitorLoop:
         attempt: int = 0,
     ) -> tuple[Any, int]:
         """Retry a quantity-risk rejection with a smaller, managed exit order."""
+        if self._account_disputed or self.performance_store and self.performance_store.data.get("submission_uncertain"):
+            raise _ExitReconciliationPending("unverified account, retaining protection")
+        if self._paper_journal():
+            trade = self.performance_store.data["active"].get(symbol)
+            if (not trade or trade["entry_quantity"] <= trade["exit_quantity"]
+                    or (trade["direction"] == "long") != (side is OrderSide.SELL)):
+                raise _ExitReconciliationPending("holding lacks a matched paper entry, manual reconciliation required")
         automatic_terms = limit_price is None
         if not self.config.daily_peak_mode and (order_type is not OrderType.MARKET or trading_session != "CORE"):
             raise ValueError("monitor exits must be CORE market orders")
@@ -1984,6 +2177,7 @@ class MonitorLoop:
                         # entire closing minute. Recheck orders and positions
                         # after a durable backoff, even for a smaller retry.
                         delay = self._placement.pause(exc, self._now())
+                        self._deadline_warning(delay, summary)
                         raise _ExitReconciliationPending(
                             f"market exit rejected ({_error_summary(exc)}); verify account after {delay:g}s") from exc
                 if not smaller:
@@ -2374,10 +2568,8 @@ class MonitorLoop:
                                         f"priced fills=${filled:.2f}; unused starting budget=${max(0, budget-filled):.2f}; "
                                         f"campaign age={age}"))
 
-    def _begin_allocation(self, order: PaperOrder, fallback: bool, account_value: float | None, summary: LoopSummary) -> None:
-        if not self.config.full_account_allocation:
-            return
-        self.performance_store.data["allocation"] = {
+    def _campaign(self, order: PaperOrder, fallback: bool, account_value: float | None) -> dict:
+        campaign = {
             "symbol": order.symbol, "side": order.side.value, "fallback": fallback,
             "budget": str(account_value),
             "key": self.performance_store.key(order), "quantity": order.quantity,
@@ -2385,13 +2577,19 @@ class MonitorLoop:
             **({"chunk_limit": self._chunk_limit(order.symbol),
                 "entry_reduced": self.entry_reduced(order.symbol, order.side)} if self.config.timed_trailing_mode else {}),
         }
-        campaign = self.performance_store.data["allocation"]
         if self.config.timed_trailing_mode and self._entry_quote and self._entry_quote.asof:
             campaign["last_depth_at"] = self._entry_quote.asof.isoformat()
         if fallback and self._selected_fallback and self._selected_fallback.symbol == order.symbol:
             anchor = self._selected_fallback.price_anchor()
             if anchor is not None:
                 campaign["fallback_anchor"] = str(anchor)
+        return campaign
+
+    def _begin_allocation(self, order: PaperOrder, fallback: bool, account_value: float | None, summary: LoopSummary) -> None:
+        if not self.config.full_account_allocation:
+            return
+        campaign = self._campaign(order, fallback, account_value)
+        self.performance_store.data["allocation"] = campaign
         self.performance_store.save()
         self._allocation_event(campaign, summary, "allocation_started", "entry submitted")
 
@@ -2486,6 +2684,7 @@ class MonitorLoop:
             order = self._submit_execution_order(symbol, side, quantity, order_type, summary,
                                                  trading_session=session,
                                                  entry=True, fallback=fallback,
+                                                 entry_profile=trade.get("entry_profile"),
                                                  limit_price=limit_price)
         except ValueError as error:
             self._allocation_event(allocation, summary, "allocation_wait", str(error))
@@ -2654,7 +2853,8 @@ class MonitorLoop:
         today = trading_period_day(self._now())
         data = self.performance_store.data
         opened = sum(
-            trading_period_day(datetime.fromisoformat(trade["opened_at"])) == today
+            (date.fromisoformat(trade["submitted_session"]) if trade.get("submitted_session")
+             else trading_period_day(datetime.fromisoformat(trade["opened_at"]))) == today
             for trade in [*data["trades"], *data["active"].values()]
         )
         if opened < limit:
@@ -3700,7 +3900,8 @@ class MonitorLoop:
                 liquidation_requested=plan.liquidation_requested,
                 exit_trigger=plan.exit_trigger,
                 exit_requested_at=plan.exit_requested_at,
-                opened_day=plan.opened_day or (trading_period_day(self._now()).isoformat() if self.config.daily_peak_mode else None),
+                opened_day=(trade or {}).get("submitted_session") or plan.opened_day or (
+                    trading_period_day(self._now()).isoformat() if self.config.daily_peak_mode else None),
                 overnight_hold=plan.overnight_hold or (plan.direction == "long" and trade is not None
                                                        and trade.get("overnight_hold") is True),
             )
@@ -3732,6 +3933,8 @@ class MonitorLoop:
         summary.events.append(LoopEvent("exit_filled", order.symbol, detail))
 
     def _cancel_confirmed(self, order_id: int, symbol: str, summary: LoopSummary) -> bool:
+        if self._account_disputed or self.performance_store and self.performance_store.data.get("submission_uncertain"):
+            return False
         order = self._local_order(order_id)
         if isinstance(self.broker, WebullSandboxBroker):
             if order is None or not order.client_order_id:
@@ -4060,6 +4263,7 @@ class MonitorLoop:
                 snapshot.symbol, OrderSide.BUY, plan.quantity, order_type, summary,
                 trading_session=session,
                 entry=True, fallback=is_fallback,
+                entry_profile=profiled.profile, campaign_value=account_value,
                 main_pick=None if is_fallback else profiled,
                 limit_price=limit_price,
             )
@@ -4150,6 +4354,7 @@ class MonitorLoop:
             order = self._submit_execution_order(
                 snapshot.symbol, OrderSide.SHORT, plan.quantity, order_type, summary,
                 trading_session=session, entry=True, limit_price=limit_price,
+                entry_profile=profiled.profile, campaign_value=account_value,
                 fallback=is_fallback, main_pick=None if is_fallback else profiled,
             )
         except ValueError as exc:

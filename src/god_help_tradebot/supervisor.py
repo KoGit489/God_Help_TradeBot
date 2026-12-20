@@ -9,8 +9,11 @@ import logging
 from pathlib import Path
 import re
 import shutil
+from uuid import uuid4
 
 from .maintenance_io import MiB, age, fresh, maybe, save
+from . import maintenance_tracking as tracking
+from .repair_evidence import token, verdict
 from .schedule import EASTERN, execution_priority, get_trading_session
 
 LOG = logging.getLogger("god_help_tradebot")
@@ -85,6 +88,22 @@ def reports(base, now):
                                   blockers=[str(v)[:64] for v in (doc.get("blockers") or [])[:10]])
         if label == "parallel" and doc.get("pending_days"):
             findings.append(issue("shadow_backlog", "Archived shadow sessions awaiting processing"))
+        if label == "parallel" and fresh(stamp, now, 5400) and "selection_diagnostics" in doc:
+            diagnostics = object_of(doc["selection_diagnostics"])
+            if diagnostics.get("promotion_eligible") is not False or diagnostics.get("status") not in (
+                    "collecting", "observed", "waiting_for_inputs", "deferred"):
+                findings.append(issue("selection_unverified", "Optional selection diagnostics need inspection"))
+            else:
+                metrics[label]["selection"] = diagnostics["status"]
+                if diagnostics["status"] == "deferred":
+                    findings.append(issue("selection_deferred", "Optional diagnostics ran out of time", "info"))
+                watched = diagnostics.get("watch")
+                if isinstance(watched, list):
+                    groups = [k for k in ("main_long", "main_short", "fallback_long", "fallback_short") if k in watched]
+                    metrics[label]["watch"] = groups
+                    if groups:
+                        findings.append(issue("selection_watch", "Recent paper deterioration in " + ", ".join(groups),
+                                              "info"))
         if doc.get("status") in ("blocked_data", "incomplete_evidence", "waiting_for_data"):
             findings.append(issue("evidence_pending", label + " awaiting eligible observations", "info"))
         if doc.get("status") in ("error", "failed") or not doc.get("status"):
@@ -101,6 +120,9 @@ def reports(base, now):
                 findings.append(issue("capture_stale", "No recent shadow observations, check feed and roster"))
             else:
                 live = maybe(root / "shadow/current.json", 16 * MiB)
+                metrics["live"] = dict(at=live.get("asof"), status=(
+                    "ok" if live.get("impaired") is False and live.get("rows")
+                    and live.get("promotion_eligible") is False else "invalid"))
                 if live.get("status") in ("failed", "error"):
                     findings.append(issue("shadow_failed", "Live companion needs recovery"))
                 elif not fresh(live.get("asof"), now, 600):
@@ -123,7 +145,8 @@ def history(root, now, days=60):
                     row = json.loads(line)
                     if (isinstance(row, dict) and isinstance(row.get("code"), str)
                             and re.fullmatch(r"[a-z0-9_]{1,64}", row["code"])
-                            and row.get("outcome") in ("detected", "requested", "persistent", "recovered", "rule_reverted")
+                            and row.get("outcome") in ("detected", "changed", "closed", "requested", "persistent",
+                                                       "recovered", "rule_reverted")
                             and row.get("action") in (None, "retry_shadow", "retry_research")
                             and fresh(row.get("at"), now, days * 86400)):
                         rows.append(row)
@@ -141,7 +164,7 @@ def record(root, row, now):
         f.write(json.dumps(dict(row, at=now.isoformat()), allow_nan=False) + "\n")
 
 
-def repair(root, now, codes, state, pulse, ledger):
+def repair(root, now, codes, state, pulse, ledger, reports=None):
     """Back off, cap attempts and verify the underlying output, even across restarts."""
     from .maintenance_lab import active_rules, record_outcome
     start = now.isoformat()
@@ -151,23 +174,35 @@ def repair(root, now, codes, state, pulse, ledger):
     allowed = (not execution_priority(now) and not pulse.get("backoff")
                and not any(ledger.get(k) for k in ("paused", "submission_uncertain", "active", "orders", "allocation"))
                and not (codes & {"bot_stale", "contract_drift", "policy_drift", "ledger_missing", "poll_recovery",
-                                  "protection_urgent", "inspection_failed", "baseline_invalid"}))
+                                  "protection_urgent", "inspection_failed", "baseline_invalid", "account_stale", "loop_frozen"}))
     for code, prior in list(pending.items()):
-        if code not in codes or age(prior.get("at"), now) >= 900:
-            if "inspection_failed" in codes:
-                continue
-            # Going off-hours or losing the tape is not proof of a recovered live companion.
-            recovered = code not in codes and not (prior["action"] == "retry_shadow" and
-                        (not in_session or codes & {"shadow_paused", "capture_stale"}))
-            confirmed = prior.get("accepted") or pulse.get("accepted") == prior["at"]
-            row = dict(code=code, at=start, action=prior["action"] if confirmed else None,
-                       outcome="recovered" if recovered else "persistent")
-            record(root, row, now)
-            if confirmed and record_outcome(root, row):
-                record(root, dict(code=code, outcome="rule_reverted", action=prior["action"]), now)
-            del pending[code]
-        elif pulse.get("accepted") == prior["at"]:
+        if pulse.get("accepted") == prior["at"]:
             prior["accepted"] = True
+        category = tracking.family(code)
+        group = state.get("incidents", {}).get(category, {})
+        symptoms = codes & tracking.GROUPS[category]
+        shadow_off = prior["action"] == "retry_shadow" and not in_session
+        if (symptoms - set(prior.get("symptoms", [code])) or shadow_off
+                or pulse.get("instance") != prior.get("instance")):
+            prior["contaminated"] = True
+        success = verdict(root, prior, pulse, reports or {}, now, clear=not symptoms)
+        accepted = bool(prior.get("accepted"))
+        unaided = not accepted and not symptoms and not prior.get("contaminated")
+        if success is None and not unaided:
+            continue
+        # An unaccepted request may have cleared spontaneously. It can never train a rule.
+        verified = success is True and accepted
+        row = dict(code=code, at=start, action=prior["action"] if accepted else None, verified=verified,
+                   incident=prior.get("incident"), family=category, id=prior.get("id"), natural=False,
+                   elapsed=round(age(group.get("opened", prior["at"]), now)),
+                   outcome="recovered" if verified or unaided else "persistent")
+        record(root, row, now)
+        if accepted and record_outcome(root, row):
+            record(root, dict(code=code, outcome="rule_reverted", action=prior["action"]), now)
+        group["settled"] = True
+        if not symptoms:
+            state.get("incidents", {}).pop(category, None)
+        del pending[code]
     if (not allowed or pending or fresh(state.get("last_request"), now, 1800)
             or state.get("requests", 0) >= 3):
         return
@@ -181,12 +216,19 @@ def repair(root, now, codes, state, pulse, ledger):
             continue
         if age(state["open"][code], now) < (60 if adaptive.get(code) == action else 300):
             continue
-        req = dict(code=code, at=start, action=action)
+        category = tracking.family(code)
+        group = state.get("incidents", {}).get(category, {})
+        req = dict(code=code, at=start, action=action, instance=pulse.get("instance"),
+                   release=pulse.get("release"), id=uuid4().hex, incident=group.get("id"),
+                   symptoms=sorted(codes & tracking.GROUPS[category]))
+        group["attempted"] = True
         state["last_request"] = start
         state["requests"] = state.get("requests", 0) + 1
         pending[code] = req.copy()
+        # Reserve before publication. A crash can waste a slot, never create a fourth.
+        save(root / "state.json", state, durable=True)
         record(root, dict(req, outcome="requested"), now)
-        save(root / "request.json", req)
+        save(root / "request.json", req, durable=True)
         break
 
 
@@ -196,6 +238,7 @@ def module_checksums():
 
 
 def test_issues(directory, release, now):
+    from .release_health import verified
     issues = []
     session = get_trading_session(now.date())
     installed = module_checksums()
@@ -205,10 +248,12 @@ def test_issues(directory, release, now):
         result = maybe(directory / (mode + ".json"))
         if (not release or result.get("release") != release or result.get("mode") != mode
                 or result.get("passed") is not True or not fresh(result.get("at"), now, 28 * 3600)
-                or type(result.get("count")) is not int or result["count"] < (2105 if mode == "full" else 20)):
+                or type(result.get("count")) is not int or result["count"] < (2278 if mode == "full" else 133)):
             issues.append(issue(mode + "_test_gap", "No recent passing isolated test for this release", "critical"))
         elif not installed or result.get("modules") != installed:
             issues.append(issue("release_drift", "Installed modules differ from isolated test files", "critical"))
+        elif directory.name == release and not verified(result, directory, Path.cwd()):
+            issues.append(issue("environment_drift", "Runtime, release inputs or collected tests differ", "critical"))
         elif mode == "preopen" and datetime.fromisoformat(result["at"]).astimezone(EASTERN).date() != now.date():
             issues.append(issue("preopen_test_gap", "Opening checks did not run today", "critical"))
     return issues
@@ -232,6 +277,14 @@ def check(base, now, checks, release):
         findings.append(issue("account_stale", "No synchronized account observation in six minutes"))
     metrics = {"free_mib": shutil.disk_usage(base).free // MiB, "polls": pulse.get("polls"),
                "elapsed_ms": pulse.get("elapsed_ms")}
+    from .release_health import capacity
+    try:
+        metrics["capacity"] = capacity(base, now, metrics)
+        if any(v["days_to_threshold"] is not None and v["days_to_threshold"] <= 14
+               for v in metrics["capacity"].values()):
+            findings.append(issue("capacity_forecast", "Resource threshold projected within two weeks"))
+    except (OSError, ValueError, ArithmeticError, TypeError):
+        findings.append(issue("capacity_unavailable", "Resource trend unavailable"))
     if metrics["free_mib"] < 4096:
         findings.append(issue("storage_pressure", "Less than 4 GiB free, preserve primary evidence",
                               "critical" if metrics["free_mib"] < 1024 else "warning"))
@@ -251,7 +304,7 @@ def check(base, now, checks, release):
             report = maybe(base / "research/continuity/report.json")
             if (report.get("version") != active.get("version")
                     or not fresh(report.get("checked_at"), now, 7200)
-                    or report.get("status") in {"error", "revert", "idle"}):
+                    or report.get("status") in {"error", "revert", "idle", "inconclusive"}):
                 findings.append(issue("continuity_pending", "Confirmed strategy awaiting matched review"))
             metrics["continuity"] = report.get("status", "missing")
     try:
@@ -272,11 +325,12 @@ def publish(root, now, state, findings, metrics, release):
     # Limit the public view to counts and fixed identifiers. No account/order IDs, P&L, or raw exceptions.
     codes = sorted({i["code"] for i in findings if i["severity"] != "info"})
     critical = sorted({i["code"] for i in findings if i["severity"] == "critical"})
-    doc = dict(at=now.isoformat(), release=release, status="critical" if critical else "warning" if codes else "healthy",
+    doc = dict(at=now.isoformat(), release=release, instance=state.get("progress", {}).get("instance"),
+               status="critical" if critical else "warning" if codes else "healthy",
                alerts=codes, critical=critical, issues=findings[:120], standards=STANDARDS, metrics=metrics,
                promotion_checks=not critical and not set(codes).intersection(
                    {*ACTION, "capture_stale", "shadow_paused", "logs_missing", "continuity_pending", "account_stale", "poll_recovery"}))
-    save(root / "state.json", state)
+    save(root / "state.json", state, durable=True)
     save(root / "status.json", doc)
     return doc
 
@@ -286,9 +340,11 @@ def tick(base: Path, now: datetime, checks: Path, release: str) -> dict:
     root = base / "maintenance"
     root.mkdir(mode=0o700, exist_ok=True)
     findings, metrics, pulse, ledger = check(base, now, checks, release)
+    if not token(pulse.get("instance")) or pulse.get("release") != release:
+        findings.append(issue("process_identity", "Trading process and observer release do not match", "critical"))
     state = maybe(root / "state.json")
-    if (root / "state.json").exists() and (not state or not isinstance(state.get("open"), dict)
-                                            or not isinstance(state.get("pending"), dict)):
+    if (((root / "state.json").exists() or (root / "request.json").exists())
+            and not tracking.valid_state(state, now, ACTION)):
         findings.append(issue("supervisor_state", "Invalid supervisor state, no repair allowed", "critical"))
         # Do not overwrite the only record of cooldowns with an empty state.
         save(root / "status.json", dict(at=now.isoformat(), status="critical", release=release,
@@ -300,26 +356,26 @@ def tick(base: Path, now: datetime, checks: Path, release: str) -> dict:
             save(root / "days" / (str(date.fromisoformat(state["day"])) + ".json"), state["counts"])
         state.update(day=day, requests=0, counts={"polls_observed": 0, "fresh_reports": 0,
                                                 "critical_samples": 0, "max_cycle_ms": 0})
-    pending = state.setdefault("pending", {})
-    opened = state.setdefault("open", {})
+    if tracking.progress(state, pulse, now):
+        findings.append(issue("loop_frozen", "Trading process has stopped advancing completed polls", "critical"))
     codes = {i["code"] for i in findings if i["severity"] != "info"}
-    for code in codes.difference(opened):
-        opened[code] = now.isoformat()
-        record(root, dict(code=code, outcome="detected", action=None), now)
-    for code in set(opened).difference(codes):
-        if "inspection_failed" not in codes:
-            if code not in pending:
-                record(root, dict(code=code, outcome="recovered", action=None), now)
-            del opened[code]
+    tracking.incidents(state, codes, now, lambda row: record(root, row, now))
+    metrics["incidents"] = state["incidents"].copy()
     if not any(i["severity"] == "critical" for i in findings):
         try:
-            repair(root, now, codes, state, pulse, ledger)
+            repair(root, now, codes, state, pulse, ledger, metrics.get("reports"))
         except Exception as error:
             findings.append(issue("repair_unavailable", "Maintenance disabled " + type(error).__name__, "critical"))
+    else:
+        for prior in state["pending"].values():
+            prior["contaminated"] = True
     counts = state["counts"]
     counts["polls_observed"] += 1
-    counts["fresh_reports"] += int(not codes.intersection({*ACTION, "inspection_failed", "report_mismatch"}))
-    counts["critical_samples"] += int(any(i["severity"] == "critical" for i in findings))
+    healthy = not codes.intersection({*ACTION, "inspection_failed", "report_mismatch", "replay_version", "lab_epoch"})
+    critical = any(i["severity"] == "critical" for i in findings)
+    counts["fresh_reports"] += int(healthy)
+    counts["critical_samples"] += int(critical)
+    tracking.sample(state, now, healthy, critical)
     elapsed = metrics.get("elapsed_ms")
     if type(elapsed) is int and elapsed >= 0:
         counts["max_cycle_ms"] = max(counts["max_cycle_ms"], elapsed)
@@ -347,24 +403,25 @@ def nightly(base: Path, now: datetime, release: str, checks: Path):
     findings = result["issues"] + lab["issues"]
     if not apply:
         findings.append(issue("maintenance_frozen", "Trial updates deferred pending verification", "info"))
-    totals, issues = Counter(), Counter()
-    for offset in range(7):
-        totals.update(maybe(root / "days" / f"{now.date()-timedelta(days=offset)}.json"))
+    totals, issues = tracking.coverage(root, now), Counter()
     for event in incidents:
         if event["outcome"] == "detected" and fresh(event["at"], now, 7 * 86400):
             issues[event["code"]] += 1
-    observed = totals["polls_observed"]
-    freshness = round(100 * totals["fresh_reports"] / observed, 2) if observed else None
+    observed = totals["observed"]
+    freshness = round(100 * totals["fresh"] / totals["expected"], 2) if totals["expected"] else None
     current = [row for row in result["sessions"] if row["current_epoch"]]
     coverage = (round(100 * sum(not row["gaps"] for row in current) / len(current), 2)
                 if current else None)
     if current and coverage < STANDARDS["min_complete_capture_pct"]:
         findings.append(issue("recording_completeness", "Recent current-strategy evidence below standard"))
-    if observed >= 60 and freshness < STANDARDS["min_research_fresh_pct"]:
+    if any(d["missed_deadlines"] for d in totals["days"]):
+        findings.append(issue("missed_deadline", "Observer missed one or more scan, open or exit checks this week"))
+    if totals["expected"] >= 60 and freshness < STANDARDS["min_research_fresh_pct"]:
         findings.append(issue("report_reliability", "Weekly report freshness below standard"))
     weekly = dict(at=now.isoformat(), release=release, incidents=dict(issues), samples=observed,
-                  research_fresh_pct=freshness, recent_complete_capture_pct=coverage, critical_samples=totals["critical_samples"],
-                  verified_recoveries=sum(i["outcome"] == "recovered" and bool(i.get("action"))
+                  research_fresh_pct=freshness, recent_complete_capture_pct=coverage, critical_samples=totals["critical"],
+                  inspections=totals, repair_comparison_60d=tracking.comparisons(incidents),
+                  verified_recoveries=sum(i["outcome"] == "recovered" and i.get("verified") is True and bool(i.get("action"))
                                           and fresh(i["at"], now, 7*86400) for i in incidents),
                   checker_results=lab["metrics"], evidence=result["metrics"])
     doc = dict(at=now.isoformat(), release=release, status=lab["status"], lab=lab,
@@ -396,7 +453,9 @@ def main():
             if args.mode == "tick":
                 return
             fcntl.flock(lock, fcntl.LOCK_EX)
-        checks = Path("/var/lib/tradebot-checks")
+        if not re.fullmatch("[a-f0-9]{40}", release):
+            raise ValueError("invalid release")
+        checks = Path("/var/lib/tradebot-checks") / release
         result = nightly(base, now, release, checks) if args.mode == "nightly" else tick(base, now, checks, release)
         print("paper inspection", args.mode, result["status"], result.get("alerts", []))
         if result["status"] == "failed":
