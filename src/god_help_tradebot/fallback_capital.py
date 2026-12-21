@@ -5,7 +5,7 @@ from decimal import Decimal
 
 from .borrow_evidence import availability
 from .execution_evidence import fresh, observed_borrow, observed_quote, source_time
-from .exits import FALLBACK_STOP, FALLBACK_TARGET, MAX_QUOTE_AGE_SECONDS
+from .exits import FALLBACK_STOP, FALLBACK_TARGET, MAX_QUOTE_AGE_SECONDS, allocation_boundary
 from .monitor import MonitorLoop
 from .paper import WEBULL_DEPTH_BASIS
 from .risk import OPENING_CHUNK_LIMIT, allocation_quantity, depth_chunk
@@ -32,7 +32,7 @@ class BudgetPath:
         self.target = self.stop = None
         self.target_size = 0
         self.last_book = self.last_receipt = self.previous = self.last_trade = None
-        self.reason = self.triggered = None
+        self.reason = self.triggered = self.allocation_halt = None
         self.gap = self.adding_done = False
         self.latest_locate = None
 
@@ -90,6 +90,12 @@ class BudgetPath:
             return "stop"
         if self.sign * (crossed - self.target) >= 0:
             return "target"
+        # A boundary can veto new slices before there is evidence of a fill.
+        # Check the existing brackets before any research-only amendments.
+        if not self.adding_done:
+            self.allocation_halt = allocation_boundary(q, self.sample.short, (self.stop,), (self.target,))
+            if self.allocation_halt:
+                self.adding_done = True
         if self.sample.policy in ("bracket", "legacy_bracket"):
             return None
         basis = self.spent / self.entries
@@ -133,6 +139,9 @@ class BudgetPath:
                 self.last_trade = stamp
                 if self.sign * (price - self.stop) <= 0:
                     self.reason, self.triggered = "stop", now
+                elif not self.adding_done and self.sign * (price - self.target) >= 0:
+                    # A standalone target print provides no exit liquidity.
+                    self.adding_done, self.allocation_halt = True, "target"
             return
         if event["type"] != "quote" or self.last_book and stamp <= self.last_book:
             return
@@ -167,6 +176,7 @@ class BudgetPath:
     def result(self):
         row = dict(budget_usd=float(BUDGET), entry_shares=self.entries, exit_shares=self.exits,
                    entry_chunks=self.chunks, exit_books=self.exit_books, exit=self.reason,
+                   allocation_halt=self.allocation_halt,
                    allocated_fraction=float(self.spent / BUDGET), path_gap=self.gap,
                    status="unresolved" if self.entries else "no_entry_book")
         if self.entries and self.entries == self.exits:

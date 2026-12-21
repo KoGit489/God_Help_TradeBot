@@ -72,6 +72,7 @@ class BacktestResult:
     trades: list[BacktestTrade] = field(default_factory=list)
     open_exposure: bool = False
     missing_signals: int = 0
+    allocation_by_day: dict[str, dict] = field(default_factory=dict)
 
     @property
     def win_rate(self) -> float:
@@ -280,6 +281,7 @@ def run_backtest(
             if metrics["errors"]:
                 raise RuntimeError(f"backtest encountered {metrics['errors']} poll errors")
             result.open_exposure, result.missing_signals = metrics["open_exposure"], metrics["missing_signals"]
+            result.allocation_by_day = metrics["allocation_by_day"]
             return _tally(json.loads((Path(directory) / "execution.json").read_text(encoding="utf-8"))["trades"], result)
         broker = _ReplayBroker(starting_cash)
         broker.now = datetime.fromisoformat(str(timeline[0]["time"]))
@@ -552,10 +554,21 @@ class ResearchBroker(_ReplayBroker):
         self.settling = False  # recorded days end at the last decision quote: see _settle_recorded_end
         self._entry_cutoffs: dict[int, datetime] = {}
         self._submitted_at: dict[int, datetime] = {}
-        # Observation only. Compare first attempts, including rejected and unfilled
-        # ones, rather than selecting whichever retry happened to fill.
+        # Keep rejected and unfilled attempts alongside the later allocation
+        # orders. Retain terminal status even after the daily broker reset.
         self.first_entries: dict[str, dict] = {}
+        self.allocation_by_day: dict[str, dict] = {}
+        self._entry_samples: dict[int, tuple[dict, PaperOrder]] = {}
         self.entry_fallback = False
+        self.residual_entry = False
+
+    def allocation_day(self, day: str) -> dict:
+        return self.allocation_by_day.setdefault(day, dict(attempts=[], truncated=False, audit=audit_counts()))
+
+    def finish_entry_samples(self) -> None:
+        for sample, order in self._entry_samples.values():
+            if order.status is OrderStatus.CANCELED:
+                sample["event"] = "canceled"
 
     def get_latest_quote(self, symbol: str) -> Quote | None:
         if self.outage or symbol in self.halted:
@@ -578,10 +591,17 @@ class ResearchBroker(_ReplayBroker):
         sample = None
         if entry and self._now is not None:
             day = self.now.astimezone(EASTERN).date().isoformat()
-            if day not in self.first_entries:
-                sample = self.first_entries[day] = dict(
+            campaign = self.allocation_day(day)
+            # Bound the volume of diagnostic data stored in every replay cache
+            # and stress report. A truncated sequence cannot pass calibration.
+            if len(campaign["attempts"]) >= 64:
+                campaign["truncated"] = True
+            else:
+                sample = dict(
                     at=self.now.isoformat(), symbol=symbol, side=side.value, quantity=quantity,
-                    fallback=self.entry_fallback, event="rejected", filled_quantity=0)
+                    fallback=self.entry_fallback, residual=self.residual_entry, event="rejected", filled_quantity=0)
+                campaign["attempts"].append(sample)
+                self.first_entries.setdefault(day, sample)
         refused = self.rejected_sizes.get(f"{symbol}:{side.value}") if entry else None
         if quantity > min(self.stress.share_limit, MAX_ORDER_QUANTITY) or (refused is not None and quantity >= refused):
             self.share_limit_rejections += 1
@@ -605,6 +625,7 @@ class ResearchBroker(_ReplayBroker):
         self._submitted_at[order.order_id] = self.now
         if sample is not None:
             sample.update(event="accepted", order_id=order.order_id)
+            self._entry_samples[order.order_id] = sample, order
         if not entry and side is OrderSide.BUY:
             self._covers.add(order.order_id)
         if side is OrderSide.SHORT and symbol in self.short_outcomes:
@@ -746,8 +767,8 @@ class ResearchBroker(_ReplayBroker):
             order.filled_quantity += quantity
             order.fill_price = notional / order.filled_quantity
             order.status = OrderStatus.FILLED if order.filled_quantity == order.quantity else OrderStatus.OPEN
-            sample = self.first_entries.get(self.now.astimezone(EASTERN).date().isoformat())
-            if sample and sample.get("order_id") == order.order_id:
+            if order.order_id in self._entry_samples:
+                sample, _ = self._entry_samples[order.order_id]
                 sample.setdefault("first_fill", self.now.isoformat())
                 sample.setdefault("partial", order.filled_quantity < order.quantity)
                 sample.update(filled_quantity=order.filled_quantity, fill_price=float(order.fill_price),
@@ -783,10 +804,6 @@ def _same_roster_chain(observed: datetime, decision: datetime) -> bool:
 
 
 class _RecordedMonitor(MonitorLoop):
-    def _submit_execution_order(self, *args, **kwargs):
-        self.broker.entry_fallback = bool(kwargs.get("fallback"))
-        return super()._submit_execution_order(*args, **kwargs)
-
     observed_confirmation: Callable[[str, str], Any]
     observed_borrow_required = False
     known_borrow: dict[str, bool] = {}
@@ -853,7 +870,18 @@ class _RecordedMonitor(MonitorLoop):
             self.borrow_gaps += 1
             summary.events.append(LoopEvent("research_borrow_gap", symbol, "no observed historical borrow decision"))
             raise ValueError("no observed historical borrow decision")
-        return super()._submit_execution_order(symbol, side, quantity, order_type, summary, entry=entry, **kwargs)
+        if entry:
+            self.broker.entry_fallback = bool(kwargs.get("fallback"))
+            self.broker.residual_entry = bool(self.performance_store and self.performance_store.data.get("allocation"))
+        order = super()._submit_execution_order(symbol, side, quantity, order_type, summary, entry=entry, **kwargs)
+        if entry and order.order_id in self.broker._entry_samples:
+            sample, _ = self.broker._entry_samples[order.order_id]
+            sample["planned_quantity"] = quantity
+            if self._entry_quote is not None:
+                depth = self._entry_quote.ask_volume if side is OrderSide.BUY else self._entry_quote.bid_volume
+                if depth is not None and depth.is_finite():
+                    sample["displayed"] = int(depth)
+        return order
 
     def _select_candidate(self, snapshots: list[MarketSnapshot], summary: LoopSummary) -> tuple[ProfiledCandidate, bool] | None:
         try:
@@ -1009,6 +1037,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     if first is None:
         ledger.flush()
         return {"trades": 0, "net_pnl": 0.0, "drawdown": 0.0, "loss_severity": 0.0,
+                "first_entries": {}, "allocation_by_day": {},
                 "open_exposure": False, "errors": 0, "missing_signals": 0, "fill_events": 0, "entry_limits": entry_limits,
                 "closed_drawdown": 0.0, "win_rate": 0.0, "fees": 0.0, "gross_pnl": 0.0, "trade_keys": [],
                 "on_time_exit_rate": 0.0, "missed_exit_windows": 0,
@@ -1314,9 +1343,16 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                     pending_alternative = name
             if checks and (loop.recorded_decisions or "decision_trace" in step):
                 compare(audit, loop.trace, replayed, allocation=loop.allocation_check)
+                if loop.allocation_check:
+                    # Distinct from the initial pick. Normalized capital can
+                    # change both the count and size of follow-up submissions.
+                    day = when.astimezone(EASTERN).date().isoformat()
+                    compare(broker.allocation_day(day)["audit"], loop.trace, replayed)
             for event in poll.events:
                 if event.kind == "entry_depth_slice":
                     depth_slices += 1
+                    daily = broker.allocation_day(when.astimezone(EASTERN).date().isoformat())
+                    daily["depth_slices"] = daily.get("depth_slices", 0) + 1
                 elif event.kind == "protection_gap":
                     protection_gaps += 1
                 elif event.kind == "entry":
@@ -1404,12 +1440,18 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
          **(fallback_outcomes(trade, fee) if trade.get("fallback") else main_outcomes(trade, fee))}
         for trade in completed]
     from .ranking_policy import trace
-    for sample in broker.first_entries.values():
-        order = broker.orders.get(sample.get("order_id"))
-        if order is not None and order.status is OrderStatus.CANCELED:
-            sample["event"] = "canceled"
+    broker.finish_entry_samples()
+    for trade in attempts:
+        if trade.get("allocation_budget_usd"):
+            day = datetime.fromisoformat(trade["opened_at"]).astimezone(EASTERN).date().isoformat()
+            budget = Decimal(trade["allocation_budget_usd"])
+            if budget > 0:
+                broker.allocation_day(day).update(
+                    modeled_budget_fraction=float(Decimal(trade["entry_notional"]) / budget),
+                    stop_reason=trade.get("allocation_stop_reason"))
     return {"target_objectives": objectives(graded_rows),
             "first_entries": broker.first_entries,
+            "allocation_by_day": broker.allocation_by_day,
             **({"ranking_trace": trace(config, loop.ranking_decisions)} if config.timed_trailing_mode else {}),
             "execution_paths": campaign_report(loop.campaign_paths.completed if loop.campaign_paths else []),
             **({"logger_evidence": evidence, "review_seed_gaps": seed_gap} if evidence is not None else {}),

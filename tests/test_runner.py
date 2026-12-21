@@ -583,7 +583,7 @@ def test_daily_startup_announces_the_regular_session_policy_and_opens_the_review
     assert ("[reach_gate_policy] rules=prior-rth-median-range-premarket-range-v1; main needs prior-session median "
             "range >= 25% and premarket range >= 30% from completed M5 bars; missing evidence never passes; "
             "two-sided main tier; the fallback is not gated") in caplog.text
-    assert ("[bracket_exit_ready] dual-bracket-30-10-4-2-v3; main: CORE GTC +30% "
+    assert ("[bracket_exit_ready] dual-bracket-30-10-4-2-v4; main: CORE GTC +30% "
             "take-profit limit and 10% stop-loss per filled chunk, priced from that chunk's fill and never repriced") in caplog.text
     assert "a refused pair degrades to a plain GTC stop-loss plus the software take-profit; fallback: CORE GTC +4% target and 2% stop" in caplog.text
     assert "contingency MARKET exit in the closing minute" in caplog.text

@@ -80,6 +80,8 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
             "the best eligible affordable read is decided by the production monitor using simulated buying power",
             "the baseline must reproduce each paper selection using its separate ranking, validation and submission "
             "books. Quantity differences from normalized capital are reported separately",
+            "allocation calibration pairs follow-ups separately from first orders. Priced shares reflect observed "
+            "fills, not requested size or a claim that the entire starting budget was invested",
             "a placement stress refuses two consecutive bracket requests. Depth limits apply to each entry chunk",
             "five distinct fallback sessions in each direction across two or more periods are required for promotion",
             "missing held-price paths and positions still open at the data boundary are unresolved",
@@ -111,7 +113,8 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
             report["baseline"] = base
             from .validation_health import execution_fit
             report["execution_calibration"] = execution_fit(
-                data.parent / "equity_performance.orders.log", base.get("first_entries", {}), days)
+                data.parent / "equity_performance.orders.log", base.get("first_entries", {}), days,
+                allocations=base.get("allocation_by_day", {}))
             for tier, result in base.get("target_objectives", {}).items():
                 log("lab_execution", f"{tier} realized targets={result['realized_targets']}/{result['trades']} "
                                      f"profitable closing misses={result['positive_closes']}/{result['misses']} "

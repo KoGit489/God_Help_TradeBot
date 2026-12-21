@@ -137,7 +137,7 @@ for attempt in {1..30}; do
         $logs == *"all four logger targets=4/5; positive fallback net expectancy"* &&
         $logs == *"[joint_research_ready] rules=joint-signal-blends-v2"* &&
         $logs == *'[entry_universe] $1-$20 inclusive; spread cap=disabled (both tiers)'* &&
-        $logs == *"[bracket_exit_ready] dual-bracket-30-10-4-2-v3; main: CORE GTC +30% take-profit limit and 10% stop-loss per filled chunk"* &&
+        $logs == *"[bracket_exit_ready] dual-bracket-30-10-4-2-v4; main: CORE GTC +30% take-profit limit and 10% stop-loss per filled chunk"* &&
         $logs == *"[reach_gate_policy] rules=prior-rth-median-range-premarket-range-v1; main needs prior-session median range >= 25% and premarket range >= 30%"* &&
         $logs == *"[selection_signal_policy] rules=matched-m5-volume-market-strength-v1"* ]] &&
       grep -Eq 'startup buying power \$[0-9,.]*[1-9][0-9,.]* ' <<<"$logs"; then

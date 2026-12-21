@@ -8,6 +8,7 @@ import recorded_days as rd
 from test_fallback_study import CLOSE, DAY, SESSION, START, at, frame, leader, run
 
 from god_help_tradebot import borrow_evidence as be, fallback_study as study, shadow_capture
+from god_help_tradebot.paper import WEBULL_DEPTH_BASIS
 
 
 def response(*rows):
@@ -97,6 +98,81 @@ def test_budget_uses_depth_once_and_reports_idle_capital(tmp_path):
     assert 0 < path["net_per_dollar"] < path["net_per_deployed_dollar"]
     baseline = report["reversal"]["bracket"]["long"]
     assert baseline["capital_by_time_et"]["09:45-10:00"] == baseline["capital"]
+
+
+@pytest.mark.parametrize("side,entry,bid,ask,last,boundary,exit_price", [
+    # The executable side touches the rounded stop while the last print is inside.
+    ("long", 1.32, 1.30, 1.32, 1.31, "stop", 1.29),
+    ("short", 10, 10.17, 10.19, 10.18, "stop", 10.25),
+    # The touch reaches the target but stressed proceeds still fall just short.
+    ("long", 10, 10.41, 10.42, 10.40, "target", 9.75),
+    ("short", 10, 9.58, 9.59, 9.60, "target", 10.25),
+    # A genuine target print also vetoes adds without inventing a limit fill.
+    ("long", 10, 10.40, 10.42, 10.41, "target", 9.75),
+    ("short", 10, 9.58, 9.60, 9.59, "target", 10.25),
+])
+def test_budget_latches_exit_boundary_without_assuming_fill(
+        tmp_path, side, entry, bid, ask, last, boundary, exit_price):
+    borrow = dict(ABC=dict(shortable=True, source="known_locate", asof=START.isoformat()))
+    _, saved = run(tmp_path, [
+        frame(0, [leader(side=side)], quotes=[rd.quote_row("ABC", entry, START, size=1530)], borrow=borrow),
+        frame(1, quotes=[dict(rd.quote_row("ABC", last, at(1), size=1819), bid=bid, ask=ask)]),
+        frame(2, books=[("ABC", entry)]),  # A recovery must not restart allocation.
+        frame(3, books=[("ABC", exit_price)]),
+    ])
+    row = saved["reversal", "bracket", side]
+    capital = row["capital"]
+    assert capital["entry_chunks"] == 1 and capital["entry_shares"] == capital["exit_shares"] == 1530
+    assert capital["allocation_halt"] == boundary
+    assert row["exit"] == capital["exit"] == "stop" and row["exit_time"] == at(3).isoformat()
+    assert capital["net_usd"] == pytest.approx(1530 * row["net_per_share"])
+
+
+@pytest.mark.parametrize("side,target,stop", [("long", 10.41, 9.75), ("short", 9.59, 10.25)])
+def test_budget_accepts_only_observed_trade_prints_for_target_halt(tmp_path, side, target, stop):
+    borrow = dict(ABC=dict(shortable=True, source="known_locate", asof=START.isoformat()))
+    trade = dict(symbol="ABC", price=target, volume=10, asof=at(1).isoformat())
+    for synthetic, expected in ((True, 2), (False, 1)):
+        _, saved = run(tmp_path / str(synthetic), [
+            frame(0, [leader(side=side)], quotes=[rd.quote_row("ABC", 10, START, size=3)], borrow=borrow),
+            frame(1, trades=[dict(trade, synthetic=synthetic)]),
+            frame(2, quotes=[rd.quote_row("ABC", 10, at(2), size=4)]),
+            frame(3, books=[("ABC", stop)]),
+        ])
+        capital = saved["reversal", "bracket", side]["capital"]
+        assert capital["entry_chunks"] == expected and capital["exit"] == "stop"
+
+
+def test_budget_ignores_midpoint_and_respects_earliest_stop_across_slices(tmp_path):
+    _, saved = run(tmp_path, [
+        frame(0, [leader()], quotes=[rd.quote_row("ABC", 10, START, size=3)]),
+        # Midpoint equals the first target, while the executable bid is below it.
+        frame(1, quotes=[dict(rd.quote_row("ABC", 10.41, at(1), spread=.04, size=4),
+                              reference_price_basis=WEBULL_DEPTH_BASIS)]),
+        # Bid touches only the second chunk's stop, rounded up from 10.43 * 1.0002 * .98.
+        frame(2, quotes=[rd.quote_row("ABC", 10.24, at(2), spread=.02, size=5)]),
+        frame(3, books=[("ABC", 9.75)]),
+    ])
+    capital = saved["reversal", "bracket", "long"]["capital"]
+    assert (capital["entry_chunks"], capital["entry_shares"], capital["exit_shares"]) == (2, 7, 7)
+    assert capital["allocation_halt"] == capital["exit"] == "stop"
+
+
+def test_budget_guard_applies_to_each_delay_and_preserves_unbracketed_control(tmp_path):
+    ranked = dict(leader(), evidence=dict(side_rank=1, joint_rank=1))
+    _, saved = run(tmp_path, [
+        frame(0, [ranked, leader(strategy="paradox")], quotes=[rd.quote_row("ABC", 10, START, size=3)]),
+        *(frame(t, quotes=[rd.quote_row("ABC", 10, at(t), size=n)]) for t, n in ((5, 4), (15, 5), (30, 6))),
+        frame(31, quotes=[rd.quote_row("ABC", 9.82, at(31), spread=.02, size=7)]),
+        frame(32, books=[("ABC", 9.75)]),
+    ])
+    base = saved["reversal", "bracket", "long"]
+    assert base["capital"]["entry_shares"] == 18
+    for delay, shares in (("5", 15), ("15", 11), ("30", 6)):
+        path = base["entry_delays"][delay]["capital"]
+        assert path["allocation_halt"] == "stop" and path["entry_shares"] == path["exit_shares"] == shares
+    control = saved["paradox", "close_only", "long"]["capital"]
+    assert control["allocation_halt"] is None and control["entry_shares"] > 18
 
 
 def test_post_entry_decisions_never_join_primary_or_form_false_pairs(tmp_path):

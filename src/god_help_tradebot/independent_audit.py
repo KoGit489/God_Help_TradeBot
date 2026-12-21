@@ -172,6 +172,42 @@ def _window(when, session, fallback):
     return elapsed >= timedelta(minutes=15) if fallback else elapsed < timedelta(minutes=5)
 
 
+def _usage(trade, intent=None):
+    """Report cumulative priced fills even if the campaign stopped before a late fill.
+
+    Never infer initial capital from displayed shares, the order cap or the
+    current balance. Pre-upgrade ledgers have no preserved starting budget.
+    """
+    result = dict(filled_shares=None, filled_chunks=None, utilization_pct=None, budget_status="unknown")
+    try:
+        result["filled_shares"] = _qty(trade["entry_quantity"], 1)
+        if "entry_chunks" in trade:
+            chunks = _qty(trade["entry_chunks"], 1)
+            if chunks > result["filled_shares"]:
+                raise ValueError("impossible fill count")
+            result["filled_chunks"] = chunks
+        if "allocation_budget_usd" not in trade and not intent:
+            return result
+        initial = _amount(trade.get("allocation_budget_usd", (intent or {}).get("budget")))
+        priced = _amount(trade["entry_notional"])
+        if initial <= 0 or priced <= 0 or intent and initial != _amount(intent["budget"]):
+            raise ValueError("unverified allocation basis")
+        result.update(utilization_pct=float((100 * priced / initial).quantize(Decimal("0.0001"))),
+                      budget_status="overrun" if priced > initial else "within_budget")
+    except _ERRORS:
+        result["budget_status"] = "invalid"
+    return result
+
+
+def _report_usage(trade, metrics, issues, intent=None, *, active=False):
+    usage = _usage(trade, intent)
+    metrics["active_allocation" if active else "last_allocation"] = usage
+    if usage["budget_status"] == "invalid":
+        issues.append(_issue("allocation_evidence", "Inconsistent entry count or recorded starting budget", "warning"))
+    elif usage["budget_status"] == "overrun":
+        issues.append(_issue("allocation_overrun", "Actual entry cost exceeds starting campaign budget", "warning"))
+
+
 def _check_allocation(ledger, now, metrics):
     intent = ledger.get("allocation")
     if intent is None:
@@ -202,6 +238,8 @@ def _check_allocation(ledger, now, metrics):
         if trade:
             if trade.get("fallback", False) is not intent["fallback"] or _sign(trade) != (1 if side == "BUY" else -1):
                 raise ValueError("direction mismatch")
+            if "allocation_budget_usd" in trade and _amount(trade["allocation_budget_usd"]) != amount:
+                raise ValueError("campaign budget changed")
             if _amount(trade["entry_notional"]) > amount:
                 return [_issue("allocation_overrun", "Actual entry cost exceeds starting campaign budget", "warning")]
         # Market fills, displayed depth and whole-share residuals cannot prove
@@ -235,6 +273,8 @@ def _account(ledger, broker, now, metrics):
     for symbol, trade in active.items():
         if symbol != trade["symbol"]:
             issues.append(_issue("trade_identity", "Active symbol disagrees with the trade record"))
+        intent = ledger.get("allocation")
+        _report_usage(trade, metrics, issues, intent if intent and intent["symbol"] == symbol else None, active=True)
         issues.extend(check_trade(trade, closed=False))
         held = _sign(trade) * (_qty(trade["entry_quantity"], 1) - _qty(trade["exit_quantity"]))
         if not held:
@@ -424,6 +464,10 @@ def _decision(row, when, session, gaps):
     if side not in ("BUY", "SHORT") or type(fallback) is not bool:
         raise ValueError("invalid entry")
     allocation = row.get("allocation_check", False)
+    if type(allocation) is not bool:
+        raise ValueError("invalid allocation flag")
+    book_at = None
+    limited = False
     prior = when - timedelta(seconds=120)
     last = None
     validated = False
@@ -444,14 +488,19 @@ def _decision(row, when, session, gaps):
         if [_depth(q, when, session) for q in row["quotes"] if q["symbol"] == name] != [last[2]]:
             gaps.add("submission_book_conflict")
         size = last[2][5 if side == "BUY" else 4]
+        book_at = last[2][0]
         if shares > min(size, 199_999):
             gaps.add("submission_depth")
         sizing = trace.get("sizing")
         if sizing is None:
             gaps.add("missing_sizing")
         else:
-            limit = min(int(size), _qty(sizing["planned"], 1), _qty(sizing["cap"], 1),
-                        _qty(sizing["affordable"], 1), 199_999)
+            planned = min(_qty(sizing["planned"], 1), _qty(sizing["cap"], 1),
+                          _qty(sizing["affordable"], 1), 199_999)
+            limit = min(int(size), planned)
+            limited = limit < planned
+            if "displayed" in sizing and _qty(sizing["displayed"], 1) != int(size):
+                gaps.add("displayed_depth_mismatch")
             if (sizing["headroom_ok"] is not True or sizing["full_allocation"] is not True
                     or _qty(sizing["sent"], 1) != shares
                     or limit - _qty(sizing["distinct_adjustment"]) != shares):
@@ -460,7 +509,7 @@ def _decision(row, when, session, gaps):
     direction = "long" if side == "BUY" else "short"
     if selected and (name, direction) not in selected:
         gaps.add("selection_identity")
-    return name, direction, fallback, shares
+    return name, direction, fallback, shares, book_at, limited
 
 
 def _scan(path, session, trades, deadline):
@@ -468,20 +517,26 @@ def _scan(path, session, trades, deadline):
     day = session.session_date
     evidence = {"review_seed": False, "candidate_roster": False, "entry_depth": False,
                 "decision_checks": 0, "submissions": 0, "submitted_shares": 0,
+                "first_submitted_shares": None, "followup_submissions": 0, "followup_submitted_shares": 0,
+                "depth_limited_submissions": 0,
                 "trade_match": "unknown", "post_entry_depth": False, "closing_depth": False,
                 "short_fill_observed": False, "rows": 0}
+    trade = trades[0] if trades else None
+    if trade:
+        evidence["allocation"] = _usage(trade)
     gaps = set()
     if path.is_symlink() or not path.is_file():
         return evidence, ["missing_recording"]
     before = path.stat()
     if before.st_size > 256 * 1024**2:
         return evidence, ["scan_limit"]
-    trade = trades[0] if trades else None
     opened = _stamp(trade["opened_at"]) if trade else None
     roster, observed, first_decision, prior = set(), None, None, None
     seen_entries = set()
     primary = False
-    matching = 0
+    matching = []
+    last_submit = None
+    last_depth = None
     requests = {}
     with path.open("rb") as raw:
         while True:
@@ -535,7 +590,7 @@ def _scan(path, session, trades, deadline):
                         continue
                     entry = _decision(row, when, session, gaps)
                     if entry:
-                        symbol, direction, fallback, shares = entry
+                        symbol, direction, fallback, shares, book_at, limited = entry
                         key = when, symbol, direction, fallback, shares
                         if key in seen_entries:
                             gaps.add("repeated_submission")
@@ -545,11 +600,25 @@ def _scan(path, session, trades, deadline):
                         seen_entries.add(key)
                         evidence["submissions"] += 1
                         evidence["submitted_shares"] += shares
+                        evidence["depth_limited_submissions"] += int(limited)
+                        if row.get("allocation_check"):
+                            evidence["followup_submissions"] += 1
+                            evidence["followup_submitted_shares"] += shares
+                            if last_submit != (symbol, direction, fallback):
+                                gaps.add("allocation_identity")
+                            if book_at and last_depth and book_at <= last_depth:
+                                gaps.add("allocation_depth_reused")
+                        elif evidence["first_submitted_shares"] is None:
+                            evidence["first_submitted_shares"] = shares
+                        last_submit, last_depth = (symbol, direction, fallback), book_at
                         if trade and (symbol, direction, fallback) == (
                                 trade["symbol"], trade["direction"], trade.get("fallback", False)):
+                            if when > _stamp(trade["closed_at"]) or row.get("allocation_check") and when < opened:
+                                gaps.add("allocation_clock")
+                                continue
                             if not row.get("allocation_check") and when <= opened:
                                 primary = True
-                            matching += shares
+                            matching.append(shares)
                             if "short_request" in row and len(requests) < 1024:
                                 requests[row["short_request"]["token"]] = shares
                 if trade and "short_fill" in row:
@@ -565,7 +634,14 @@ def _scan(path, session, trades, deadline):
         if not evidence[key]:
             gaps.add("missing_" + key)
     if trade:
-        evidence["trade_match"] = "matched" if primary and matching >= trade["entry_quantity"] else "unverified"
+        # A partial or canceled order may leave submitted shares unfilled. The
+        # largest k submitted slices bound what k distinct priced orders can fill.
+        filled_chunks = evidence["allocation"]["filled_chunks"]
+        possible = sum(sorted(matching, reverse=True)[:filled_chunks])
+        consistent = primary and possible >= trade["entry_quantity"]
+        if filled_chunks is not None and filled_chunks > len(matching):
+            consistent = False
+        evidence["trade_match"] = "matched" if consistent else "unverified"
         if evidence["trade_match"] != "matched":
             gaps.add("trade_unverified")
         if not evidence["post_entry_depth"]:
@@ -640,6 +716,8 @@ def audit(ledger: dict, data: Path, now: datetime, *, broker: dict | None = None
             raise ValueError("other strategy")
         cohort = _cohort(trades, daily)
         metrics["reviewed_trades"] = len(cohort)
+        if cohort:
+            _report_usage(cohort[-1], metrics, issues)
         days = Counter()
         for trade in cohort:
             issues.extend(check_trade(trade))

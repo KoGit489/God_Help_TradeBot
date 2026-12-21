@@ -165,6 +165,20 @@ def _epoch_trades(trades: list[dict[str, Any]], section: dict[str, Any]) -> list
     return [trade for trade in trades[:offset] if trade["trade_id"] in carried] + trades[offset:]
 
 
+def _validate_allocation_metadata(record: dict[str, Any]) -> None:
+    # Optional on older ledgers and deliberately redacted from replay seeds.
+    if "allocation_budget_usd" in record:
+        budget = Decimal(str(record["allocation_budget_usd"]))
+        if not budget.is_finite() or budget <= 0:
+            raise ValueError("invalid starting buying power")
+    if "entry_chunks" in record and (type(record["entry_chunks"]) is not int
+                                     or not 1 <= record["entry_chunks"] <= record["entry_quantity"]):
+        raise ValueError("invalid filled entry count")
+    if "allocation_stop_reason" in record and (not isinstance(record["allocation_stop_reason"], str)
+                                               or not record["allocation_stop_reason"].strip()):
+        raise ValueError("invalid allocation stop reason")
+
+
 def _valid_protection_price(order: dict[str, Any]) -> bool:
     """A protective record is a stop (plain or a bracket's stop-loss leg) or a bracket's take-profit limit."""
     take_profit = order.get("leg") == "take_profit"
@@ -329,6 +343,8 @@ class EquityPerformanceStore:
                 for order in loaded["orders"].values():
                     if not isinstance(order, dict) or order["role"] not in ("ENTRY", "EXIT", "PROTECTION") or order["side"] not in ("BUY", "SELL", "SHORT") or not isinstance(order["quantity"], int) or order["quantity"] <= 0 or not order["symbol"]:
                         raise ValueError("invalid tracked order")
+                    if order["role"] == "ENTRY":
+                        _validate_allocation_metadata(order)
                     if order["role"] == "PROTECTION" and (
                         order["side"] == "SHORT"
                         or order.get("trading_session") != "CORE" or order.get("time_in_force") != "GTC"
@@ -344,6 +360,7 @@ class EquityPerformanceStore:
                         raise ValueError("invalid strategy attribution")
                     if not isinstance(trade["entry_quantity"], int) or not isinstance(trade["exit_quantity"], int) or not 0 <= trade["exit_quantity"] <= trade["entry_quantity"] or trade["entry_quantity"] <= 0:
                         raise ValueError("invalid trade quantities")
+                    _validate_allocation_metadata(trade)
                     if any(not Decimal(str(trade[field])).is_finite() or Decimal(str(trade[field])) < 0 for field in ("entry_notional", "exit_notional")):
                         raise ValueError("invalid execution amounts")
                 for fill in loaded["fills"].values():
@@ -433,6 +450,9 @@ class EquityPerformanceStore:
         for order in orders:
             self.track_order(order, role, _batch=True, **meta)
             self.data["orders"][order.client_order_id]["submitted_at"] = now.isoformat()
+            if role == "ENTRY" and campaign and "budget" in campaign:
+                # Preserve the original budget even if a cancellation races the first fill.
+                self.data["orders"][order.client_order_id]["allocation_budget_usd"] = str(campaign["budget"])
         self.save()
         for key in ids:
             append_event(self.path.with_suffix(".orders.log"), key, self.data["orders"][key], "intent", now)
@@ -456,7 +476,11 @@ class EquityPerformanceStore:
                 for key in records:
                     del self.data["orders"][key]
             elif intent.get("campaign") is not None and intent["role"] == "ENTRY":
-                self.data["allocation"] = intent["campaign"]
+                # A boundary can be observed while the broker receipt is missing.
+                # Recover the order for reconciliation without reopening a stopped campaign.
+                trade = self.data["active"].get(intent["symbol"])
+                if not trade or not trade.get("allocation_stop_reason"):
+                    self.data["allocation"] = intent["campaign"]
             elif intent["role"] == "EXIT" and intent.get("closing_reason") in ("closing_minute", "missed_prior_close"):
                 trade = self.data["active"].get(intent["symbol"])
                 if trade:
@@ -610,6 +634,12 @@ class EquityPerformanceStore:
                 }
                 if self.data["orders"].get(key, {}).get("fallback") is True:
                     trade["fallback"] = True
+                allocation = self.data.get("allocation")
+                budget = (tracked or {}).get("allocation_budget_usd")
+                if allocation and allocation["key"] == key and allocation["symbol"] == order.symbol:
+                    budget = allocation["budget"]
+                if budget is not None:
+                    trade.update(allocation_budget_usd=str(budget), entry_chunks=0)
                 if journaled and (submitted := datetime.fromisoformat(tracked["submitted_at"])).astimezone(
                         EASTERN).date() != now.astimezone(EASTERN).date():
                     # A prior-session DAY entry discovered late is overdue.
@@ -626,6 +656,8 @@ class EquityPerformanceStore:
                         trade["strategy"] = (self.data["orders"].get(key, {}).get("entry_strategy")
                                              or self.data["daily_reviews"]["strategy"])
                 self.data["active"][order.symbol] = trade
+            if not prior["quantity"] and "entry_chunks" in trade:
+                trade["entry_chunks"] += 1
             trade["entry_quantity"] += delta
             trade["entry_notional"] = str(Decimal(trade["entry_notional"]) + incremental)
         elif trade is None:

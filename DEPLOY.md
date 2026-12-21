@@ -145,6 +145,15 @@ installed bot.
   for shorts. The next order waits for a newer book, confirmed fills and protection.
   The 100% buying-power budget stays fixed across chunks. The funding buffer, whole shares,
   depth and deadlines can leave cash unused. Watch for `entry_depth_slice`.
+  A fresh bid for a long or ask for a short reaching any existing broker stop or
+  target ends further entries for that position. An observed trade can also trigger
+  this check. A depth midpoint alone cannot. The bot checks again just before each
+  addition, requests cancellation of any outstanding entry remainder and keeps
+  managing the existing shares until the broker confirms the exit. Read
+  `allocation_summary` at settlement for the final share count, number of filled
+  orders, dollars used and percentage of starting buying power. Multiple partial
+  fills of the same order count once. Both replay reports compare the initial order
+  and subsequent orders with the paper journal separately from promotion evidence.
 - **Entries and exits are CORE MARKET orders.** Main and fallback require an affordable
   $1-$20 stock and a valid in-band last, bid and ask. **Neither tier has a hard spread cap**,
   including the final fresh quote check before submission. Reviews cannot restore a cap.
@@ -206,7 +215,7 @@ installed bot.
   entries until it is flat.
 - **Startup checks.** Verify `[daily_reviews_ready] strategy=dual-session-v4`,
   `[fallback_policy] enabled=True inverse=False starts=15m` and
-  `[bracket_exit_ready] dual-bracket-30-10-4-2-v3`. Check `[shadow_ready]`,
+  `[bracket_exit_ready] dual-bracket-30-10-4-2-v4`. Check `[shadow_ready]`,
   `[joint_research_ready]`, the paper account checks and the current invocation.
 - **Four review logs.** `win_rate.log` grades all trades. `top_mover.log` and
   `top3_mover.log` grade main picks against the final eligible Webull lists.
@@ -414,9 +423,9 @@ unmeasured. Bars alone cannot authorize a promotion.
 Startup must include `[joint_research_ready] rules=joint-signal-blends-v2`
 and `[ranking_research_ready]` with both active ranking letters.
 `research/report.json` explains the current blocker; `strategy-lab.json` includes
-logger metrics and joint-search progress. Research rules `joint-selection-execution-v38`
+logger metrics and joint-search progress. Research rules `joint-selection-execution-v39`
 and logger rules `four-loggers-net-fallback-v5` invalidate prior replay results.
-The new replay version covers stricter signal inputs and order reconciliation.
+The replay tracks fallback attribution and every attempted addition, including partial fills.
 During opening and closing priority windows, optional candidate recording
 uses fresh, unambiguous sandbox stream quotes only. Missing observations
 remain gaps. A confirmed closing order rejection can be retried after the

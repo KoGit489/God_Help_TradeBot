@@ -65,6 +65,15 @@ class DecisionTrace:
                 books = [observed_quote(q, when) for q in final_books if q.get("symbol") == chosen["symbol"]]
                 if books != [last[2]]:
                     raise ValueError("paper submission book differs from final observed depth")
+            # Older recordings omit this field. A recorded depth assertion must
+            # correspond to the executable side at submission, not a ranking book.
+            sizing = raw.get("sizing", {})
+            if "displayed" in sizing:
+                displayed = sizing["displayed"]
+                depth = last[2].ask_volume if chosen["side"] == "BUY" else last[2].bid_volume
+                if (type(displayed) is not int or displayed != int(depth) or displayed < chosen["quantity"]
+                        or type(sizing.get("sent")) is not int or sizing["sent"] != chosen["quantity"]):
+                    raise ValueError("sizing differs from submitted order or observed depth")
             self.entry = chosen
 
     def take(self, stage: str, symbol: str, when: datetime):

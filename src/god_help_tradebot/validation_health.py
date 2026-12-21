@@ -159,8 +159,19 @@ def _stamp(value):
     return stamp.astimezone(EASTERN)
 
 
+_TERMINAL = {"filled", "canceled", "rejected"}
+_IDENTITY = ("symbol", "side", "fallback", "quantity")
+_TRANSITIONS = {
+    "intent": {"accepted", "recovered", "rejected", "uncertain", "throttled", "expired"},
+    "uncertain": {"uncertain", "recovered", "rejected"},
+    "accepted": _TERMINAL | {"partial"},
+    "recovered": _TERMINAL | {"partial"},
+    "partial": {"partial", "filled", "canceled"},
+}
+
+
 def _observed(path, days):
-    """Read only a bounded journal tail. Ignore a truncated first session entirely."""
+    """Join every entry order in the bounded tail, retaining only its cumulative fill."""
     entries, keys, gaps = {}, {}, set()
     if path.is_symlink() or not path.is_file():
         return entries, gaps
@@ -181,31 +192,48 @@ def _observed(path, days):
                 truncated = False
             if day not in days:
                 continue
-            key = r["client_order_id"]
-            if not isinstance(key, str) or not key:
+            key, event = r["client_order_id"], r["event"]
+            if (not isinstance(key, str) or not key or type(r["quantity"]) is not int or r["quantity"] < 1
+                    or type(r["fallback"]) is not bool or r["side"] not in ("BUY", "SHORT") or not r["symbol"]):
                 gaps.add(day)
-            if r["event"] == "intent" and day not in entries:
-                keys[key] = day
-                entries[day] = r.copy()
-            elif key in keys and keys[key] == day:
-                current = entries[day]
-                if r["event"] == "expired" and current["event"] == "intent":
-                    # The final book became stale during durable recording, before transmission.
-                    del entries[day], keys[key]
-                    continue
-                if (at < _stamp(current["at"]) or r["quantity"] != current["quantity"]
-                        or r["symbol"] != current["symbol"] or r["side"] != current["side"]
-                        or r["event"] == "intent"):
-                    gaps.add(day)
-                    continue
-                filled = r.get("filled_quantity", 0)
-                if filled:
-                    current.setdefault("first_fill", r["at"])
-                    current.setdefault("partial", filled < current["quantity"])
-                    if filled < current.get("filled_quantity", 0):
-                        gaps.add(day)
-                    current.update(filled_quantity=filled, fill_price=r["fill_price"])
-                current.update(event=r["event"])
+                continue
+            filled = r.get("filled_quantity", 0)
+            if (type(filled) is not int or not 0 <= filled <= r["quantity"]
+                    or (event == "filled") != (filled == r["quantity"])
+                    or (event == "partial" and not filled)
+                    or (filled and event not in {"partial", "canceled", "filled"})):
+                gaps.add(day)
+                continue
+            if event == "intent" and key not in keys:
+                if entries.get(day):
+                    previous = entries[day][-1]
+                    if previous["event"] not in _TERMINAL or at < keys[previous["client_order_id"]][1]:
+                        gaps.add(day)  # An additional entry cannot precede the previous order's receipt.
+                current = {k: r[k] for k in (*_IDENTITY, "at", "event", "client_order_id")}
+                entries.setdefault(day, []).append(current)
+                keys[key] = day, at, current
+                continue
+            if key not in keys:
+                gaps.add(day)  # Unpaired receipt, including a missing follow-up intent.
+                continue
+            origin, last, current = keys[key]
+            if (origin != day or at < last or any(r[k] != current[k] for k in _IDENTITY)
+                    or event not in _TRANSITIONS.get(current["event"], ())
+                    or filled < current.get("filled_quantity", 0)):
+                gaps.update((origin, day))
+                continue
+            if event == "expired":
+                # The final book went stale before transmission.
+                entries[day].remove(current)
+            if filled:
+                price = float(r["fill_price"])
+                if not isfinite(price) or price <= 0:
+                    raise ValueError("invalid journal price")
+                current.setdefault("first_fill", r["at"])
+                current.setdefault("partial", filled < current["quantity"])
+                current.update(filled_quantity=filled, fill_price=price)
+            current.update(event=event)
+            keys[key] = day, at, current
     return entries, gaps
 
 
@@ -234,7 +262,59 @@ def _metrics(p, a):
     return out
 
 
-def execution_fit(path, predictions, days):
+def _same_decision(a, p):
+    return (all(a[k] == p[k] for k in _IDENTITY)
+            and abs((_stamp(a["at"])-_stamp(p["at"])).total_seconds()) <= 30)
+
+
+def _sizes(rows):
+    """Report shares, not a utilization percentage inferred from simulated capital."""
+    if not rows:
+        return None
+    fills = [r.get("filled_quantity", 0) for r in rows]
+    value = fsum(q * float(r["fill_price"]) for q, r in zip(fills, rows) if q)
+    if not isfinite(value):
+        raise ValueError("invalid entry notional")
+    return dict(attempts=len(rows), first_filled_shares=fills[0], later_filled_shares=sum(fills[1:]),
+                filled_shares=sum(fills), filled_notional_usd=round(value, 4),
+                terminal=all(r["event"] in _TERMINAL for r in rows))
+
+
+def _allocation_fit(actual, campaign):
+    """No pairing of a whole sequence based on the first order alone."""
+    predicted = campaign.get("attempts", [])
+    audit = campaign.get("audit", {})
+    paper = _sizes(actual)
+    replay = None if campaign.get("truncated") else _sizes(predicted)
+    if replay:
+        replay.update({k: campaign[k] for k in ("modeled_budget_fraction", "stop_reason", "depth_slices")
+                       if k in campaign})
+    if not paper or not replay or not paper["terminal"] or not replay["terminal"]:
+        reason = "unobserved_or_incomplete"
+    elif len(actual) != len(predicted):
+        reason = "different_attempt_count"
+    elif any(not _same_decision(a, p) for a, p in zip(actual, predicted)):
+        reason = "different_decision_or_size"
+    elif not any(p.get("residual") for p in predicted):
+        reason = "no_followup"
+    elif (not audit.get("entries") or audit["checked"] != audit["matched"] or audit["quantity_differences"]
+          or audit["gaps"] or audit["missing"]
+          or audit["entries"] != sum(p.get("residual", False) and p["event"] != "rejected" for p in predicted)):
+        reason = "unverified_followup"
+    else:
+        reason = "paired"
+        previous = None
+        for a, p in zip(actual, predicted):
+            if p.get("residual") and (not previous or previous["event"] != "filled"
+                                      or any(previous[k] != a[k] for k in ("symbol", "side", "fallback"))):
+                reason = "unverified_followup"
+                break
+            if a["event"] != "rejected":
+                previous = a
+    return dict(paper=paper, replay=replay, comparison=reason)
+
+
+def execution_fit(path, predictions, days, *, allocations=None):
     """Match by date, decision time, tier, instrument, direction and exact first order size."""
     out = dict(promotion_eligible=False, scope="first entry, last 90 recorded sessions, observed paper fills",
                matched=0, groups={}, exclusions=Counter())
@@ -242,14 +322,23 @@ def execution_fit(path, predictions, days):
     try:
         attempts, gaps = _observed(path, set(days))
         samples = defaultdict(lambda: defaultdict(list))
+        if allocations is not None:
+            out["allocations"] = dict(paired=0, exclusions=Counter(), by_day={}, promotion_eligible=False)
         for d in days:
-            p, a = predictions.get(d), attempts.get(d)
-            if (not p or not a or d in gaps or a["event"] not in {"filled", "canceled", "rejected"}
-                    or p["event"] not in {"filled", "canceled", "rejected"}):
+            observed = attempts.get(d, []) if d not in gaps else []
+            if allocations is not None and (d in attempts or d in allocations or d in gaps):
+                fit = _allocation_fit(observed, allocations.get(d, {}))
+                totals = out["allocations"]
+                totals["by_day"][d] = fit
+                if fit["comparison"] == "paired":
+                    totals["paired"] += 1
+                else:
+                    totals["exclusions"][fit["comparison"]] += 1
+            p, a = predictions.get(d), observed[0] if observed else None
+            if not p or not a or a["event"] not in _TERMINAL or p["event"] not in _TERMINAL:
                 out["exclusions"]["unobserved_or_incomplete"] += 1
                 continue
-            if (any(a[k] != p[k] for k in ("symbol", "side", "fallback", "quantity"))
-                    or abs((_stamp(a["at"])-_stamp(p["at"])).total_seconds()) > 30):
+            if not _same_decision(a, p):
                 out["exclusions"]["different_decision_or_size"] += 1
                 continue
             group = ("fallback_" if a["fallback"] else "main_") + ("long" if a["side"] == "BUY" else "short")

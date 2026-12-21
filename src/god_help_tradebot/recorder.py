@@ -177,6 +177,9 @@ class SessionRecorder:
         seed = copy.deepcopy(ledger.data)
         seed.update(account_id="isolated-research", active={}, orders={}, fills={}, allocation=None,
                     submission_uncertain=None, paused=False)
+        for trade in seed.get("trades", ()):
+            trade.pop("allocation_budget_usd", None)
+            trade.pop("allocation_stop_reason", None)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         with self._path_for(when).open("a", encoding="utf-8") as handle:
             handle.write(json.dumps({"time": when.isoformat(),

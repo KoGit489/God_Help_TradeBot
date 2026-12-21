@@ -438,6 +438,10 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
     if config.timed_trailing_mode:
         members = [item["day"] for item in days]
         base = evaluate(pipeline, members, config)
+        from .validation_health import execution_fit
+        recorded["execution_calibration"] = execution_fit(
+            pipeline.live_data.parent / "equity_performance.orders.log", base.get("first_entries", {}), members,
+            allocations=base.get("allocation_by_day", {}))
         recorded["baseline_main_by_side"] = base.get("main_by_side")
         recorded["baseline_objectives"] = base.get("target_objectives")
         recorded["baseline_fallback"] = base.get("logger_evidence", {}).get("metrics", {}).get("fallback")
