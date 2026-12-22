@@ -55,14 +55,14 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
         "generated_at": moment.isoformat(), "status": "waiting_for_data", "days": days,
         "inventory": inventory, "published": {}, "starting_cash": starting_cash,
         "entry_policy": entry_policy(config),
-        "current_rankings": {"main": "ABCDEFGH"[config.main_ranking], "fallback": "ABCDEFGH"[config.fallback_ranking]},
+        "current_rankings": {"main": "ABCDEFGHI"[config.main_ranking], "fallback": "ABCDEFGHI"[config.fallback_ranking]},
         "exit_policy": ("Broker-held brackets per filled chunk use +30%/-10% for main and +4%/-2% for fallback. "
                         "The first leg to execute triggers liquidation of the remaining shares. "
                         "Anything still open receives a closing-minute market exit"),
         "limits": [
             "Execution paths measure sampled bid and ask excursions through the first exit. Hypothetical paths, "
             "paired alternatives and sealed validation blocks cannot change orders, logger results or promotion.",
-            "Automatic ranking changes require separate full-size execution replays of A-H on recorded days. "
+            "Automatic ranking changes require separate full-size execution replays of A-I on recorded days. "
             "Diagnostic bars, one-share results and shortlist hit rates cannot satisfy an execution gate.",
             "fixed policy audit, not a search for another target, stop percentage or closing exit",
             "observed quotes and the production monitor; a market exit can consume only fresh unused book depth "
@@ -103,8 +103,12 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
         log("historical_prices", f"{prices['status']} | historical price observations only, excluded from promotions")
     from .shadow_study import summary as shadow_summary
     parallel = shadow_summary(root)
+    from .learning_audit import summary as learning_summary
+    report["adaptive_learning"] = learning_summary(parallel, inventory)
     if parallel:
         report["parallel_research"] = parallel
+        log("adaptive_learning", f"{report['adaptive_learning']['status']} | "
+                                f"{report['adaptive_learning']['tiers']} | observations only")
         trials = parallel.get("finalist_research", {})
         if trials:
             log("finalist_research", f"{trials['status']} | A-G predeclared comparisons excluded from promotions")

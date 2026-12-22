@@ -208,9 +208,9 @@ def test_cache_retains_a_full_shadow_and_lab_pass_but_drops_older_windows(tmp_pa
 def test_search_is_bounded_and_single_change_only(tmp_path):
     old = research_parameters(BASE)
     options = list(policy.variants(tmp_path, old, "2026-01-01"))
-    assert len(options) == 14
+    assert len(options) == 16
     for tier, arm, params in options:
-        if arm in "DFGH":
+        if arm in "DFGHI":
             assert params is None
         else:
             assert compatible_parameters(BASE, params) and policy.change(old, params) == tier

@@ -17,7 +17,7 @@ from .backtest import ExecutionStress, _snapshot_from, load_timeline, merge_obse
 from .config import LAB_BOUNDS, LAB_PARAMETERS, STRATEGY_EPOCH, BotConfig, regular_session_strategy
 from .execution_evidence import ENTRY_CHAIN_SECONDS, entry_book_symbols, entry_report_known, observed_borrow, observed_quote
 from .logger_evidence import LOGGER_RULES, MAIN_SIDES, MODELED_FEE_PER_SHARE, main_by_side, net_pnl
-from . import ranking_policy
+from . import ranking_policy, ranking_evidence
 from .risk import MAX_SHARE_REDUCTIONS, OPENING_CHUNK_LIMIT
 from .worker_health import WorkerWatchdog
 from .schedule import EASTERN, ENTRY_WINDOW_DESCRIPTION, entry_window_open, order_window_open
@@ -36,7 +36,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "joint-selection-execution-v41"
+EXECUTION_RULES = "joint-selection-execution-v42"
 MIN_MAIN_TRADES = 5  # one complete main logger batch per evaluation period
 MIN_SIDE_PERIODS = 2  # across the three walk-forward periods, holdout and prospective shadow
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
@@ -55,7 +55,7 @@ STRESS_SCENARIOS = (
     ExecutionStress(share_limit=99_999, capital_multiplier=10),
     ExecutionStress(entry_spread_multiplier=3, entry_partial_fraction=0.25, slippage_bps=10),
 )
-POLICY = {"version": 12, "ranking": ranking_policy.POLICY, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
+POLICY = {"version": 13, "ranking": ranking_policy.POLICY, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
           "minimum_trades": MINIMUMS, "requires_positive_net_pnl": True, "no_worse_drawdown": True,
           "execution_only": False, "requires_flat_promotion": True,
           "signal_bounds": {key: list(value) for key, value in SIGNAL_BOUNDS.items()},
@@ -652,8 +652,9 @@ class ResearchPipeline:
         if not set(days) <= {item["day"] for item in members}:
             raise ValueError("recorded window lost a required day")
         stamps = [(item["day"], item["hash"], item["compact_version"], item["fingerprint"]) for item in members]
+        from .market_context import load_sectors
         key = self.cache.key(stamps, asdict(config), fixed_fingerprint(config), asdict(stress) if stress else None,
-                             starting_cash, "continuous-with-attempts-v1")
+                             starting_cash, "continuous-with-attempts-v2", load_sectors(self.live_data))
         cached = self.cache.get(key)
         if cached is not None:
             self.work["cache_hits"] = self.work.get("cache_hits", 0) + 1
@@ -1338,6 +1339,7 @@ class ExecutionController:
             if getattr(loop, "_opening_pick", None) is not None:
                 return  # Do not change rankers between a prepared choice and its opening checks.
             if (not loop._base_config.paper_mode or getattr(loop.broker, "live_mode", False)
+                    or not ranking_evidence.authorized(self.root, promotion)
                     or not ranking_policy.bound(self.root, promotion["previous"], values, before)):
                 summary.events.append(LoopEvent("research_promotion_blocked", "account",
                                                 "paper-only ranking or sealed model evidence unavailable"))
@@ -1459,6 +1461,7 @@ def main() -> None:
                     "baseline_rolling_reviews": compact(rolling) if rolling else None,
                     "finalist_research": parallel.get("finalist_research", {}).get("status"),
                     "ranking_inputs": parallel.get("ranking_inputs", {}).get("status"),
+                    "adaptive_learning": recorded.get("adaptive_learning"),
                     "signal_learning": {tier: report.get("status") for tier, report in
                                         parallel.get("signal_learning", {}).items() if isinstance(report, dict)},
                     "ranking_tier": report.get("ranking_tier"),

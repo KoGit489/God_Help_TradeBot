@@ -12,9 +12,9 @@ from math import comb, fsum, isfinite
 
 from .logger_evidence import valid_evidence
 
-# Charge the whole grid and up to seven alternatives plus a new H vintage
+# Charge the whole grid and up to eight alternatives plus a new H or I vintage
 # per tier, even if there is too little evidence to test some of them.
-FAMILY = 27 + 2 * 8
+FAMILY = 27 + 2 * 9
 SHADOW_PAIRS = 10
 MIN_NAMES = 5
 PREVIOUS_PERIODS = 4  # three walk-forward folds plus one untouched holdout
@@ -106,10 +106,49 @@ def training_improved(tier, baseline, candidate):
         return False
 
 
-def assess(tier, parts):
-    """Recompute uplift on the one selected ranking from disjoint non-training dates."""
-    report = dict(tier=tier, passed=False, family=FAMILY, required_shadow_pairs=SHADOW_PAIRS)
+def threshold(attempt):
+    """A summable budget across ranking selections, including failed ones."""
+    if type(attempt) is not int or not 1 <= attempt <= 1_000_000:
+        raise ValueError("invalid selection count")
+    return .045 if attempt == 1 else .005 / (attempt * (attempt - 1))
+
+
+def reserve(root, version):
+    """Spend once before seeing the holdout. Restarts cannot buy another look."""
+    from .locked_validation import _load, _seal
+    folder = root / "ranking-trials"
+    for attempt in range(1, 1_000_001):
+        path = folder / f"{attempt:07d}.json"
+        if not path.exists() and any(folder.glob("*.json")) and any(
+                p.name > path.name for p in folder.glob("*.json")):
+            raise ValueError("missing trial receipt")
+        receipt = _load(path) if path.exists() else _seal(path, dict(attempt=attempt, version=version))
+        if receipt["attempt"] != attempt:
+            raise ValueError("misplaced trial")
+        if receipt["version"] == version:
+            return attempt
+    raise ValueError("exhausted ranking trials")
+
+
+def authorized(root, promotion):
+    from .locked_validation import _load
     try:
+        evidence = promotion["evidence"].get("ranking_evidence")
+        if evidence is None:
+            return True
+        attempt = evidence["attempt"]
+        return (evidence["threshold"] == threshold(attempt)
+                and _load(root / "ranking-trials" / f"{attempt:07d}.json")
+                == dict(attempt=attempt, version=promotion["version"]))
+    except (*ERRORS, OSError):
+        return False
+
+
+def assess(tier, parts, *, attempt=1):
+    """Recompute uplift on the one selected ranking from disjoint non-training dates."""
+    report = dict(tier=tier, passed=False, family=FAMILY, required_shadow_pairs=SHADOW_PAIRS, attempt=attempt)
+    try:
+        report["threshold"] = threshold(attempt)
         if len(parts) != PREVIOUS_PERIODS + 1:
             raise ValueError("wrong period count")
         periods, names, last = [], Counter(), ""
@@ -138,7 +177,7 @@ def assess(tier, parts):
         report.update(periods=periods, gained=wins, lost=losses, winning_names=len(names),
                       diverse=diverse, positive_without_best_day=robust, improved_prior_periods=prior,
                       adjusted_tail=adjusted)
-        report["passed"] = (prior >= 2 and diverse and robust and adjusted <= .05
+        report["passed"] = (prior >= 2 and diverse and robust and adjusted <= report["threshold"]
                             and sum(p["extra_stops"] for p in periods) <= 0
                             and all(p["gained"] >= p["lost"] for p in periods)
                             and periods[-1]["paired"] >= SHADOW_PAIRS and periods[-1]["improved"])

@@ -40,7 +40,7 @@ def test_exact_sign_evidence_counts_changed_picks_at_most_once_per_date(tier):
     trials = _parts(tier)
     result = gate.assess(tier, trials)
     assert result["passed"] and result["winning_names"] == result["gained"] == 10
-    assert result["lost"] == 0 and result["adjusted_tail"] == pytest.approx(43 / 1024)
+    assert result["lost"] == 0 and result["adjusted_tail"] == pytest.approx(45 / 1024)
     assert result["improved_prior_periods"] == 4
     assert all(p["paired"] == p["changed"] == 10 for p in result["periods"])
     assert gate.training_improved(tier, trials[0]["baseline"], trials[0]["candidate"])
@@ -56,7 +56,7 @@ def test_exact_sign_evidence_counts_changed_picks_at_most_once_per_date(tier):
         row.update(realized_target=False, closing_minute_fill=False, entry_dollars=1000.)
     trials[0]["candidate"] = _result(rows)
     too_few = gate.assess(tier, trials)
-    assert not too_few["passed"] and too_few["adjusted_tail"] == pytest.approx(43 / 512)
+    assert not too_few["passed"] and too_few["adjusted_tail"] == pytest.approx(45 / 512)
 
 
 @pytest.mark.parametrize("tier", ["main", "fallback"])

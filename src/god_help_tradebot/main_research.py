@@ -21,7 +21,7 @@ from .config import BotConfig, regular_session_strategy
 from .historical_inputs import valid_symbol
 from .historical_study import _intact, _stamp, collection
 from .history_backfill import roster_hash
-from . import main_diagnostics, opening_comparison, opening_discovery, fallback_history
+from . import adaptive_history, main_diagnostics, opening_comparison, opening_discovery, fallback_history
 from .main_features import (FAMILIES, FIELDS, SETUPS, SPECIALISTS, WINDOWS, alternate_setups, bearish_evidence,
                             bearish_strength, context, features, finalist_inputs, interval_volumes, matched_volume,
                             movement_potential, nominees)
@@ -121,6 +121,7 @@ def _stock(archive, symbol, first_seen, config, markets):
     prior = deque(maxlen=MAX_HISTORY)
     volumes = deque(maxlen=MAX_HISTORY)
     fallback = fallback_history.StockHistory()
+    adaptive = []
     i = 0
     while i < len(times):
         local = datetime.fromtimestamp(times[i], EASTERN)
@@ -190,6 +191,11 @@ def _stock(archive, symbol, first_seen, config, markets):
                     if entries or alternatives or short_strength is not None:
                         inputs = finalist_inputs(pre, cutoff, readings, config)
 
+        projected = None
+        if known and gate:
+            projected = adaptive_history.opening(
+                symbol, gate, cutoff, pre, readings, markets[cutoff],
+                len([v for v, _ in prior_volume if v is not None]))
         # Current-day OHLC cannot influence eligibility, ranking or feature availability above.
         path = _prints(times, values, bell, end)
         fallback.add(archive, symbol, path, bell, end, known, close,
@@ -223,6 +229,8 @@ def _stock(archive, symbol, first_seen, config, markets):
                             excluded = (reason if known else "unknown_sighting" if not first_seen else
                                         "same_day_sighting" if day.isoformat() == first_seen else "future_sighting")
                             early_exclusions.append((day.isoformat(), side, excluded))
+        if projected is not None:
+            adaptive.append(dict(projected, outcome=outcomes[gate]))
         if readings:
             observations.append(Observation(day.isoformat(), symbol, known,
                                             decision.model if decision else None, decision.score if decision else 0.,
@@ -231,7 +239,8 @@ def _stock(archive, symbol, first_seen, config, markets):
                                              short_strength, inputs, cutoff.isoformat(), last_mark))
     return dict(coverage=coverage, available=available, attribution=missing, moments=stats, rows=observations,
                 contrasts=contrasts, matched=matched, early_exclusions=early_exclusions,
-                fallback_days=fallback.days, fallback_records=fallback.records)
+                fallback_days=fallback.days, fallback_records=fallback.records,
+                adaptive_scans=adaptive + fallback.adaptive)
 
 
 def _results(rows, side):
@@ -376,11 +385,12 @@ def _build(webull: Path, seconds: float) -> dict:
     override = Path("exchange_calendar.json")
     calendar = sha256(override.read_bytes() if override.exists() else b"").hexdigest()
     benchmark_stamps = [_stamp(roots, s, None) for s in BENCHMARKS]
-    rules = (f"{RULES}|{config.min_symbol_price}|{config.max_symbol_price}|{config.min_average_volume}|"
+    rules = (f"{RULES}|{adaptive_history.RULES}|{config.min_symbol_price}|{config.max_symbol_price}|{config.min_average_volume}|"
              f"{REACH_MIN_PREMARKET_RANGE}|{REACH_MIN_PRIOR_RANGE}|{config.target_pct}|{config.stop_pct}|"
              f"{fallback_history.RULES}|{fallback_history.FEATURE_RULES}|{calendar}|{benchmark_stamps}|")
     signatures, markets, stats, rows, early_exclusions = {}, {}, {}, [], []
     fallback_days, fallback_records = set(), []
+    adaptive = adaptive_history.Rosters()
     available, coverage, attribution = Counter(), Counter(), Counter()
     contrasts, matched = Counter(), Counter()
     for name in symbols:
@@ -395,16 +405,19 @@ def _build(webull: Path, seconds: float) -> dict:
             item = {}
         if (not isinstance(item, dict) or item.get("signature") != rules + signature
                 or not all(isinstance(item.get(k), list) for k in
-                           ("rows", "fallback_days", "fallback_records", "early_exclusions"))
+                           ("rows", "fallback_days", "fallback_records", "early_exclusions", "adaptive_scans"))
+                or item.get("adaptive_checksum") != adaptive_history.digest(item["adaptive_scans"])
                 or not all(isinstance(item.get(k), dict) for k in (
                     "coverage", "available", "attribution", "moments", "contrasts", "matched"))):
             item = _stock(archive, name, seen.get(name), config, markets)
             if _stamp(roots, name, seen.get(name)) != signature:
                 return report
             item["signature"] = rules + signature
+            item["adaptive_checksum"] = adaptive_history.digest(item["adaptive_scans"])
             write_json(path, item, compact=True)
             report["recomputed"] += 1
         signatures[name] = signature
+        adaptive.add(item["adaptive_scans"])
         rows.extend(Observation(*r) for r in item["rows"])
         early_exclusions.extend(item["early_exclusions"])
         fallback_days.update(item["fallback_days"])
@@ -422,7 +435,8 @@ def _build(webull: Path, seconds: float) -> dict:
         return report
     known_days = {r.day for r in rows if r.after_sighting}
     discovery, finalists = opening_discovery.compare(rows, early_exclusions, MIN_TRAIN_DAYS)
-    report.update(status="measured", coverage=dict(coverage), feature_count=len(FIELDS), horizons_minutes=list(WINDOWS),
+    report.update(status="measured", _adaptive_scans=adaptive.records(),
+                  coverage=dict(coverage), feature_count=len(FIELDS), horizons_minutes=list(WINDOWS),
                   opening_discovery=discovery, main_finalists=finalists,
                   availability={k: available[k] for k in FIELDS}, target_attribution=dict(attribution),
                   matched_volume={**dict(matched), "method": "Longest fully printed 15/30/60/120 minute window "

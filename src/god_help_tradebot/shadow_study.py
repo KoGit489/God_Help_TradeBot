@@ -227,6 +227,14 @@ def refresh(root: Path, data: Path, now: datetime, *, seconds: float = 90):
         root, data, now, recorded, campaigns,
         bad.union(invalid, fallback.get("impaired_days", []), payload["paper_paths"].get("invalid", [])),
         pending, payload["finalist_research"], min(deadline, monotonic() + 10))
+    from . import learning_audit
+    try:
+        payload["adaptive_learning"] = learning_audit.refresh(root, data, payload, now, campaigns, deadline)
+    except Exception as error:
+        payload["adaptive_learning"] = dict(status="invalid", promotion_eligible=False,
+                                            error=type(error).__name__, tiers={})
+    finally:
+        payload["main_research"].pop("_adaptive_scans", None)
     fallback["historical"] = ({k: v for k, v in history.items() if k != "forward_rows"} or
                               dict(status="waiting_for_history", promotion_eligible=False))
     # Preserve full inputs in the audit journal, keep both public reports compact.

@@ -304,14 +304,17 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
         recorded.update(summary["replay_window"])
         recorded["entry_policy"] = entry_policy(config)
         recorded["ranking_policy"] = ranking_policy.POLICY
+        from .shadow_study import summary as shadow_summary
+        from .learning_audit import summary as learning_summary
+        recorded["adaptive_learning"] = learning_summary(shadow_summary(pipeline.root), recorded)
         active = _live_config(pipeline.root)
         if active is None or fixed_fingerprint(active) != fixed_fingerprint(config):
             active = config
-        recorded["current_rankings"] = {t: "ABCDEFGH"[getattr(active, t + "_ranking")] for t in ranking_policy.TIERS}
+        recorded["current_rankings"] = {t: "ABCDEFGHI"[getattr(active, t + "_ranking")] for t in ranking_policy.TIERS}
         recorded["notes"] = [
             "Execution paths separate sampled movement from actual fills. Opening competitors, paper path "
             "diagnostics and prospective blocks in parallel_research are excluded from promotion evidence.",
-            "Rankings A-H compete for promotion in separate full-size recorded execution trials. Sealed prior "
+            "Rankings A-I compete for promotion in separate full-size recorded execution trials. Sealed prior "
             "periods may train estimates. Diagnostic results cannot replace execution, borrow, drawdown, "
             "daily participation or paired prospective evidence.",
             "eligible days have a fresh in-band book matching a candidate in the main or fallback window. "
@@ -446,6 +449,7 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
         recorded["baseline_objectives"] = base.get("target_objectives")
         recorded["baseline_rolling_reviews"] = base.get("rolling_reviews")
         recorded["baseline_entry_signals"] = base.get("entry_signals", [])
+        recorded["baseline_learning_review"] = base.get("learning_review", {})
         recorded["baseline_fallback"] = base.get("logger_evidence", {}).get("metrics", {}).get("fallback")
         problems = [key for key in ("errors", "missing_signals", "open_exposure", "entry_quote_gaps", "exit_quote_gaps",
                                     "truncated_exit_replay", "borrow_gaps", "review_seed_gaps") if base.get(key)]
@@ -471,6 +475,9 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
                                      _rate(have, len(members)), "checks baseline coverage before searching"))
         plan = plan_window(verified, quotas, folds=FOLDS, after=prior, max_training_days=gates["max_training_days"],
                            main_days=main_days, min_main=MIN_MAIN_TRADES)
+        if config.paper_mode:
+            from .learning_audit import training_window
+            plan = training_window(plan, verified, main_days, MIN_MAIN_TRADES, recorded.get("adaptive_learning", {}))
         if plan["ok"]:
             boundaries = [plan["training"][-1], *(fold[-1] for fold in plan["folds"]), plan["holdout"][-1]]
             if any(day not in base["flat_days"] for day in boundaries):
@@ -588,6 +595,8 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
     state["candidate"] = {"parameters": parameters, "selected_at": now.isoformat(), "dataset_fingerprint": fingerprint,
                           "version": _candidate_version(parameters, fingerprint, fixed_fingerprint(config)), "training": training_result}
     state["ranking_tier"] = ranking_policy.change(baseline_knobs, parameters)
+    if state["ranking_tier"]:
+        state["ranking_attempt"] = ranking_evidence.reserve(pipeline.root, state["candidate"]["version"])
     state["tested_through"] = window["last_day"]  # the holdout is burned from selection on
     pipeline.save(state, "validating_walk_forward", reason="candidate selected on the training days; validating", progress=None)
     return advance(pipeline, state, config, now, recorded)
@@ -911,7 +920,7 @@ def _shadow_stage(pipeline: Any, state: dict[str, Any], config: BotConfig, candi
                 "out-of-sample fallback trades missed four net wins per five, positive expectancy or baseline performance")
         return state
     if tier:
-        proof = state["ranking_evidence"] = ranking_evidence.assess(tier, parts)
+        proof = state["ranking_evidence"] = ranking_evidence.assess(tier, parts, attempt=state.get("ranking_attempt"))
         if not proof["passed"]:
             _reject(pipeline, state, "rejected_shadow", f"{tier} failed the paired ranking improvement checks")
             return state
@@ -960,6 +969,7 @@ def _promote(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datet
     if state.get("ranking_tier"):
         promotion["evidence"]["ranking_evidence"] = state["ranking_evidence"]
         if (not valid_recorded_promotion(promotion)
+                or not ranking_evidence.authorized(pipeline.root, promotion)
                 or not ranking_policy.bound(pipeline.root, promotion["previous"], selected["parameters"],
                                             min(window["training_days"]), offline=True)):
             _reject(pipeline, state, "rejected_shadow", "ranking replay, model journal or paired evidence changed")

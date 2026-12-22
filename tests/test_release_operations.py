@@ -34,6 +34,19 @@ def test_restoration_verifies_state_offline_and_excludes_private_and_unrelated_d
         assert "research/continuity/plan.json" in z.namelist()
 
 
+def test_preserve_learning_and_ranking_receipts(tmp_path):
+    save(tmp_path/"equity_performance.json", dict(fills={}, active={}, orders={}, trades=[]))
+    for folder in ("adaptive","adaptive-history","fits","ranking-trials"):
+        save(tmp_path/"research"/folder/"123"/"001.json", {"approved": False})
+    save(tmp_path/"research"/"other"/"config.json", {})
+    path = tmp_path/"test.zip"
+    backup["export"](tmp_path, path)
+    assert backup["restore_test"](path) == dict(files=5,closed_trades=0)
+    with ZipFile(path) as archive:
+        assert "research/other/config.json" not in archive.namelist()
+        assert "research/ranking-trials/123/001.json" in archive.namelist()
+
+
 @pytest.mark.parametrize("flag", ["active","orders","paused","allocation","submission_uncertain"])
 def test_no_consistent_backup_claim_for_unreconciled_ledger(tmp_path,flag):
     data = dict(active={},orders={},trades=[],fills={})

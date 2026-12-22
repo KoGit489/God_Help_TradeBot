@@ -133,8 +133,8 @@ class BotConfig:
 
     def __post_init__(self) -> None:
         for arm, model in ((self.main_ranking, self.main_rank_model), (self.fallback_ranking, self.fallback_rank_model)):
-            if (type(arm) is not int or arm not in range(8) or type(model) is not str
-                    or model and arm not in (3, 5, 6, 7) or arm and self.paper_mode is not True):
+            if (type(arm) is not int or arm not in range(9) or type(model) is not str
+                    or model and arm not in (3, 5, 6, 7, 8) or arm and self.paper_mode is not True):
                 raise ValueError("invalid paper ranking")
         if any(type(value) is not int or not 0 <= value <= 2
                for value in (self.selection_profile, self.confirmation_profile)):

@@ -96,6 +96,9 @@ for file in baseline.json active-baseline.json policy.json report.json state.jso
 done
 if [[ -d research/reports && ! -L research/reports ]]; then cp -a research/reports "$release/research/"; fi
 if [[ -d research/continuity && ! -L research/continuity ]]; then cp -a research/continuity "$release/research/"; fi
+for folder in shadow rankings fits adaptive adaptive-history ranking-trials; do
+  if [[ -d research/$folder && ! -L research/$folder ]]; then cp -a "research/$folder" "$release/research/"; fi
+done
 if [[ -d maintenance && ! -L maintenance ]]; then cp -a maintenance "$release/"; fi
 if [[ $archive_logs == 1 ]]; then
   mkdir "$release/logs"

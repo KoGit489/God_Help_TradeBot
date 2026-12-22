@@ -16,6 +16,8 @@ SMOKE = ["tests/test_execution_guard.py", "tests/test_maintenance_tracking.py", 
          "tests/test_order_audit.py", "tests/test_exit_audit.py", "tests/test_ops_audit.py",
          "tests/test_calendar_audit.py", "tests/test_session_integration.py", "tests/test_supervisor.py",
          "tests/test_signal_features.py", "tests/test_signal_model.py", "tests/test_signal_fit.py",
+         "tests/test_adaptive_model.py", "tests/test_adaptive_history.py", "tests/test_adaptive_coverage.py",
+         "tests/test_adaptive_learning.py",
          "tests/test_rolling_reviews.py"]
 
 

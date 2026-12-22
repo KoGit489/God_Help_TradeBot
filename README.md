@@ -207,7 +207,7 @@ The sandbox strategy (`dual-session-v4`) seeks one paper trade every trading day
   then net profit. Stops and losing closes earn zero credit toward the closing
   measures. A profitable close cannot turn a miss into a target hit.
 - **Automatic paper ranking promotions.** Both main and fallback can move
-  between rankings A through H. Each challenger competes on one tier while
+  between rankings A through I. Each challenger competes on one tier while
   the other tier and execution settings stay fixed. A can win its position
   back. The worker selects one training winner, then requires full-size
   recorded execution, three later evaluation periods, an untouched holdout,
@@ -253,7 +253,16 @@ The sandbox strategy (`dual-session-v4`) seeks one paper trade every trading day
   Neither execution traces nor the outcomes on which the model was fitted
   can stand in for independent validation. A replacement H model must extend
   the sealed history and earn another full promotion. The paired comparison
-  charges for all 43 possible trials, even when some cannot run.
+  charges for all 45 possible trials, even when some cannot run.
+- **Daily directional challenger (I).** See [the research and audit guide](ADAPTIVE_RESEARCH.md).
+  Both strategies keep the same entries, position budget and bracket exits.
+  A separate paper challenger can begin execution testing with 20 measured
+  dates per direction in exceptional cases. It still needs two-sided evidence,
+  diverse names, informative contrasts, consistent later forecasts and the
+  complete execution promotion process. No history import, partial path,
+  auxiliary name, repeated replay, or single loss buys a validation day.
+  Check `adaptive_learning` in the shadow, execution and strategy lab reports.
+  The 20-date minimum gives no guarantee about qualification or profitability.
 - **Joint signal research.** The separate, credential-free worker tests a predeclared
   3 x 3 x 3 grid: three ranking blends, three confirmation blends and
   `exit_chase_polls` (1, 2 or 4). The default blends retain the live strategy;

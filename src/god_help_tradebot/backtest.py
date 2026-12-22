@@ -76,6 +76,7 @@ class BacktestResult:
     allocation_by_day: dict[str, dict] = field(default_factory=dict)
     rolling_reviews: dict = field(default_factory=dict)
     entry_signals: list[dict] = field(default_factory=list)
+    learning_review: dict = field(default_factory=dict)
 
     @property
     def win_rate(self) -> float:
@@ -292,6 +293,7 @@ def run_backtest(
             result.allocation_by_day = metrics["allocation_by_day"]
             result.rolling_reviews = metrics.get("rolling_reviews", {})
             result.entry_signals = metrics.get("entry_signals", [])
+            result.learning_review = metrics.get("learning_review", {})
             return _tally(json.loads((Path(directory) / "execution.json").read_text(encoding="utf-8"))["trades"], result)
         broker = _ReplayBroker(starting_cash)
         broker.now = datetime.fromisoformat(str(timeline[0]["time"]))
@@ -1134,6 +1136,9 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                             performance_store=ledger, confirmation=lambda symbol: confirmation(symbol),
                             min_confirmation_score=min_confirmation)
     loop.observed_confirmation = confirmation
+    if logger_data is not None:
+        from .market_context import load_sectors
+        loop._sectors = load_sectors(logger_data)
     broker.reduced_entry = loop.entry_reduced
     loop.recorded_decisions = config.timed_trailing_mode and (archive is not None or "selection_checks" in first[1])
     loop.observed_borrow_required = archive is not None or loop.recorded_decisions
@@ -1484,6 +1489,8 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                  exit_trigger=trade.get("exit_trigger"), net_positive=grade["net_pnl"] > 0)
             for trade, grade in zip(completed, graded_rows, strict=True)
             if trade.get("entry_signals")]
+        from .learning_audit import execution_review
+        feedback["learning_review"] = execution_review(feedback["entry_signals"])
     broker.finish_entry_samples()
     for trade in attempts:
         if trade.get("allocation_budget_usd"):

@@ -67,6 +67,7 @@ class StockHistory:
     def __init__(self):
         self.history = deque(maxlen=MAX_HISTORY)
         self.records = []
+        self.adaptive = []
         self.days = []
 
     def add(self, archive, symbol, path, bell, end, known, close, prior_range, markets, config):
@@ -120,9 +121,14 @@ class StockHistory:
             if not picks:
                 continue
             pick = picks[0]
+            from .signal_features import fallback as adaptive_features
+            projected = adaptive_features(pick, when)
             inputs = features(pick.side, pick.evidence, when, get_trading_session(bell.date()),
                               price=price, low=low, high=high, volume=volume, prefix=prefix)
             outcome, mark = _label(path, when, end, pick.side, config)
+            self.adaptive.append(dict(day=day, symbol=symbol, side=pick.side, tier="fallback",
+                                      time=when.isoformat(), score=pick.score, strategy=pick.strategy,
+                                      outcome=outcome, **projected))
             self.records.append(dict(day=day, symbol=symbol, side=pick.side, strategy=pick.strategy,
                                      minutes=minutes, score=pick.score, volume=volume, finalist=inputs,
                                      outcome="stop" if outcome == "ambiguous_stop" else outcome,

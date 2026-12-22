@@ -495,7 +495,7 @@ def run_bot(
                                                   broker.session.data_client)
             if (config.timed_trailing_mode and loop.recorder is not None
                     and getattr(getattr(broker, "config", None), "sandbox_mode", False)):
-                from .shadow_capture import ShadowCapture
+                from .adaptive_capture import ShadowCapture
                 from .shadow_worker import ShadowWorker
                 shadow = loop.recorder.shadow = ShadowCapture(data_dir, broker.config)
                 shadow_worker = ShadowWorker(root, Path(data_dir).resolve())
@@ -507,9 +507,9 @@ def run_bot(
                     "27 signal/execution combinations; all four logger targets=4/5; positive fallback net expectancy; "
                     "observed inputs, holdout, stress and prospective shadow required; review history retained",
                     SELECTION_POLICY_RULES, loop.config.selection_profile, loop.config.confirmation_profile)
-        logger.info("[ranking_research_ready] main=%s fallback=%s | A-H paper rankings, one tier at a time, "
+        logger.info("[ranking_research_ready] main=%s fallback=%s | A-I paper rankings, one tier at a time, "
                     "recorded execution and independent forward comparison required",
-                    "ABCDEFGH"[loop.config.main_ranking], "ABCDEFGH"[loop.config.fallback_ranking])
+                    "ABCDEFGHI"[loop.config.main_ranking], "ABCDEFGHI"[loop.config.fallback_ranking])
 
     if config.account_price_priority or config.full_account_allocation:
         buying_power = loop._account_value()

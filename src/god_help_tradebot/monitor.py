@@ -208,6 +208,10 @@ class MonitorLoop:
         self.error_backoff_seconds = error_backoff_seconds
         self.allow_shorts = self.config.allow_shorts if allow_shorts is None else allow_shorts
         self.recorder = recorder
+        from .market_context import Tracker, load_sectors
+        self._market_history = Tracker()
+        self._market_context = {}
+        self._sectors = load_sectors(recorder.data_dir) if getattr(recorder, "data_dir", None) else {}
         from .excursions import CampaignPaths
         self.campaign_paths = CampaignPaths() if self.config.timed_trailing_mode else None
         self._contenders = {}
@@ -2852,6 +2856,13 @@ class MonitorLoop:
                     summary.events.append(LoopEvent("reach_evidence_wait", snapshot.symbol, str(error)))
                     checked.append(without_reach(snapshot))
             snapshots = checked
+            if self.config.timed_trailing_mode:
+                try:
+                    self._market_context = self._market_history.observe(
+                        snapshots, self._snapshot_time(), sectors=self._sectors)
+                except Exception as error:
+                    self._market_context = {}
+                    logging.getLogger("god_help_tradebot").warning("[market_context_gap] %s", type(error).__name__)
             self._record(snapshots)
 
             fallback_offset = self._fallback_quote_offset
@@ -2954,8 +2965,10 @@ class MonitorLoop:
                 try:
                     when = self._now()
                     observed, roster = prepared or (when, snapshots)
-                    shadow.observe(when, observed, self._ranked_profiles(roster) if prepared else ranked,
-                                   roster, self.config)
+                    nominations = self._ranked_profiles(roster) if prepared else ranked
+                    shadow.observe(when, observed, nominations, roster, self.config)
+                    if hasattr(shadow, "expand"):
+                        shadow.expand(when, observed, "main", nominations, self._market_context)
                 except Exception as error:
                     logging.getLogger("god_help_tradebot").warning(
                         "[shadow_gap] roster unavailable (%s)", type(error).__name__)
@@ -3023,9 +3036,9 @@ class MonitorLoop:
         self._entry_signals = None
         if self.config.timed_trailing_mode:
             try:
-                from .ranking_runtime import describe
+                from .adaptive_runtime import describe
                 self._entry_signals = describe(self.config, tier, pick, side, observed or self._snapshot_time(),
-                                               preferred=preferred)
+                                               preferred=preferred, context=self._market_context)
             except Exception as error:
                 # Missing diagnostics cannot veto an approved entry or affect exits.
                 logging.getLogger("god_help_tradebot").warning("[entry_signals_gap] %s", type(error).__name__)
@@ -3046,7 +3059,7 @@ class MonitorLoop:
             self.ranking_decisions.append(row)
             del self.ranking_decisions[:-512]
         summary.events.append(LoopEvent("finalist_ranking", winner,
-                                        f"{tier} arm={'ABCDEFGH'[arm]} original_leader={incumbent}"))
+                                        f"{tier} arm={'ABCDEFGHI'[arm]} original_leader={incumbent}"))
 
     def _comparison_roster(self, ranked, tier):
         """Keep the first three distinct names per side in pre-check order. No extra broker requests."""
@@ -3191,9 +3204,12 @@ class MonitorLoop:
             shadow = getattr(self.recorder, "shadow", None)
             if shadow is not None and hasattr(shadow, "fallback"):
                 try:
-                    shadow.fallback(self._now(), observed, self._fallback_engine.shadow)
+                    receipt = self._now()
+                    shadow.fallback(receipt, observed, self._fallback_engine.shadow)
                     if hasattr(shadow, "seed"):
                         shadow.seed(observed, snapshots)
+                    if hasattr(shadow, "expand"):
+                        shadow.expand(receipt, observed, "fallback", picks, self._market_context)
                 except Exception as error:
                     logging.getLogger("god_help_tradebot").warning("[shadow_gap] fallback: %s", type(error).__name__)
             if not opening_entry(self._now()):
@@ -3219,9 +3235,9 @@ class MonitorLoop:
 
         work = sorted((key for key in ranked if not carried.get(key)), key=priority)
         if self.config.timed_trailing_mode and self.config.main_ranking:
-            from .ranking_runtime import main_choice
+            from .adaptive_runtime import main_choice
             observed = self._snapshot_time()
-            preferred = main_choice(work, ranked, priority, self.config, observed)
+            preferred = main_choice(work, ranked, priority, self.config, observed, self._market_context)
             if preferred is not None:
                 self._record_ranking(observed, "main", self.config.main_ranking, preferred[0], work[0][0], summary)
                 # Move just this setup. Its confirmation can still fail, in
@@ -3379,9 +3395,9 @@ class MonitorLoop:
         score, winner = max(viable, key=lambda row: (row[1].strategy != "participation", row[0]))
         preferred = None
         if self.config.fallback_ranking:
-            from .ranking_runtime import fallback_choice
+            from .adaptive_runtime import fallback_choice
             observed = observed or self._snapshot_time()
-            preferred = fallback_choice(viable, self.config, observed)
+            preferred = fallback_choice(viable, self.config, observed, self._market_context)
             if preferred is not None:
                 self._record_ranking(observed, "fallback", self.config.fallback_ranking,
                                      preferred[1].symbol, winner.symbol, summary)

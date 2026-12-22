@@ -20,7 +20,8 @@ CORE = ("equity_performance.json", "bot_state.json", "equity_performance.orders.
         "exchange_calendar.json", "study_state.json", "research/state.json", "research/policy.json",
         "research/active-baseline.json", "research/promotion.json", "research/rollback.json",
         "maintenance/state.json", "maintenance/maintenance_lab/state.json")
-TREES = ("research/continuity", "research/shadow", "research/rankings")
+TREES = ("research/continuity", "research/shadow", "research/rankings", "research/fits",
+         "research/adaptive", "research/adaptive-history", "research/ranking-trials")
 LIMIT = 256 * 1024**2
 
 
