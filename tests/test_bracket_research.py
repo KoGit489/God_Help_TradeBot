@@ -232,6 +232,58 @@ def test_unverified_or_conflicting_paper_evidence_is_excluded(tmp_path, damage):
     assert result["recent"][0]["reason"] == ("recorder_gap" if damage == "gap" else "unverified_receipts")
 
 
+@pytest.mark.parametrize("tier,side", [("main", "long"), ("main", "short"),
+                                       ("fallback", "long"), ("fallback", "short")])
+@pytest.mark.parametrize("kind", ["harmless", "stop", "target", "conflict", "reversed_stream", "gap"])
+def test_independent_feed_latency_cannot_hide_a_trigger_or_buy_exit_depth(tier, side, kind):
+    trial = study._Trial(OPEN, "XYZ", side, tier, CONFIG, ExecutionStress())
+    trial.fill(OPEN, 100, Decimal(10))
+    sign = 1 if side == "long" else -1
+    trial.fill(OPEN + timedelta(seconds=1), 100, Decimal(10) - sign * Decimal(".2"))
+
+    def receive(source, seconds, asof, price=10):
+        quote = Quote("XYZ", *(Decimal(str(price)),) * 3, Decimal(100), Decimal(100),
+                      asof=OPEN + timedelta(seconds=asof))
+        trial.observe(OPEN + timedelta(seconds=seconds), quote, source=source)
+
+    receive("primary", 2, 2)
+    receive("learning", 4, 4)
+    if kind == "reversed_stream":
+        receive("learning", 4.2, 3.8)
+    else:
+        price = 10 - 2*sign if kind == "stop" else 10 + 4*sign if kind == "target" else 10
+        receive("primary", 4.2, 3.8, price)
+    if kind in ("stop", "target", "reversed_stream"):
+        assert trial.reason == "out_of_order"
+    elif kind == "conflict":
+        receive("main", 4.3, 3.8, 10.01)
+        assert trial.reason == "conflicting_books"
+    elif kind == "gap":
+        receive("main", 34.1, 34)
+        assert trial.reason == "book_gap"
+    else:
+        receive("main", 4.3, 3.8)
+        assert trial.late_non_crossing == 1 and trial.books == 2
+        assert trial.last_receipt == OPEN + timedelta(seconds=4)
+        receive("primary", 5, 5, 10-2*sign)
+        assert trial.chunks.sold == 100
+        receive("learning", 5.2, 4.9)
+        assert trial.reason == "out_of_order" and trial.chunks.sold == 100
+    assert not trial.result()["paired"]
+
+
+def test_overlap_after_stop_has_a_distinct_exclusion_and_no_inferred_fill_order(tmp_path):
+    kwargs, journal, _ = _paper(tmp_path, "fallback", "long")
+    rows = list(map(json.loads, journal.read_text().splitlines()))
+    early = dict(rows[-1], at=(OPEN + timedelta(minutes=20, seconds=3)).isoformat(),
+                 quantity=10, filled_quantity=10, client_order_id="early")
+    rows.insert(3, early)
+    journal.write_text("".join(json.dumps(row)+"\n" for row in rows))
+    result = study.shadow(**kwargs)
+    assert not result["pairs"]
+    assert result["recent"][0]["reason"] == "entry_receipt_after_exit_receipt"
+
+
 def test_execution_replay_preserves_original_monitor_results(tmp_path):
     from test_exits import recorded_hold
     recorded_hold(tmp_path, DAY)

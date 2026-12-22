@@ -144,6 +144,11 @@ The existing matched-volume adjustment also applies when measured.
   fresh books. Missing paths, mismatched receipts and identical thresholds
   cannot establish a difference. These estimates cannot establish queue
   priority, change broker orders or authorize a promotion.
+  An older quote from another recorder can be ignored only before either
+  arm triggers, while it cannot trigger either arm. It supplies no depth
+  or freshness credit. Conflicting quotes, reversed order in a single
+  feed, or an entry receipt arriving after an exit receipt exclude the
+  comparison. No receipt is backdated to infer the broker's fill order.
 
 The first recording seeded with both the current strategy and quality
 rules starts a new continuous execution window. Every later gap remains

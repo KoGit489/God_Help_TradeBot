@@ -15,7 +15,7 @@ from .execution_evidence import executable
 from .exits import BRACKET_RULES, MAX_QUOTE_AGE_SECONDS, exit_fractions
 from .schedule import EASTERN, get_trading_session
 
-RULES = BRACKET_RULES + "/paired-average-v2"
+RULES = BRACKET_RULES + "/paired-average-v3"
 GAP = timedelta(seconds=MAX_QUOTE_AGE_SECONDS)
 
 
@@ -24,6 +24,13 @@ class _Arm:
         self.stop = self.target = self.trigger = self.at = self.closed = None
         self.sold = self.resting_fill = 0
         self.proceeds = Decimal(0)
+
+    def crossings(self, trial, quote, price):
+        mark = quote.last if quote.reference_price_basis == "observed_trade" else (
+            quote.ask if trial.short else quote.bid)
+        stop = mark >= self.stop if trial.short else mark <= self.stop
+        target = price <= self.target if trial.short else price >= self.target
+        return mark, stop, target
 
     def observe(self, trial, when, quote, price, depth):
         if self.closed:
@@ -40,10 +47,7 @@ class _Arm:
                 # Match PaperBroker._fill_price: genuine prints trigger stops,
                 # depth-only quotes use the executable side. Limits must cross
                 # even after slippage. No assumed priority on conflicting hits.
-                mark = quote.last if quote.reference_price_basis == "observed_trade" else (
-                    quote.ask if trial.short else quote.bid)
-                stop = mark >= self.stop if trial.short else mark <= self.stop
-                target = price <= self.target if trial.short else price >= self.target
+                mark, stop, target = self.crossings(trial, quote, price)
                 if not stop and not target:
                     return
                 if stop and target:
@@ -67,7 +71,8 @@ class _Arm:
             self.closed = when
 
     def result(self, trial):
-        result = dict(stop=str(self.stop), target=str(self.target), trigger=self.trigger,
+        result = dict(stop=str(self.stop) if self.stop is not None else None,
+                      target=str(self.target) if self.target is not None else None, trigger=self.trigger,
                       trigger_at=self.at.isoformat() if self.at else None, exit_shares=self.sold,
                       resting_fill=self.resting_fill)
         if self.closed:
@@ -94,6 +99,8 @@ class _Trial:
         self.cost = Decimal(0)
         self.fills = self.shares = self.books = 0
         self.reason = self.last_book = None
+        self.last_by_source, self.recent_books = {}, {}
+        self.late_non_crossing = 0
 
     @property
     def closed(self):
@@ -128,11 +135,34 @@ class _Trial:
                 target = (max if self.short else min)(target, arm.target)
             arm.stop, arm.target = stop, target
 
-    def observe(self, when, quote):
+    def observe(self, when, quote, *, source=None):
         if self.reason or quote.symbol != self.symbol or not executable(quote, when):
             return
         if not self.session.market_open <= when < self.session.market_close or quote.asof <= self.last_fill:
             return
+        price = quote.ask * (1 + self.slip) if self.short else quote.bid * (1 - self.slip)
+        if source is not None:
+            # Independent recorders see the same market at different delays.
+            # Keep receipt order, deduplicate identical observations and reject
+            # conflicting ones even if a newer quote has already arrived.
+            if when < self.last_receipt or quote.asof < self.last_by_source.get(source, self.opened):
+                self.reason = "out_of_order"
+                return
+            self.last_by_source[source] = quote.asof
+            self.recent_books = {t: q for t, q in self.recent_books.items() if when - t <= GAP}
+            if quote.asof in self.recent_books:
+                if self.recent_books[quote.asof] != quote:
+                    self.reason = "conflicting_books"
+                return
+            self.recent_books[quote.asof] = quote
+            if (quote.asof < self.last_stamp and when < self.session.exit_time
+                    and all(not arm.trigger and not any(arm.crossings(self, quote, price)[1:])
+                            for arm in (self.chunks, self.position))):
+                # Never use an older cross-feed observation to trigger, fill,
+                # refresh a book, or bridge a missing interval. If either arm
+                # could have acted, the usual out-of-order exclusion applies.
+                self.late_non_crossing += 1
+                return
         if quote.asof == self.last_stamp:
             if quote != self.last_book:
                 self.reason = "conflicting_books"
@@ -147,7 +177,6 @@ class _Trial:
             return
         self.last_receipt, self.last_stamp, self.last_book = when, quote.asof, quote
         self.books += 1
-        price = quote.ask * (1 + self.slip) if self.short else quote.bid * (1 - self.slip)
         depth = int(quote.ask_volume if self.short else quote.bid_volume)
         for arm in (self.chunks, self.position):
             arm.observe(self, when, quote, price, depth)
@@ -162,6 +191,7 @@ class _Trial:
         paired = not reason and diverged
         return dict(day=self.opened.astimezone(EASTERN).date().isoformat(), symbol=self.symbol, side=self.side,
                     tier=self.tier, fills=self.fills, shares=self.shares, books=self.books,
+                    late_non_crossing=self.late_non_crossing,
                     basis=str(self.cost / self.shares) if self.shares else None,
                     chunk=chunks, position=position, paired=paired, reason=reason, promotion_eligible=False,
                     delta_pp=position["net_pct"] - chunks["net_pct"] if paired else None)
@@ -286,6 +316,10 @@ def _receipts(path, days):
     return receipts, gaps
 
 
+class _OverlappingReceipts(ValueError):
+    """A later entry receipt arrived after liquidation was already observed."""
+
+
 def _entries(campaign, receipts):
     """Match the entire known-size campaign, including closing receipts. Never infer a missing chunk."""
     from .execution_evidence import source_time
@@ -296,7 +330,9 @@ def _entries(campaign, receipts):
     for when, role, symbol, side, qty, amount in receipts:
         if symbol != campaign["symbol"] or when > source_time(campaign["closed_at"]):
             return []
-        if role == "ENTRY" and not sold and side == ("SHORT" if short else "BUY"):
+        if role == "ENTRY" and side == ("SHORT" if short else "BUY"):
+            if sold:
+                raise _OverlappingReceipts
             shares += qty
             cost += amount
             entries.append((when, qty, amount / qty))
@@ -345,14 +381,14 @@ def _paper_day(root, data, trial, campaign, entries, deadline):
     counts = Counter()
     streams = [_events(name, path, {symbol}, session, deadline, counts, None, audit) for name, path in files.items()]
     cursor = 0
-    for when, _, _, _, item in merge(*streams, key=lambda t: t[:2]):
+    for when, _, _, source, item in merge(*streams, key=lambda t: t[:2]):
         if trial.reason or (trial.closed and when > trial.closed + GAP):
             break
         while cursor < len(entries) and entries[cursor][0] <= when:
             trial.fill(*entries[cursor])
             cursor += 1
         if cursor and item["type"] == "quote":
-            trial.observe(when, observed_quote(item, when))
+            trial.observe(when, observed_quote(item, when), source=source)
     for entry in entries[cursor:]:
         trial.fill(*entry)
     reason = audit.reason(candidate, dict(exit_time=trial.closed))
@@ -402,6 +438,8 @@ def shadow(root, data, now, campaigns, *, deadline=float("inf")):
                     rows.append(_paper_day(root, data, trial, campaign, entries, deadline))
                     continue
                 trial.reason = "unverified_receipts"
+            except _OverlappingReceipts:
+                trial.reason = "entry_receipt_after_exit_receipt"
             except TimeoutError:
                 pending.append(day)
                 continue
