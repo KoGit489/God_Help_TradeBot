@@ -220,6 +220,8 @@ def refresh(root: Path, data: Path, now: datetime, *, seconds: float = 90):
         schedules={"main": opening.get("session_days"), "fallback": history.get("session_days")})
     from . import ranking_fit
     payload["ranking_inputs"] = ranking_fit.capture(root, data, payload["finalist_research"])
+    from . import signal_fit
+    payload["signal_learning"] = signal_fit.capture(root, data, payload["finalist_research"], deadline=deadline)
     from . import shadow_diagnostics
     payload["selection_diagnostics"] = shadow_diagnostics.review(
         root, data, now, recorded, campaigns,

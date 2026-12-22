@@ -47,6 +47,7 @@ from .paper import OrderSide, OrderStatus, OrderType, PaperOrder, PaperBroker, P
 from .peak import PeakBar
 from .peakstudies import STUDY_RULES, clean_peak_input, valid_bar
 from .risk import MAX_ORDER_QUANTITY
+from .rolling_reviews import summarize_rows
 from .screen import MarketSnapshot, ProfiledCandidate
 from .schedule import (EASTERN, OPENING_WINDOW, REDUCED_WINDOW, equity_order_session, extended_close, get_trading_session,
                        entry_window_open, fallback_entry, order_window_open, replay_calendar, scan_window_open, trading_period_day)
@@ -73,6 +74,8 @@ class BacktestResult:
     open_exposure: bool = False
     missing_signals: int = 0
     allocation_by_day: dict[str, dict] = field(default_factory=dict)
+    rolling_reviews: dict = field(default_factory=dict)
+    entry_signals: list[dict] = field(default_factory=list)
 
     @property
     def win_rate(self) -> float:
@@ -109,6 +112,9 @@ def _snapshot_from(data: dict[str, Any], *, when: datetime | None = None) -> Mar
         loser_rank=data.get("loser_rank") if ranks_verified else None,
         same_time_relative_volume=_optional_number(data.get("same_time_relative_volume")),
         market_relative_strength=_optional_number(data.get("market_relative_strength")),
+        benchmark_return_pct=_optional_number(data.get("benchmark_return_pct")),
+        premarket_high_rejected=data.get("premarket_high_rejected"),
+        premarket_low_rejected=data.get("premarket_low_rejected"),
         selection_history_days=data.get("selection_history_days", 0),
         selection_asof=data.get("selection_asof"),
         selection_rules=data.get("selection_rules"),
@@ -263,6 +269,8 @@ def run_backtest(
         config = regular_session_strategy(config or BotConfig())
     result = BacktestResult()
     if not timeline:
+        if config.timed_trailing_mode:
+            result.rolling_reviews = summarize_rows([], fee_per_share=Decimal(0))
         return result
     # A standalone replay must work from a read-only release. Keep its
     # disposable ledger in the process's private temporary area.
@@ -282,6 +290,8 @@ def run_backtest(
                 raise RuntimeError(f"backtest encountered {metrics['errors']} poll errors")
             result.open_exposure, result.missing_signals = metrics["open_exposure"], metrics["missing_signals"]
             result.allocation_by_day = metrics["allocation_by_day"]
+            result.rolling_reviews = metrics.get("rolling_reviews", {})
+            result.entry_signals = metrics.get("entry_signals", [])
             return _tally(json.loads((Path(directory) / "execution.json").read_text(encoding="utf-8"))["trades"], result)
         broker = _ReplayBroker(starting_cash)
         broker.now = datetime.fromisoformat(str(timeline[0]["time"]))
@@ -1053,6 +1063,8 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         ledger.flush()
         return {"trades": 0, "net_pnl": 0.0, "drawdown": 0.0, "loss_severity": 0.0,
                 "first_entries": {}, "allocation_by_day": {},
+                **({"rolling_reviews": summarize_rows([], fee_per_share=Decimal(str(stress.fee_per_share))),
+                    "entry_signals": []} if config.timed_trailing_mode else {}),
                 "open_exposure": False, "errors": 0, "missing_signals": 0, "fill_events": 0, "entry_limits": entry_limits,
                 "closed_drawdown": 0.0, "win_rate": 0.0, "fees": 0.0, "gross_pnl": 0.0, "trade_keys": [],
                 "on_time_exit_rate": 0.0, "missed_exit_windows": 0,
@@ -1446,6 +1458,15 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     target_exits = sum(trade.get("exit_trigger") == "take_profit_order" for trade in main_completed)
     fee = Decimal(str(stress.fee_per_share))
     evidence = logger_evidence(completed, archive, fee) if archive is not None else None
+    # Only after the entire simulation has finished can a final board be used
+    # to score its results. Never count pre-window review seed positions.
+    feedback = {}
+    if config.timed_trailing_mode:
+        feedback["rolling_reviews"] = (
+            summarize_rows(({**row, "strategy": trade.get("strategy"),
+                             "promotion_eligible": trade.get("promotion_eligible", True)}
+                            for trade, row in zip(completed, evidence["rows"], strict=True)), fee_per_share=fee)
+            if evidence is not None else ledger.rolling_reviews(start=initial_trades, fee_per_share=fee))
     sides = main_by_side(evidence["rows"] if evidence else [
         {"main": True, "direction": trade["direction"], **main_outcomes(trade, fee)} for trade in main_completed])
     realized_targets = sum(group["realized_targets"] for group in sides.values())
@@ -1456,6 +1477,13 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
          **(fallback_outcomes(trade, fee) if trade.get("fallback") else main_outcomes(trade, fee))}
         for trade in completed]
     from .ranking_policy import trace
+    if config.timed_trailing_mode:
+        # Only settled replay entries. No seed trades, notional amounts or identifiers.
+        feedback["entry_signals"] = [
+            dict(trade["entry_signals"], realized_target=grade.get("realized_target"),
+                 exit_trigger=trade.get("exit_trigger"), net_positive=grade["net_pnl"] > 0)
+            for trade, grade in zip(completed, graded_rows, strict=True)
+            if trade.get("entry_signals")]
     broker.finish_entry_samples()
     for trade in attempts:
         if trade.get("allocation_budget_usd"):
@@ -1465,7 +1493,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
                 broker.allocation_day(day).update(
                     modeled_budget_fraction=float(Decimal(trade["entry_notional"]) / budget),
                     stop_reason=trade.get("allocation_stop_reason"))
-    return {"target_objectives": objectives(graded_rows),
+    return {"target_objectives": objectives(graded_rows), **feedback,
             "first_entries": broker.first_entries,
             "allocation_by_day": broker.allocation_by_day,
             **({"ranking_trace": trace(config, loop.ranking_decisions)} if config.timed_trailing_mode else {}),

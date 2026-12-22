@@ -33,6 +33,7 @@ INTERVAL = timedelta(minutes=5)
 LOOKBACK = timedelta(days=21)
 MIN_HISTORY = 3
 MAX_HISTORY = 5
+MIN_LEVEL_BARS = 3
 BENCHMARKS = ("SPY", "QQQ")
 LOG = logging.getLogger("god_help_tradebot")
 
@@ -40,6 +41,9 @@ LOG = logging.getLogger("god_help_tradebot")
 class SignalValues(TypedDict):
     same_time_relative_volume: float | None
     market_relative_strength: float | None
+    benchmark_return_pct: float | None
+    premarket_high_rejected: bool | None
+    premarket_low_rejected: bool | None
     selection_history_days: int
     selection_asof: str | None
     selection_rules: str
@@ -165,9 +169,28 @@ def calculate(bars: list[Bar], benchmarks: dict[str, list[Bar]], when: datetime)
     return _calculate(_rows(bars, when), {s: _rows(b, when) for s, b in benchmarks.items()}, when)
 
 
+def premarket_rejections(bars: list[tuple[float, float, float, float, float]]) -> tuple[bool | None, bool | None]:
+    """Final candle crossing and closing back through earlier extremes.
+
+    Pass a complete, validated, chronological premarket OHLCV window. Ignore
+    no-trade placeholders. A close beyond a tested level is a held break.
+    The order of a candle's high and low is never needed.
+    """
+    if len(bars) <= MIN_LEVEL_BARS or bars[-1][4] <= 0:
+        return None, None
+    prior = [bar for bar in bars[:-1] if bar[4] > 0]
+    if len(prior) < MIN_LEVEL_BARS:
+        return None, None
+    ceiling = max(bar[1] for bar in prior)
+    floor = min(bar[2] for bar in prior)
+    _, high, low, close, _ = bars[-1]
+    return close <= ceiling if high > ceiling else None, close >= floor if low < floor else None
+
+
 def _calculate(rows: dict[datetime, Bar], benchmarks: dict[str, dict[datetime, Bar]], when: datetime) -> SignalValues:
     result: SignalValues = {
-        "same_time_relative_volume": None, "market_relative_strength": None,
+        "same_time_relative_volume": None, "market_relative_strength": None, "benchmark_return_pct": None,
+        "premarket_high_rejected": None, "premarket_low_rejected": None,
         "selection_history_days": 0, "selection_asof": None, "selection_rules": SELECTION_RULES,
     }
     bounds = window(when)
@@ -178,6 +201,9 @@ def _calculate(rows: dict[datetime, Bar], benchmarks: dict[str, dict[datetime, B
     if not current:
         return result
     result["selection_asof"] = end.isoformat()
+    if start.hour == 4:
+        result["premarket_high_rejected"], result["premarket_low_rejected"] = premarket_rejections(
+            [(b.open, b.high, b.low, b.close, b.volume) for b in current])
     history: list[float] = []
     for day in sorted({stamp.date() for stamp in rows if stamp.date() < start.date()}, reverse=True):
         session = get_trading_session(day)
@@ -203,22 +229,34 @@ def _calculate(rows: dict[datetime, Bar], benchmarks: dict[str, dict[datetime, B
             break
         returns.append((matched[-1].close / matched[0].open - 1) * 100)
     if len(returns) == len(BENCHMARKS):
-        result["market_relative_strength"] = (current[-1].close / current[0].open - 1) * 100 - sum(returns) / len(returns)
+        benchmark = sum(returns) / len(returns)
+        result["benchmark_return_pct"] = benchmark
+        result["market_relative_strength"] = (current[-1].close / current[0].open - 1) * 100 - benchmark
     return result
 
 
 def validate(snapshot: MarketSnapshot, when: datetime | None = None) -> MarketSnapshot:
     """Reject malformed/future/stale optional evidence rather than inventing a score."""
     volume, strength = snapshot.same_time_relative_volume, snapshot.market_relative_strength
-    if volume is None and strength is None:
+    benchmark = snapshot.benchmark_return_pct
+    tested = (snapshot.premarket_high_rejected, snapshot.premarket_low_rejected)
+    if volume is None and strength is None and benchmark is None and tested == (None, None):
         return snapshot
     stamp = market_time(snapshot.selection_asof)
     if (snapshot.selection_rules != SELECTION_RULES or stamp is None
             or (volume is not None and (type(volume) not in (int, float) or not isfinite(volume) or volume < 0
                                        or type(snapshot.selection_history_days) is not int
                                        or not MIN_HISTORY <= snapshot.selection_history_days <= MAX_HISTORY))
-            or (strength is not None and (type(strength) not in (int, float) or not isfinite(strength)))):
+            or (strength is not None and (type(strength) not in (int, float) or not isfinite(strength)))
+            or (benchmark is not None and (strength is None or type(benchmark) not in (int, float)
+                                           or not isfinite(benchmark) or benchmark <= -100))):
         raise ValueError("invalid selection-signal evidence")
+    if tested != (None, None):
+        session = get_trading_session(stamp.date())
+        earliest = stamp.replace(hour=4, minute=0, second=0, microsecond=0) + (MIN_LEVEL_BARS + 1) * INTERVAL
+        if (any(v is not None and type(v) is not bool for v in tested) or not session
+                or not earliest <= stamp <= session.market_open or stamp.minute % 5 or stamp.second or stamp.microsecond):
+            raise ValueError("invalid premarket level test")
     if when is not None:
         bounds = window(when)
         if bounds is None or stamp != bounds[1]:
@@ -227,7 +265,8 @@ def validate(snapshot: MarketSnapshot, when: datetime | None = None) -> MarketSn
 
 
 def without_signals(snapshot: MarketSnapshot) -> MarketSnapshot:
-    return replace(snapshot, same_time_relative_volume=None, market_relative_strength=None,
+    return replace(snapshot, same_time_relative_volume=None, market_relative_strength=None, benchmark_return_pct=None,
+                   premarket_high_rejected=None, premarket_low_rejected=None,
                    selection_history_days=0, selection_asof=None, selection_rules=None)
 
 

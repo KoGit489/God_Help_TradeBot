@@ -231,6 +231,9 @@ class _Tape:
             "interval_vwap_proxy": vwap, "relative_volume": snapshot.relative_volume,
             "matched_volume": snapshot.same_time_relative_volume,
             "market_strength": snapshot.market_relative_strength,
+            **(dict(benchmark_return_pct=snapshot.benchmark_return_pct, selection_asof=snapshot.selection_asof,
+                    selection_rules=snapshot.selection_rules, selection_history_days=snapshot.selection_history_days)
+               if snapshot.market_relative_strength is not None or snapshot.same_time_relative_volume is not None else {}),
             "prior_session_range": snapshot.prior_session_range,
             "from_open": snapshot.price / snapshot.open_price - 1 if snapshot.open_price else None,
             "volume_pulse": pulse, "trend": trend, "last_move": last, "prior_move": prior,

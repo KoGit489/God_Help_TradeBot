@@ -8,6 +8,7 @@ from typing import Any, Callable
 from .config import STRATEGY_EPOCH, BotConfig
 from .logger_evidence import LOGGER_RULES, fallback_passed
 from .recorded_history import replay_coverage, replay_days
+from .rolling_reviews import compact
 from .research import (LAB_FINDINGS_VERSION, STRESS_SCENARIOS, ResearchPipeline, _archive_report, entry_policy, fixed_fingerprint,
                        _BudgetExceeded, read_json, write_json)
 from .exits import BRACKET_RULES
@@ -54,14 +55,14 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
         "generated_at": moment.isoformat(), "status": "waiting_for_data", "days": days,
         "inventory": inventory, "published": {}, "starting_cash": starting_cash,
         "entry_policy": entry_policy(config),
-        "current_rankings": {"main": "ABCDEFG"[config.main_ranking], "fallback": "ABCDEFG"[config.fallback_ranking]},
+        "current_rankings": {"main": "ABCDEFGH"[config.main_ranking], "fallback": "ABCDEFGH"[config.fallback_ranking]},
         "exit_policy": ("Broker-held brackets per filled chunk use +30%/-10% for main and +4%/-2% for fallback. "
                         "The first leg to execute triggers liquidation of the remaining shares. "
                         "Anything still open receives a closing-minute market exit"),
         "limits": [
             "Execution paths measure sampled bid and ask excursions through the first exit. Hypothetical paths, "
             "paired alternatives and sealed validation blocks cannot change orders, logger results or promotion.",
-            "Automatic ranking changes require separate full-size execution replays of A-G on recorded days. "
+            "Automatic ranking changes require separate full-size execution replays of A-H on recorded days. "
             "Diagnostic bars, one-share results and shortlist hit rates cannot satisfy an execution gate.",
             "fixed policy audit, not a search for another target, stop percentage or closing exit",
             "observed quotes and the production monitor; a market exit can consume only fresh unused book depth "
@@ -91,6 +92,8 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
             "stresses and prospective shadow. The lab audit cannot bypass those gates",
             "fallback wins and expectancy include modeled fees. Each batch of five needs four net winners "
             "and positive net P&L. The pooled out-of-sample test counts each day once",
+            "Rolling reviews count one observation per session per metric. The last 20 sessions and "
+            "preceding 20 monitor changes. Missing board grades stay unknown. These reviews cannot promote.",
         ],
     }
     from .historical_study import summary as price_summary
@@ -105,6 +108,10 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
         trials = parallel.get("finalist_research", {})
         if trials:
             log("finalist_research", f"{trials['status']} | A-G predeclared comparisons excluded from promotions")
+        for tier, review in parallel.get("signal_learning", {}).items():
+            sides = review.get("diagnostics", {}).get("sides", {})
+            log("signal_learning", f"{tier} {review['status']} | directional sessions "
+                                   f"{ {k: v['days'] for k, v in sides.items()} } | diagnostic only")
         log("parallel_research", f"{parallel['status']} | independent paper candidates excluded from promotions")
     log("lab_start", f"{BRACKET_RULES}; {len(days)} recorded days; fixed policy, no peak studies")
     try:
@@ -113,6 +120,8 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
         if days:
             base = pipeline.replay_window(days, config, starting_cash=starting_cash)
             report["baseline"] = base
+            if base.get("rolling_reviews"):
+                log("lab_execution", f"rolling reviews={compact(base['rolling_reviews'])}")
             from .validation_health import execution_fit
             report["execution_calibration"] = execution_fit(
                 data.parent / "equity_performance.orders.log", base.get("first_entries", {}), days,

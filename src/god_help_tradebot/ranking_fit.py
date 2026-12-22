@@ -51,6 +51,9 @@ def _valid_cell(cell, tier):
 
 def valid_model(text, tier=None, arm=None):
     """Pure and bounded. The order path never reads a journal or trains a model."""
+    if arm == 7:
+        from .signal_fit import valid_model as valid_signals
+        return valid_signals(text, tier, arm)
     try:
         if (not isinstance(text, str) or not 0 < len(text) <= 32768
                 or arm is not None and (type(arm) is not int or arm not in NEEDS)):
@@ -111,7 +114,7 @@ def _directional(record):
     return result
 
 
-def _remap(day, rows, path):
+def _remap(day, rows, path, *, project=None):
     """Recover the original main nomination inputs, excluding the diagnostic 15-second book window."""
     from .backtest import _snapshot_from
     from .execution_evidence import entry_report_known, source_time
@@ -138,8 +141,12 @@ def _remap(day, rows, path):
                     or not _known(item) or not _known(raw)
                     or not entry_report_known({"asof": origin, **raw}, origin, max_age_seconds=60)):
                 raise ValueError("mismatched or unverified nomination")
-            inputs = main_inputs(_snapshot_from(raw, when=origin), side)
-            mapped.append({k: inputs[k] for k in FEATURES})
+            snapshot = _snapshot_from(raw, when=origin)
+            if project is None:
+                inputs = main_inputs(snapshot, side)
+                mapped.append({k: inputs[k] for k in FEATURES})
+            else:
+                mapped.append(project(snapshot, side))
     return mapped
 
 
@@ -220,7 +227,7 @@ def capture(root, data, report):
     return result
 
 
-def _window(root, tier, before):
+def _window(root, tier, before, *, signals=False):
     from .locked_validation import BLOCK, _load, _period
     from .schedule import EASTERN
 
@@ -258,6 +265,10 @@ def _window(root, tier, before):
         through = date.fromisoformat(dates[-1])
     if not periods:
         raise ValueError("no complete earlier periods")
+    if signals:
+        from .signal_fit import window
+        return window(directory, _digest(plan), methods, periods, through.isoformat(),
+                      summary["signal_learning"][tier])
     return directory, _digest(plan), methods, periods, through.isoformat()
 
 

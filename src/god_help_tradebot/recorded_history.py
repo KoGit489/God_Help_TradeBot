@@ -51,6 +51,7 @@ SNAPSHOT_FIELDS = (
     "extended_change_ratio", "extended_volume", "open_price", "previous_close", "gainer_rank", "loser_rank",
     "same_time_relative_volume", "market_relative_strength", "selection_history_days", "selection_asof",
     "selection_rules", "mover_rank_rules", "prior_session_range", "premarket_range", "reach_asof", "reach_rules",
+    "benchmark_return_pct", "premarket_high_rejected", "premarket_low_rejected",
 )
 QUOTE_FIELDS = ("symbol", "bid", "ask", "last", "bid_volume", "ask_volume", "asof", "reference_price_basis")
 

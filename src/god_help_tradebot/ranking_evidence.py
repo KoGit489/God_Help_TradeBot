@@ -12,9 +12,9 @@ from math import comb, fsum, isfinite
 
 from .logger_evidence import valid_evidence
 
-# Include the incumbent, the existing 3 x 3 x 3 search and six alternative
-# orders per tier. Charge the full family even if some arms cannot estimate.
-FAMILY = 27 + 2 * 6
+# Charge the whole grid and up to seven alternatives plus a new H vintage
+# per tier, even if there is too little evidence to test some of them.
+FAMILY = 27 + 2 * 8
 SHADOW_PAIRS = 10
 MIN_NAMES = 5
 PREVIOUS_PERIODS = 4  # three walk-forward folds plus one untouched holdout

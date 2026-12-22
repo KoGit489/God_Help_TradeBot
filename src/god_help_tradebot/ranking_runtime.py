@@ -12,7 +12,8 @@ import json
 from math import isfinite
 
 from .fallback_features import features as fallback_inputs
-from .finalist_models import ARMS, FEATURES, STOP, TARGET, activity_discount, choose, fit
+from .finalist_models import FEATURES, STOP, TARGET, activity_discount, choose, fit
+from .ranking_policy import ARMS, LEARNED
 from .schedule import EASTERN, get_trading_session
 from .screen import MarketSnapshot, reach_ready
 
@@ -73,10 +74,13 @@ def _winner(tier, when, arm, text, rows):
     if type(arm) is not int or not 1 <= arm < len(ARMS) or when.utcoffset() is None:
         return None
     table = EMPTY
-    if arm in (3, 5, 6):
+    if arm in LEARNED:
         through, table = _model(text, tier, arm)
         if through >= when.astimezone(EASTERN).date():
             return None
+        if arm == 7:
+            from .signal_model import choose as adaptive_choice
+            return adaptive_choice(table, rows)
     elif text != "":
         return None
     slate = [dict(rank=i, side=side, **fields) for i, (side, fields) in enumerate(rows, 1)]
@@ -85,6 +89,29 @@ def _winner(tier, when, arm, text, rows):
         return None
     slot = choose(slate, table)["picks"].get(tuple(ARMS)[arm])
     return slot - 1 if slot else None
+
+
+def describe(config, tier, pick, side, when, *, preferred=False):
+    """Explain the final choice at the original ranking clock. Never send a market request."""
+    from . import signal_features
+
+    if not (config.paper_mode and config.timed_trailing_mode and when.utcoffset() is not None):
+        return None
+    arm = getattr(config, tier + "_ranking")
+    if tier == "main":
+        fields = signal_features.main(pick.candidate.snapshot, side)
+        symbol = pick.candidate.snapshot.symbol
+    else:
+        fields = signal_features.fallback(pick, when)
+        symbol = pick.symbol
+    result = dict(version=1, tier=tier, side=side, symbol=symbol, observed_at=when.isoformat(),
+                  ranking=tuple(ARMS)[arm], ranking_preferred=preferred, fields=fields)
+    if arm == 7 and preferred:
+        from .signal_model import explain
+        through, table = _model(getattr(config, tier + "_rank_model"), tier, arm)
+        if through < when.astimezone(EASTERN).date():
+            result.update(through=through.isoformat(), explanation=explain(table, side, fields))
+    return result
 
 
 def main_choice(work, ranked, priority, config, when):
@@ -103,10 +130,13 @@ def main_choice(work, ranked, priority, config, when):
         if len(distinct) != 3:
             return None
         keys = list(distinct.values())
+        project = main_inputs
+        if config.main_ranking == 7:
+            from .signal_features import main as project
         rows = []
         for key in keys:
             side = "short" if key[1] in ("fade", "loser") else "long"
-            rows.append((side, main_inputs(ranked[key].candidate.snapshot, side)))
+            rows.append((side, project(ranked[key].candidate.snapshot, side)))
         index = _winner("main", when, config.main_ranking, config.main_rank_model, rows)
         return keys[index] if index is not None else None
     except INVALID:
@@ -126,6 +156,10 @@ def fallback_choice(viable, config, when):
         options = sorted(viable, key=lambda item: -item[0])
         rows = []
         for _, pick in options:
+            if config.fallback_ranking == 7:
+                from .signal_features import fallback
+                rows.append((pick.side, fallback(pick, when)))
+                continue
             s = pick.snapshot
             fields = fallback_inputs(pick.side, pick.evidence, when, session, price=s.price,
                                      low=s.day_low, high=s.day_high, volume=s.volume,

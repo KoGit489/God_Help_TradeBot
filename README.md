@@ -207,7 +207,7 @@ The sandbox strategy (`dual-session-v4`) seeks one paper trade every trading day
   then net profit. Stops and losing closes earn zero credit toward the closing
   measures. A profitable close cannot turn a miss into a target hit.
 - **Automatic paper ranking promotions.** Both main and fallback can move
-  between rankings A through G. Each challenger competes on one tier while
+  between rankings A through H. Each challenger competes on one tier while
   the other tier and execution settings stay fixed. A can win its position
   back. The worker selects one training winner, then requires full-size
   recorded execution, three later evaluation periods, an untouched holdout,
@@ -218,6 +218,42 @@ The sandbox strategy (`dual-session-v4`) seeks one paper trade every trading day
   The bot saves it across restarts and rolls back failed probation.
   See `training_search.ranking_trials`, `ranking_tier` and `ranking_evidence`.
   The separate top-three diagnostics cannot authorize a switch.
+- **Learning after each result.** The ledger rebuilds `rolling_reviews` after
+  each eligible settlement and each delayed mover grade. The four review logs
+  show changes in overall wins, mover-list placement, top-three placement and
+  fallback wins after modeled fees. Missing grades stay unknown. The reports
+  separate each tier and direction, show descriptive Wilson intervals, and
+  compare the last 20 sessions with the preceding 20. Each date has one vote
+  per metric. These windows never vote on a promotion. The existing independent
+  five-session controls still govern small operational adjustments. A single
+  loss cannot rewrite the signal weights. Earlier logs and trades are retained.
+- **Directional signal research (H).** `research/shadow/summary.json` contains
+  `signal_learning` for main and fallback, including missing or partial rosters,
+  the latest measured candidates, recurring loss patterns, and the change in
+  later prediction error when an individual term is removed. Positive omission
+  gain means the term helped in that comparison. Correlated terms can share
+  credit. These scores describe associations and cannot establish causality.
+  The 13 inputs cover remaining range, safety, persistence, retention, two
+  volume measures, relative strength, extension, failed breaks, retracement,
+  exhaustion and two fixed interactions. The opening test uses only completed
+  premarket bars. The fallback uses the observed opening range. Missing facts
+  stay unknown, including the market regime on older recordings.
+  The model fits long and short candidates separately with bounded, regularized
+  weights. A market regime can adjust the directional model only with sufficient
+  evidence of its own. The score gives 90% weight to reaching the target before
+  the stop and 10% to profitable closes on misses, including how close they
+  came to the target. It is a ranking score, not a probability.
+  Only complete prior 20-session blocks can train H. Each direction needs
+  at least 40 measured dates, five names, at most 20% weight per name,
+  repeated outcomes and improvement on later ten-session blocks. Poorly
+  supported inputs contribute zero. A missing path excludes its directional
+  roster for that day. Both backtesters reconstruct the decision from the
+  original inputs and report `entry_signals` for settled replay picks. The
+  paper ledger keeps the original entry explanation through partial fills.
+  Neither execution traces nor the outcomes on which the model was fitted
+  can stand in for independent validation. A replacement H model must extend
+  the sealed history and earn another full promotion. The paired comparison
+  charges for all 43 possible trials, even when some cannot run.
 - **Joint signal research.** The separate, credential-free worker tests a predeclared
   3 x 3 x 3 grid: three ranking blends, three confirmation blends and
   `exit_chase_polls` (1, 2 or 4). The default blends retain the live strategy;

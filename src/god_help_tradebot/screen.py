@@ -41,6 +41,11 @@ class MarketSnapshot:
     premarket_range: float | None = None
     reach_asof: str | None = None
     reach_rules: str | None = None
+    # Mean SPY/QQQ return (percentage points) from the same completed window as market_relative_strength.
+    benchmark_return_pct: float | None = None
+    # Final completed premarket candle tested an earlier extreme. None means no verified test.
+    premarket_high_rejected: bool | None = None
+    premarket_low_rejected: bool | None = None
 
     @property
     def gap_percent(self) -> float | None:

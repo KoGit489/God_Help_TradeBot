@@ -307,11 +307,11 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
         active = _live_config(pipeline.root)
         if active is None or fixed_fingerprint(active) != fixed_fingerprint(config):
             active = config
-        recorded["current_rankings"] = {t: "ABCDEFG"[getattr(active, t + "_ranking")] for t in ranking_policy.TIERS}
+        recorded["current_rankings"] = {t: "ABCDEFGH"[getattr(active, t + "_ranking")] for t in ranking_policy.TIERS}
         recorded["notes"] = [
             "Execution paths separate sampled movement from actual fills. Opening competitors, paper path "
             "diagnostics and prospective blocks in parallel_research are excluded from promotion evidence.",
-            "Rankings A-G compete for promotion in separate full-size recorded execution trials. Sealed prior "
+            "Rankings A-H compete for promotion in separate full-size recorded execution trials. Sealed prior "
             "periods may train estimates. Diagnostic results cannot replace execution, borrow, drawdown, "
             "daily participation or paired prospective evidence.",
             "eligible days have a fresh in-band book matching a candidate in the main or fallback window. "
@@ -444,6 +444,8 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
             allocations=base.get("allocation_by_day", {}))
         recorded["baseline_main_by_side"] = base.get("main_by_side")
         recorded["baseline_objectives"] = base.get("target_objectives")
+        recorded["baseline_rolling_reviews"] = base.get("rolling_reviews")
+        recorded["baseline_entry_signals"] = base.get("entry_signals", [])
         recorded["baseline_fallback"] = base.get("logger_evidence", {}).get("metrics", {}).get("fallback")
         problems = [key for key in ("errors", "missing_signals", "open_exposure", "entry_quote_gaps", "exit_quote_gaps",
                                     "truncated_exit_replay", "borrow_gaps", "review_seed_gaps") if base.get(key)]

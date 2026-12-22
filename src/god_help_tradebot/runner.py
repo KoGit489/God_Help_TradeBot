@@ -179,6 +179,20 @@ def _log_events(logger: logging.Logger, summary: LoopSummary, seen: int,
     return len(summary.events)
 
 
+def _log_rolling_reviews(loggers, previous, current):
+    """Append only the channel whose settled results or delayed labels changed."""
+    for metric, channel in (("win_rate", "win"), ("list", "top_mover"), ("top3", "top3"), ("fallback", "fallback")):
+        group = current["metrics"][metric]
+        if (channel not in loggers or group == (previous or {}).get("metrics", {}).get(metric)
+                or not (group["samples"] or group["missing"])):
+            continue
+        recent = group["recent"]
+        loggers[channel].info(
+            "[rolling_review] %s through=%s hits=%s/%s missing=%s recent=%s/%s status=%s trend=%s diagnostic_only",
+            metric, current["through_session"], group["hits"], group["samples"], group["missing"],
+            recent["hits"], recent["samples"], group["status"], group["trend"])
+
+
 def _log_review_line(logger: logging.Logger, review_loggers: dict[str, logging.Logger] | None, level: int,
                      kind: str, symbol: str, detail: str) -> None:
     """One event-shaped line for the main log and, when the event has one, its review log."""
@@ -493,9 +507,9 @@ def run_bot(
                     "27 signal/execution combinations; all four logger targets=4/5; positive fallback net expectancy; "
                     "observed inputs, holdout, stress and prospective shadow required; review history retained",
                     SELECTION_POLICY_RULES, loop.config.selection_profile, loop.config.confirmation_profile)
-        logger.info("[ranking_research_ready] main=%s fallback=%s | A-G paper rankings, one tier at a time, "
+        logger.info("[ranking_research_ready] main=%s fallback=%s | A-H paper rankings, one tier at a time, "
                     "recorded execution and independent forward comparison required",
-                    "ABCDEFG"[loop.config.main_ranking], "ABCDEFG"[loop.config.fallback_ranking])
+                    "ABCDEFGH"[loop.config.main_ranking], "ABCDEFGH"[loop.config.fallback_ranking])
 
     if config.account_price_priority or config.full_account_allocation:
         buying_power = loop._account_value()
@@ -527,6 +541,7 @@ def run_bot(
             logger.warning("[maintenance_gap] observer startup failed (%s)", type(error).__name__)
     summary = LoopSummary()
     seen_events = 0
+    last_feedback = None
     halted_on_errors = False
     try:
         if use_events:
@@ -595,6 +610,14 @@ def run_bot(
                 pulse.observe(loop, summary, seen_events, allow_entries, research_worker, shadow_worker,
                               defer_background, time.monotonic() - poll_start)
             seen_events = _log_events(logger, summary, seen_events, review_loggers)
+            if config.timed_trailing_mode and performance_store is not None and not defer_background:
+                feedback = performance_store.data.get("rolling_reviews")
+                if feedback and feedback is not last_feedback:
+                    try:
+                        _log_rolling_reviews(review_loggers, last_feedback, feedback)
+                    except Exception as error:
+                        logger.warning("[rolling_review_gap] %s", type(error).__name__)
+                    last_feedback = feedback
             if news_status is not None:
                 news_status.tick(tuple(loop.exit_plans))
             if performance_store is not None and max_polls is None and len(summary.events) > 1000:

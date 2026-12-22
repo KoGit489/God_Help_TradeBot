@@ -98,7 +98,7 @@ class StockHistory:
             # Previous-close change can affect the mandatory vote. Do not guess it.
             if previous is None:
                 continue
-            prior = [p[minutes] for t, p in self.history if minutes in p and t >= bell - LOOKBACK]
+            prior = [p[minutes] for t, p in self.history if minutes in p and bell - LOOKBACK <= t < bell]
             matched = volume / mean(prior) if len(prior) >= MIN_HISTORY else None
             benchmark = _benchmark(archive, bell, when, markets) if minutes in CLOCKS else None
             strength = (price / opening - 1 - benchmark) * 100 if benchmark is not None else None
@@ -108,6 +108,7 @@ class StockHistory:
                                       price, price, low, high, open_price=opening, previous_close=previous,
                                       live_quote_available=False, same_time_relative_volume=matched,
                                       market_relative_strength=strength, selection_history_days=len(prior),
+                                      benchmark_return_pct=benchmark * 100 if benchmark is not None else None,
                                       selection_asof=when.isoformat(), selection_rules=SELECTION_RULES,
                                       prior_session_range=prior_range, reach_asof=bell.isoformat(), reach_rules=REACH_RULES)
             if minutes not in CLOCKS:

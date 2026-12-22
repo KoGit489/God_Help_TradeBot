@@ -175,9 +175,12 @@ class SessionRecorder:
         if self._seed_day == when.date():
             return
         seed = copy.deepcopy(ledger.data)
+        # Derived reports and old entry explanations are never decision inputs.
+        seed.pop("rolling_reviews", None)
         seed.update(account_id="isolated-research", active={}, orders={}, fills={}, allocation=None,
                     submission_uncertain=None, paused=False)
         for trade in seed.get("trades", ()):
+            trade.pop("entry_signals", None)
             trade.pop("allocation_budget_usd", None)
             trade.pop("allocation_stop_reason", None)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -274,6 +277,10 @@ class SessionRecorder:
             "mover_rank_rules": snapshot.mover_rank_rules,
             "same_time_relative_volume": snapshot.same_time_relative_volume,
             "market_relative_strength": snapshot.market_relative_strength,
+            # Omit absent optional fields on large scans. Keep False for a
+            # held break distinct from no verified test.
+            **{key: value for key in ("benchmark_return_pct", "premarket_high_rejected", "premarket_low_rejected")
+               if (value := getattr(snapshot, key)) is not None},
             "selection_history_days": snapshot.selection_history_days,
             "selection_asof": snapshot.selection_asof,
             "selection_rules": snapshot.selection_rules,

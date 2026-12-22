@@ -4,20 +4,22 @@ from __future__ import annotations
 from hashlib import sha256
 import json
 
-from .finalist_models import ARMS
+from .finalist_models import ARMS as ORIGINAL_ARMS
+from .ranking_evidence import FAMILY
 
+ARMS = {**ORIGINAL_ARMS, "H": "adaptive_signals"}
 TIERS = ("main", "fallback")
 KEYS = tuple(k for t in TIERS for k in (t + "_ranking", t + "_rank_model"))
-LEARNED = (3, 5, 6)
-RULES = "recorded-paper-finalists-v1"
+LEARNED = (3, 5, 6, 7)
+RULES = "recorded-paper-finalists-v2"
 POLICY = dict(rules=RULES, arms=ARMS, tiers=list(TIERS), one_change=True, shadow_pairs=10,
-              family=39, prior_only=True, requires_execution=True, diagnostics_can_promote=False)
+              family=FAMILY, prior_only=True, requires_execution=True, diagnostics_can_promote=False)
 
 
 def valid(values):
     for tier in TIERS:
         arm, text = values.get(tier + "_ranking"), values.get(tier + "_rank_model")
-        if type(arm) is not int or arm not in range(7) or not isinstance(text, str):
+        if type(arm) is not int or arm not in range(len(ARMS)) or not isinstance(text, str):
             return False
         if arm in LEARNED:
             from .ranking_fit import valid_model
@@ -29,7 +31,7 @@ def valid(values):
 
 
 def change(previous, candidate):
-    """Identify a single changed ranking. Reject mixed changes and in-place refitting."""
+    """A new H vintage must earn a fresh promotion like any other challenger."""
     diff = {k for k in previous.keys() | candidate.keys() if previous.get(k) != candidate.get(k)}
     if not diff.intersection(KEYS):
         return None
@@ -37,15 +39,29 @@ def change(previous, candidate):
         arm = tier + "_ranking"
         if arm in diff and diff <= {arm, tier + "_rank_model"}:
             return tier
+        key = tier + "_rank_model"
+        if diff == {key} and previous[arm] == 7:
+            from .signal_fit import extends
+            if extends(previous[key], candidate[key], tier):
+                return tier
     raise ValueError("ranking trial must isolate one tier")
 
 
 def variants(root, previous, before):
     """Challenge the incumbent in one dimension. No combinations with signal, timing or other tier changes."""
     from .ranking_fit import freeze, valid_model
+    from . import signal_fit
     for tier in TIERS:
         table = freeze(root, tier, before)
         for i, arm in enumerate(ARMS):
+            if i == 7:
+                model = signal_fit.freeze(root, tier, before)
+                if previous[tier + "_ranking"] == i and not signal_fit.extends(
+                        previous[tier + "_rank_model"], model, tier):
+                    continue
+                yield tier, arm, ({**previous, tier + "_ranking": i, tier + "_rank_model": model}
+                                  if model else None)
+                continue
             if i == previous[tier + "_ranking"]:
                 continue
             if i in LEARNED and not valid_model(table, tier, i):
@@ -60,6 +76,8 @@ def bound(root, previous, params, before, *, offline=False):
     if not tier or not params[tier + "_rank_model"]:
         return True
     from .ranking_fit import bound as verified, freeze
+    if params[tier + "_ranking"] == 7:
+        from .signal_fit import bound as verified, freeze
     # The worker re-reads the immutable daily evidence before publication.
     # The paper loop only checks the sealed artifact against the current manifest.
     if offline and freeze(root, tier, before) != params[tier + "_rank_model"]:

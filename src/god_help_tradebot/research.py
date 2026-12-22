@@ -36,7 +36,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "joint-selection-execution-v40"
+EXECUTION_RULES = "joint-selection-execution-v41"
 MIN_MAIN_TRADES = 5  # one complete main logger batch per evaluation period
 MIN_SIDE_PERIODS = 2  # across the three walk-forward periods, holdout and prospective shadow
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
@@ -55,7 +55,7 @@ STRESS_SCENARIOS = (
     ExecutionStress(share_limit=99_999, capital_multiplier=10),
     ExecutionStress(entry_spread_multiplier=3, entry_partial_fraction=0.25, slippage_bps=10),
 )
-POLICY = {"version": 11, "ranking": ranking_policy.POLICY, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
+POLICY = {"version": 12, "ranking": ranking_policy.POLICY, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
           "minimum_trades": MINIMUMS, "requires_positive_net_pnl": True, "no_worse_drawdown": True,
           "execution_only": False, "requires_flat_promotion": True,
           "signal_bounds": {key: list(value) for key, value in SIGNAL_BOUNDS.items()},
@@ -1452,10 +1452,15 @@ def main() -> None:
             audit = report.get("audit", {})
             recorded = report.get("recorded") or {}
             if args.worker_summary:
+                from .rolling_reviews import compact
+                rolling = recorded.get("baseline_rolling_reviews")
                 print("[execution_research]", json.dumps({
                     "status": report["status"], "tier": report.get("tier"), "reason": report.get("reason"),
+                    "baseline_rolling_reviews": compact(rolling) if rolling else None,
                     "finalist_research": parallel.get("finalist_research", {}).get("status"),
                     "ranking_inputs": parallel.get("ranking_inputs", {}).get("status"),
+                    "signal_learning": {tier: report.get("status") for tier, report in
+                                        parallel.get("signal_learning", {}).items() if isinstance(report, dict)},
                     "ranking_tier": report.get("ranking_tier"),
                     "ranking_evidence": report.get("ranking_evidence"),
                     "parallel_research": {key: parallel.get(key) for key in

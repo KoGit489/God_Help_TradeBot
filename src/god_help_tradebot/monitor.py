@@ -301,6 +301,7 @@ class MonitorLoop:
         self._main_review: dict[tuple[str, str], bool] = {}
         self._fallback_engine = FallbackEngine()
         self._selected_fallback: FallbackPick | None = None
+        self._entry_signals: dict | None = None
         self._fallback_scan_day = performance_store.data.get("fallback_scan_day") if performance_store else None
         self._scan_started_preopen = False
         # Deep confirmations spent this cycle; wide nets stay within budget.
@@ -2621,6 +2622,10 @@ class MonitorLoop:
         }
         if self.config.timed_trailing_mode and self._entry_quote and self._entry_quote.asof:
             campaign["last_depth_at"] = self._entry_quote.asof.isoformat()
+        signals = self._entry_signals
+        if (signals and signals["symbol"] == order.symbol and (signals["tier"] == "fallback") == fallback
+                and signals["side"] == ("short" if order.side == OrderSide.SHORT else "long")):
+            campaign["entry_signals"] = signals
         if fallback and self._selected_fallback and self._selected_fallback.symbol == order.symbol:
             anchor = self._selected_fallback.price_anchor()
             if anchor is not None:
@@ -2994,6 +2999,8 @@ class MonitorLoop:
                                "tier": self._contest_tier, "contenders": list(self._contenders.values())}
                     if self._entry_sizing is not None:
                         payload["sizing"] = self._entry_sizing
+                    if not allocation and self._entry_choice and self._entry_signals:
+                        payload["entry_signals"] = self._entry_signals
                     if self._alternative_trends:
                         # A late background result cannot mutate the finished decision.
                         payload["ranking_trends"] = self._alternative_trends.copy()
@@ -3012,6 +3019,17 @@ class MonitorLoop:
                     logging.getLogger("god_help_tradebot").warning(
                         "[recording_gap] selection inputs: %s", type(error).__name__)
 
+    def _describe_choice(self, tier, pick, side, observed, preferred):
+        self._entry_signals = None
+        if self.config.timed_trailing_mode:
+            try:
+                from .ranking_runtime import describe
+                self._entry_signals = describe(self.config, tier, pick, side, observed or self._snapshot_time(),
+                                               preferred=preferred)
+            except Exception as error:
+                # Missing diagnostics cannot veto an approved entry or affect exits.
+                logging.getLogger("god_help_tradebot").warning("[entry_signals_gap] %s", type(error).__name__)
+
     def _record_ranking(self, when, tier, arm, winner, incumbent, summary):
         """One usable score per tier and session. Retain the first actual switch when one occurs."""
         key = when.astimezone(EASTERN).date().isoformat(), tier
@@ -3028,7 +3046,7 @@ class MonitorLoop:
             self.ranking_decisions.append(row)
             del self.ranking_decisions[:-512]
         summary.events.append(LoopEvent("finalist_ranking", winner,
-                                        f"{tier} arm={'ABCDEFG'[arm]} original_leader={incumbent}"))
+                                        f"{tier} arm={'ABCDEFGH'[arm]} original_leader={incumbent}"))
 
     def _comparison_roster(self, ranked, tier):
         """Keep the first three distinct names per side in pre-check order. No extra broker requests."""
@@ -3146,6 +3164,8 @@ class MonitorLoop:
         """
         self._selection_budget = None
         self._selected_fallback = None
+        self._entry_signals = None
+        observed = preferred = None
         self._research_confirmations = {}
         self._cohort_quotes: dict[str, Quote] = {}
         self._cohort_trends.clear()
@@ -3253,6 +3273,8 @@ class MonitorLoop:
             ):
                 self._main_review.clear()
                 self._note_candidate(key, "selected")
+                self._describe_choice("main", profiled, "short" if direction == "bearish" else "long",
+                                      observed, key == preferred)
                 return profiled, False
             self._note_candidate(key, "confirmation_rejected")
             if (symbol, direction) in self._confirmed_this_poll:
@@ -3355,6 +3377,7 @@ class MonitorLoop:
         if not viable:
             return None
         score, winner = max(viable, key=lambda row: (row[1].strategy != "participation", row[0]))
+        preferred = None
         if self.config.fallback_ranking:
             from .ranking_runtime import fallback_choice
             observed = observed or self._snapshot_time()
@@ -3364,6 +3387,7 @@ class MonitorLoop:
                                      preferred[1].symbol, winner.symbol, summary)
                 score, winner = preferred
         self._selected_fallback = winner
+        self._describe_choice("fallback", winner, winner.side, observed, preferred is not None)
         self._note_candidate((winner.symbol, winner.profile), "selected")
         profile = winner.profile
         summary.events.append(LoopEvent("fallback_entry_candidate", winner.symbol,

@@ -61,7 +61,7 @@ from .screen import (
     screen_prepop_candidates,
 )
 from .webull_history import MAX_M1_KEYS, M1_BUDGET, normalize_symbol
-from .selection_signals import BENCHMARKS, MAX_HISTORY, MIN_HISTORY, SELECTION_RULES, SelectionArchive
+from .selection_signals import BENCHMARKS, MAX_HISTORY, MIN_HISTORY, SELECTION_RULES, SelectionArchive, premarket_rejections
 
 LAB_VERSION = 10
 ENTRY_RULES = "opening-cohort-single-buffered-limit-next-open-v2"
@@ -585,8 +585,16 @@ PRE_BARS = (OPEN_MINUTE - PRE_START) // 5
 HISTORY_LOOKBACK = 20  # calendar days before the decision day: `selection_signals.LOOKBACK` is 21 days from 09:30
 
 
-def premarket_features(folder: Path, budget: Budget | None = None) -> dict[int, list[float]]:
-    """{date ordinal: [window volume, first open, last close]} for each day whose 66 premarket M5 bars are all valid."""
+class _PremarketDay(NamedTuple):
+    volume: float
+    opening: float
+    close: float
+    high_rejected: bool | None
+    low_rejected: bool | None
+
+
+def premarket_features(folder: Path, budget: Budget | None = None) -> dict[int, _PremarketDay]:
+    """One compact record per day with all 66 premarket M5 bars validated."""
     days: dict[int, dict[int, tuple[float, float, float, float, float]]] = {}
     conflicts: set[tuple[int, int]] = set()
     for path in sorted(folder.glob("*.json")):
@@ -603,31 +611,35 @@ def premarket_features(folder: Path, budget: Budget | None = None) -> dict[int, 
             if stamp[1] in day and day[stamp[1]] != values:
                 conflicts.add(stamp)
             day[stamp[1]] = values
-    result: dict[int, list[float]] = {}
+    result: dict[int, _PremarketDay] = {}
     for ordinal, day in days.items():
         if len(day) != PRE_BARS or any((ordinal, minute) in conflicts for minute in day):
             continue
         ordered = [day[minute] for minute in range(PRE_START, OPEN_MINUTE, 5)]
-        result[ordinal] = [sum([bar[4] for bar in ordered]), ordered[0][0], ordered[-1][3]]
+        result[ordinal] = _PremarketDay(sum(bar[4] for bar in ordered), ordered[0][0], ordered[-1][3],
+                                        *premarket_rejections(ordered))
     return result
 
 
-def _feature_days(entry: Any) -> dict[int, list[float]] | None:
+def _feature_days(entry: Any) -> dict[int, _PremarketDay] | None:
     try:
         days = {int(key): value for key, value in entry["days"].items()}
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
     for value in days.values():
-        if not (isinstance(value, list) and len(value) == 3 and all(_finite(item) is not None for item in value)):
+        if not (isinstance(value, list) and len(value) == 5
+                and all(_finite(item) is not None for item in value[:3])
+                and value[0] >= 0 and min(value[1:3]) > 0
+                and all(v is None or type(v) is bool for v in value[3:])):
             return None
-    return days
+    return {day: _PremarketDay(*value) for day, value in days.items()}
 
 
 class PremarketSignals:
-    """`SelectionArchive`'s two opening-time signals, with each symbol's archive read once.
+    """`SelectionArchive`'s opening-time signals, with each symbol's archive read once.
 
     `SelectionArchive` re-parses a symbol's whole archive for every (day, symbol) its small cache cannot hold,
-    which is what used to exhaust the lab's budget. This keeps three numbers per complete premarket window,
+    which is what used to exhaust the lab's budget. This keeps one compact record per complete premarket window,
     caches them by the archive folder's signature, and derives the same values. Only the opening decision
     (the complete 04:00-09:30 window) is supported, which is the only time the lab ranks at.
     """
@@ -647,7 +659,7 @@ class PremarketSignals:
         self._history: dict[tuple[str, int], tuple[float, ...]] = {}
         self._sessions: dict[int, bool] = {}
 
-    def days(self, symbol: str) -> dict[int, list[float]]:
+    def days(self, symbol: str) -> dict[int, _PremarketDay]:
         signature = self.signatures.get(f"{symbol}-M5")
         if signature is None:
             return {}
@@ -693,8 +705,8 @@ class PremarketSignals:
             volumes: list[float] = []
             for back in range(1, HISTORY_LOOKBACK + 1):
                 row = days.get(ordinal - back)
-                if row is not None and row[0] > 0 and self._trading_day(ordinal - back):
-                    volumes.append(row[0])
+                if row is not None and row.volume > 0 and self._trading_day(ordinal - back):
+                    volumes.append(row.volume)
                     if len(volumes) == MAX_HISTORY:
                         break
             found = self._history[key] = tuple(volumes)
@@ -702,6 +714,8 @@ class PremarketSignals:
 
     def features(self, symbol: str, when: datetime) -> dict[str, Any]:
         result: dict[str, Any] = {"same_time_relative_volume": None, "market_relative_strength": None,
+                                  "benchmark_return_pct": None,
+                                  "premarket_high_rejected": None, "premarket_low_rejected": None,
                                   "selection_history_days": 0, "selection_asof": None, "selection_rules": SELECTION_RULES}
         when = when.astimezone(EASTERN)
         session = get_trading_session(when.date())
@@ -713,18 +727,22 @@ class PremarketSignals:
         if current is None:
             return result
         result["selection_asof"] = end.isoformat()
+        result["premarket_high_rejected"] = current.high_rejected
+        result["premarket_low_rejected"] = current.low_rejected
         history = self._prior_volumes(symbol, ordinal)
         result["selection_history_days"] = len(history)
         if len(history) >= MIN_HISTORY:
-            result["same_time_relative_volume"] = current[0] / (sum(history) / len(history))
+            result["same_time_relative_volume"] = current.volume / (sum(history) / len(history))
         returns: list[float] = []
         for benchmark in BENCHMARKS:
             window = self.days(benchmark).get(ordinal)
             if window is None:
                 break
-            returns.append((window[2] / window[1] - 1) * 100)
+            returns.append((window.close / window.opening - 1) * 100)
         if len(returns) == len(BENCHMARKS):
-            result["market_relative_strength"] = (current[2] / current[1] - 1) * 100 - sum(returns) / len(returns)
+            average = sum(returns) / len(returns)
+            result["benchmark_return_pct"] = average
+            result["market_relative_strength"] = (current.close / current.opening - 1) * 100 - average
         return result
 
     def enrich(self, snapshot: MarketSnapshot, when: datetime) -> MarketSnapshot:

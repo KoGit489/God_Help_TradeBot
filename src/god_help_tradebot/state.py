@@ -12,6 +12,7 @@ import logging
 import os
 import time
 import uuid
+from copy import deepcopy
 from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
@@ -19,13 +20,14 @@ from pathlib import Path
 from typing import Any
 
 from .config import EARLIER_EPOCHS, STRATEGY_EPOCH, BotConfig
-from .logger_evidence import (LOGGER_RULES, fallback_metrics, fallback_outcomes, fallback_passed,
+from .logger_evidence import (LOGGER_RULES, MODELED_FEE_PER_SHARE, fallback_metrics, fallback_outcomes, fallback_passed,
                               net_pnl, realized_target, trade_diagnostic)
 from .monitor import ExitPlan
 from .execution_guard import append_event, sync_directory
 from .paper import PaperOrder, Position
 from .peak import SENSITIVITY_LIMIT, PeakParams
 from .risk import MAX_ORDER_QUANTITY
+from .rolling_reviews import summarize_trades
 from .schedule import EASTERN, get_trading_session
 from .topmovers import trade_day
 
@@ -159,10 +161,10 @@ class StateStore:
         self.save(plans)
 
 
-def _epoch_trades(trades: list[dict[str, Any]], section: dict[str, Any]) -> list[dict[str, Any]]:
+def _epoch_trades(trades: list[dict[str, Any]], section: dict[str, Any], *, start: int = 0) -> list[dict[str, Any]]:
     offset = section["trade_offset"]
     carried = set(section.get("carried_trade_ids", []))
-    return [trade for trade in trades[:offset] if trade["trade_id"] in carried] + trades[offset:]
+    return [trade for trade in trades[start:offset] if trade["trade_id"] in carried] + trades[max(offset, start):]
 
 
 def _validate_allocation_metadata(record: dict[str, Any]) -> None:
@@ -239,6 +241,7 @@ def _validate_top_movers(section: Any, trades: list[dict[str, Any]]) -> None:
 class EquityPerformanceStore:
     def __init__(self, path: str | Path, account_id: str) -> None:
         self.path = Path(path)
+        self._rolling_dirty = False
         self.data = {
             "version": 1, "account_id": account_id, "trades": [], "reviews": [],
             "active": {}, "orders": {}, "fills": {}, "adaptive": {},
@@ -419,6 +422,9 @@ class EquityPerformanceStore:
                     self._validate_entry_reviews(daily)
                 if self.data["top_movers"] is not None:
                     _validate_top_movers(self.data["top_movers"], loaded["trades"])
+                # Old logs do not need migration. Rebuild derived data in memory
+                # even if an obsolete or edited snapshot was present in a seed.
+                self._refresh_rolling_reviews()
             except (OSError, ValueError, TypeError, KeyError, InvalidOperation) as error:
                 raise RuntimeError("Equity performance ledger unreadable or belongs to another account; reconcile before startup") from error
         else:
@@ -426,7 +432,23 @@ class EquityPerformanceStore:
                 raise RuntimeError("Missing paper ledger with prior activity. Reconcile before startup.")
             self.save()
 
+    def _refresh_rolling_reviews(self) -> None:
+        self.data.pop("rolling_reviews", None)
+        if (self.data["daily_reviews"] or {}).get("strategy") != STRATEGY_EPOCH:
+            return
+        try:
+            self.data["rolling_reviews"] = self.rolling_reviews()
+        except Exception as error:
+            # A failed diagnostic must neither retain a stale verdict nor
+            # prevent the authoritative fill, review or board from committing.
+            logging.getLogger("god_help_tradebot").warning("[rolling_reviews_gap] %s", type(error).__name__)
+
     def save(self) -> None:
+        if self._rolling_dirty:
+            # Live settlements and board grades publish together with the new
+            # snapshot. Disposable replay ledgers defer save until final flush.
+            self._refresh_rolling_reviews()
+            self._rolling_dirty = False
         self.path.parent.mkdir(parents=True, exist_ok=True)
         _publish(self.path, json.dumps(self.data, indent=2) + "\n")
 
@@ -450,9 +472,14 @@ class EquityPerformanceStore:
         for order in orders:
             self.track_order(order, role, _batch=True, **meta)
             self.data["orders"][order.client_order_id]["submitted_at"] = now.isoformat()
-            if role == "ENTRY" and campaign and "budget" in campaign:
-                # Preserve the original budget even if a cancellation races the first fill.
-                self.data["orders"][order.client_order_id]["allocation_budget_usd"] = str(campaign["budget"])
+            if role == "ENTRY" and campaign:
+                # Preserve decision-time facts even if a cancellation races the first fill.
+                record = self.data["orders"][order.client_order_id]
+                if "budget" in campaign:
+                    record["allocation_budget_usd"] = str(campaign["budget"])
+                signals = campaign.get("entry_signals")
+                if isinstance(signals, dict) and signals:
+                    record["entry_signals"] = deepcopy(signals)
         self.save()
         for key in ids:
             append_event(self.path.with_suffix(".orders.log"), key, self.data["orders"][key], "intent", now)
@@ -529,6 +556,7 @@ class EquityPerformanceStore:
         self.data["loss_adaptive"] = {}
         self.data["loss_refinement_history"] = []
         self.data["top_movers"] = None
+        self._rolling_dirty = True
         if previous is None or previous.get("strategy") not in EARLIER_EPOCHS[1:]:
             self.data["profit_reserve_usd"] = "0.00"
         self.data["execution_refinements"]["active"] = None
@@ -539,11 +567,22 @@ class EquityPerformanceStore:
             self.data.pop("pause_reason", None)
         self.save()
 
-    def review_trades(self) -> list[dict[str, Any]]:
+    def review_trades(self, *, start: int = 0) -> list[dict[str, Any]]:
         daily = self.data["daily_reviews"]
         if daily is None:
-            return self.data["trades"]
-        return [trade for trade in _epoch_trades(self.data["trades"], daily) if self.win_review_eligible(trade)]
+            return self.data["trades"][start:] if start else self.data["trades"]
+        return [trade for trade in _epoch_trades(self.data["trades"], daily, start=start)
+                if self.win_review_eligible(trade)]
+
+    def rolling_reviews(self, *, start: int = 0,
+                        fee_per_share: Decimal = MODELED_FEE_PER_SHARE) -> dict[str, Any]:
+        """A read-only view. The absolute start cursor can exclude pre-replay seed trades."""
+        if type(start) is not int or not 0 <= start <= len(self.data["trades"]):
+            raise ValueError("invalid rolling review cursor")
+        trades = self.review_trades(start=start)
+        section = self.data.get("top_movers")
+        tracked = {t["trade_id"] for t in self.top_mover_trades()} if section is not None else None
+        return summarize_trades(trades, (section or {}).get("results", {}), tracked, fee_per_share)
 
     def win_review_eligible(self, trade: dict[str, Any]) -> bool:
         """All actual outcomes from the band entry policy count, including adverse market fills."""
@@ -636,8 +675,12 @@ class EquityPerformanceStore:
                     trade["fallback"] = True
                 allocation = self.data.get("allocation")
                 budget = (tracked or {}).get("allocation_budget_usd")
+                signals = (tracked or {}).get("entry_signals")
                 if allocation and allocation["key"] == key and allocation["symbol"] == order.symbol:
                     budget = allocation["budget"]
+                    signals = signals or allocation.get("entry_signals")
+                if isinstance(signals, dict) and signals:
+                    trade["entry_signals"] = deepcopy(signals)
                 if budget is not None:
                     trade.update(allocation_budget_usd=str(budget), entry_chunks=0)
                 if journaled and (submitted := datetime.fromisoformat(tracked["submitted_at"])).astimezone(
@@ -767,6 +810,8 @@ class EquityPerformanceStore:
             reviews.append(review)
         if completed and not daily:
             reviews.extend(self._review_fallback(now))
+        if completed and daily:
+            self._rolling_dirty = True
         if completed or reviews or self.data["paused"] or recovered_fill_pause:
             self.save()
         return completed, reviews
@@ -943,6 +988,7 @@ class EquityPerformanceStore:
         section = {"started_at": now.isoformat(), "trade_offset": offset, "results": {},
                    "list": [], "top3": [], "research_floor": {"list": 0, "top3": 0}, "floor_history": []}
         self.data["top_movers"] = section
+        self._rolling_dirty = True
         self.save()
         return section
 
@@ -984,6 +1030,7 @@ class EquityPerformanceStore:
             "day": trade_day(trade).isoformat(), "graded_at": now.isoformat(),
         }
         reviews = self._review_top_movers(now)
+        self._rolling_dirty = True
         self.save()
         return reviews
 
