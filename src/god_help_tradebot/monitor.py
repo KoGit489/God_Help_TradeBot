@@ -211,6 +211,10 @@ class MonitorLoop:
         from .market_context import Tracker, load_sectors
         self._market_history = Tracker()
         self._market_context = {}
+        from .selection_review import Review
+        self._quality = Review()
+        self._quality_scan = {}
+        self._scan_observed: datetime | None = None
         self._sectors = load_sectors(recorder.data_dir) if getattr(recorder, "data_dir", None) else {}
         from .excursions import CampaignPaths
         self.campaign_paths = CampaignPaths() if self.config.timed_trailing_mode else None
@@ -2843,15 +2847,18 @@ class MonitorLoop:
                 self._main_review.clear()
                 return
             from .selection_signals import validate, validate_reach, without_reach, without_signals
+            # Anchor time-dependent inputs, context and recording to one scan clock.
+            # Broker freshness, session windows and submission still use the live clock.
+            observed = self._snapshot_time()
             checked = []
             for snapshot in snapshots:
                 try:
-                    snapshot = validate(snapshot, self._snapshot_time())
+                    snapshot = validate(snapshot, observed)
                 except ValueError as error:
                     summary.events.append(LoopEvent("selection_signal_wait", snapshot.symbol, str(error)))
                     snapshot = without_signals(snapshot)
                 try:
-                    checked.append(validate_reach(snapshot, self._snapshot_time()))
+                    checked.append(validate_reach(snapshot, observed))
                 except ValueError as error:
                     summary.events.append(LoopEvent("reach_evidence_wait", snapshot.symbol, str(error)))
                     checked.append(without_reach(snapshot))
@@ -2859,15 +2866,19 @@ class MonitorLoop:
             if self.config.timed_trailing_mode:
                 try:
                     self._market_context = self._market_history.observe(
-                        snapshots, self._snapshot_time(), sectors=self._sectors)
+                        snapshots, observed, sectors=self._sectors)
                 except Exception as error:
                     self._market_context = {}
                     logging.getLogger("god_help_tradebot").warning("[market_context_gap] %s", type(error).__name__)
-            self._record(snapshots)
+            self._record(snapshots, observed=observed)
 
             fallback_offset = self._fallback_quote_offset
             with self._record_selection():
-                chosen = self._select_candidate(snapshots, summary)
+                self._scan_observed = observed
+                try:
+                    chosen = self._select_candidate(snapshots, summary)
+                finally:
+                    self._scan_observed = None
                 if chosen is None:
                     if self.config.daily_peak_mode and self._fallback_quote_offset > fallback_offset:
                         continue  # earlier fallback entry: examine the next page of the pool this poll
@@ -2878,7 +2889,7 @@ class MonitorLoop:
                     if self.config.timed_trailing_mode:
                         if not self._scan_started_preopen or chosen[1]:
                             return
-                        self._opening_pick = (min(now, self._snapshot_time()), chosen[0], snapshots)
+                        self._opening_pick = (min(now, observed), chosen[0], snapshots)
                         self._prepared_contenders = self._contenders
                     self._arm_prepop(chosen, today, summary)
                     return
@@ -2929,6 +2940,7 @@ class MonitorLoop:
         return True
 
     def _record(self, snapshots: list[MarketSnapshot], *,
+                observed: datetime | None = None,
                 prepared: tuple[datetime, list[MarketSnapshot]] | None = None) -> None:
         """Persist this cycle's decision data for later study (best effort)."""
         if self.recorder is None:
@@ -2936,7 +2948,7 @@ class MonitorLoop:
         if (self.config.timed_trailing_mode and self.performance_store is not None
                 and hasattr(self.recorder, "record_review_seed")):
             try:
-                self.recorder.record_review_seed(self._now(), self.performance_store, self._base_confirmation_score)
+                self.recorder.record_review_seed(observed or self._now(), self.performance_store, self._base_confirmation_score)
             except (OSError, TypeError, ValueError) as error:
                 logging.getLogger("god_help_tradebot").warning("[recording_gap] review seed: %s", type(error).__name__)
         quotes = [
@@ -2952,10 +2964,10 @@ class MonitorLoop:
             for symbol, _ in work:
                 priority.setdefault(symbol, len(priority))
             watched = sorted(snapshots, key=lambda row: priority.get(row.symbol, len(priority)))
-            self._record_step(watched, quotes)
+            self._record_step(watched, quotes, observed)
             shadow = getattr(self.recorder, "shadow", None)
             if shadow is not None and self._scan_started_preopen:
-                self._shadow_scan_at = self._now()
+                self._shadow_scan_at = observed or self._now()
                 if hasattr(shadow, "prefetch"):
                     try:
                         shadow.prefetch(self._shadow_scan_at, watched)
@@ -2964,7 +2976,7 @@ class MonitorLoop:
             elif shadow is not None:
                 try:
                     when = self._now()
-                    observed, roster = prepared or (when, snapshots)
+                    observed, roster = prepared or (observed or when, snapshots)
                     nominations = self._ranked_profiles(roster) if prepared else ranked
                     shadow.observe(when, observed, nominations, roster, self.config)
                     if hasattr(shadow, "expand"):
@@ -2973,7 +2985,7 @@ class MonitorLoop:
                     logging.getLogger("god_help_tradebot").warning(
                         "[shadow_gap] roster unavailable (%s)", type(error).__name__)
         else:
-            self._record_step(snapshots, quotes)
+            self._record_step(snapshots, quotes, observed)
 
     @contextmanager
     def _record_selection(self, *, allocation: bool = False) -> Iterator[None]:
@@ -3010,6 +3022,8 @@ class MonitorLoop:
                             if row["symbol"] not in checked and fresh(seen, when, ENTRY_CHAIN_SECONDS)]
                     payload = {"version": 1, "stages": self._decision_stages, "entry": self._entry_choice,
                                "tier": self._contest_tier, "contenders": list(self._contenders.values())}
+                    if not allocation and self._quality_scan:
+                        payload["quality"] = self._quality_scan
                     if self._entry_sizing is not None:
                         payload["sizing"] = self._entry_sizing
                     if not allocation and self._entry_choice and self._entry_signals:
@@ -3032,13 +3046,18 @@ class MonitorLoop:
                     logging.getLogger("god_help_tradebot").warning(
                         "[recording_gap] selection inputs: %s", type(error).__name__)
 
-    def _describe_choice(self, tier, pick, side, observed, preferred):
+    def quality_review(self):
+        return self._quality.report()
+
+    def _describe_choice(self, tier, pick, side, observed, preferred, assessment=None):
         self._entry_signals = None
         if self.config.timed_trailing_mode:
             try:
                 from .adaptive_runtime import describe
                 self._entry_signals = describe(self.config, tier, pick, side, observed or self._snapshot_time(),
                                                preferred=preferred, context=self._market_context)
+                if self._entry_signals and assessment:
+                    self._entry_signals["quality"] = assessment
             except Exception as error:
                 # Missing diagnostics cannot veto an approved entry or affect exits.
                 logging.getLogger("god_help_tradebot").warning("[entry_signals_gap] %s", type(error).__name__)
@@ -3102,11 +3121,12 @@ class MonitorLoop:
             return
         self._record_step([], quotes)
 
-    def _record_step(self, snapshots: list[MarketSnapshot], quotes: list[Quote]) -> None:
+    def _record_step(self, snapshots: list[MarketSnapshot], quotes: list[Quote],
+                     observed: datetime | None = None) -> None:
         if self.recorder is None:
             return
         try:
-            now = self._now()
+            now = observed or self._now()
             peak_inputs = {q.symbol: self._peak_inputs[q.symbol] for q in quotes
                            if q.symbol in self._peak_inputs and
                            0 <= now.timestamp() - self._peak_inputs[q.symbol]["asof"] <= 5}
@@ -3166,6 +3186,38 @@ class MonitorLoop:
         )
         return self._discovery_cache
 
+    def _quality_order(self, work, ranked, priority, observed, summary):
+        """Assess the incumbent even when no three-name challenger can run."""
+        from . import candidate_quality, selection_review
+        assessments, rows, eligible = {}, [], []
+        for key in work:
+            item = ranked[key]
+            side = "short" if self._profile_side(key[1]) == "bearish" else "long"
+            assessment = candidate_quality.main(item.candidate.snapshot, side, observed, self._market_context)
+            assessments[key] = assessment
+            rows.append((key[0], side, assessment))
+            if not assessment["defer"]:
+                eligible.append(item)
+        if len(eligible) < len(work):
+            deferred = list(dict.fromkeys(symbol for symbol, _, q in rows if q["defer"]))
+            summary.events.append(LoopEvent(
+                "quality_deferred", deferred[0],
+                f"{len(deferred)} extended main name(s) consumed measured range without verified acceleration; "
+                + ("checking remaining contenders" if eligible else "rescan until scheduled fallback")))
+
+        def score(item):
+            key = item.candidate.snapshot.symbol, item.profile
+            return selection_review.adjusted(item.candidate.score, assessments[key])
+
+        # Stable ties retain the original order. Restore both mover priorities
+        # and carried confirmations above the modified objective.
+        if any(q["multiplier"] < 1 for q in assessments.values()):
+            eligible = self._apply_mover_levels(sorted(eligible, key=score, reverse=True))
+        ordered = sorted(((p.candidate.snapshot.symbol, p.profile) for p in eligible), key=priority)
+        self._quality_scan = self._quality.record("main", rows, observed, work[0][0],
+                                                  ordered[0][0] if ordered else None)
+        return ordered, assessments
+
     def _select_candidate(
         self,
         snapshots: list[MarketSnapshot],
@@ -3178,6 +3230,8 @@ class MonitorLoop:
         self._selection_budget = None
         self._selected_fallback = None
         self._entry_signals = None
+        self._quality_scan = {}
+        assessments = {}
         observed = preferred = None
         self._research_confirmations = {}
         self._cohort_quotes: dict[str, Quote] = {}
@@ -3197,7 +3251,7 @@ class MonitorLoop:
                          and Decimal(str(snapshot.price)) <= budget]
         today = self._now().astimezone(EASTERN).date().isoformat()
         if self.config.timed_trailing_mode and not self._scan_started_preopen and self._core_session_open():
-            observed = self._snapshot_time()
+            observed = self._scan_observed or self._snapshot_time()
             level = self.performance_store.fallback_tightening_level if self.performance_store else 0
             picks = self._fallback_engine.rank(snapshots, observed, self.config, level=level,
                                                allow_shorts=self.allow_shorts)
@@ -3234,9 +3288,12 @@ class MonitorLoop:
             return key not in carried, (key[0], self._profile_side(key[1])) not in self._confirmed_last_poll
 
         work = sorted((key for key in ranked if not carried.get(key)), key=priority)
+        if self.config.timed_trailing_mode and self.config.paper_mode and work:
+            observed = observed or self._scan_observed or self._snapshot_time()
+            work, assessments = self._quality_order(work, ranked, priority, observed, summary)
         if self.config.timed_trailing_mode and self.config.main_ranking:
             from .adaptive_runtime import main_choice
-            observed = self._snapshot_time()
+            observed = observed or self._scan_observed or self._snapshot_time()
             preferred = main_choice(work, ranked, priority, self.config, observed, self._market_context)
             if preferred is not None:
                 self._record_ranking(observed, "main", self.config.main_ranking, preferred[0], work[0][0], summary)
@@ -3290,7 +3347,7 @@ class MonitorLoop:
                 self._main_review.clear()
                 self._note_candidate(key, "selected")
                 self._describe_choice("main", profiled, "short" if direction == "bearish" else "long",
-                                      observed, key == preferred)
+                                      observed, key == preferred, assessments.get(key))
                 return profiled, False
             self._note_candidate(key, "confirmation_rejected")
             if (symbol, direction) in self._confirmed_this_poll:
@@ -3363,6 +3420,17 @@ class MonitorLoop:
         """Compare fresh books for distinct names. Keep searching if a book cannot trade."""
         if not picks:
             return None
+        assessments = {}
+        if self.config.timed_trailing_mode and self.config.paper_mode:
+            from . import candidate_quality, selection_review
+            observed = observed or self._scan_observed or self._snapshot_time()
+            # Preserve the original slate in shadow. Apply the same room check
+            # before spending depth requests and again to the independent
+            # execution score. A discount never compounds on the same score.
+            assessments = {(p.symbol, p.profile): candidate_quality.fallback(p, observed, self._market_context)
+                           for p in picks}
+            picks = sorted(picks, key=lambda p: (p.strategy == "participation",
+                           -selection_review.adjusted(p.score, assessments[p.symbol, p.profile])))
         start = self._fallback_quote_offset % len(picks)
         self._comparison_roster(((p.symbol, p.profile, p.side) for p in picks[start:]), "fallback")
         viable = []
@@ -3392,7 +3460,21 @@ class MonitorLoop:
         self._fallback_quote_offset = 0 if viable or start + checked >= len(picks) else start + checked
         if not viable:
             return None
-        score, winner = max(viable, key=lambda row: (row[1].strategy != "participation", row[0]))
+        def priority(row):
+            return row[1].strategy != "participation", row[0]
+
+        if assessments:
+            before = max(viable, key=priority)[1].symbol
+            rows, rescored = [], []
+            for score, pick in viable:
+                assessment = assessments[pick.symbol, pick.profile]
+                rows.append((pick.symbol, pick.side, assessment))
+                rescored.append((selection_review.adjusted(score, assessment), pick))
+            # Never veto a fallback, including mandatory participation.
+            viable = rescored
+            self._quality_scan = self._quality.record("fallback", rows, observed, before,
+                                                      max(viable, key=priority)[1].symbol)
+        score, winner = max(viable, key=priority)
         preferred = None
         if self.config.fallback_ranking:
             from .adaptive_runtime import fallback_choice
@@ -3403,7 +3485,8 @@ class MonitorLoop:
                                      preferred[1].symbol, winner.symbol, summary)
                 score, winner = preferred
         self._selected_fallback = winner
-        self._describe_choice("fallback", winner, winner.side, observed, preferred is not None)
+        self._describe_choice("fallback", winner, winner.side, observed, preferred is not None,
+                              assessments.get((winner.symbol, winner.profile)))
         self._note_candidate((winner.symbol, winner.profile), "selected")
         profile = winner.profile
         summary.events.append(LoopEvent("fallback_entry_candidate", winner.symbol,

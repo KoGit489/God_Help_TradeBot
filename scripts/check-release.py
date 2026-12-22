@@ -20,7 +20,8 @@ SMOKE = ["tests/test_execution_guard.py", "tests/test_maintenance_tracking.py", 
          "tests/test_adaptive_learning.py",
          "tests/test_research_quality.py", "tests/test_capture_audit.py", "tests/test_opening_archive.py",
          "tests/test_history_recovery.py", "tests/test_history_backfill.py",
-         "tests/test_rolling_reviews.py"]
+         "tests/test_rolling_reviews.py", "tests/test_candidate_quality.py", "tests/test_selection_review.py",
+         "tests/test_bracket_research.py", "tests/test_recorded_integrity.py", "tests/test_cohort_audit.py"]
 
 
 def run(mode):

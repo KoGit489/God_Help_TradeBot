@@ -49,6 +49,11 @@ def test_partial_coverage_supplies_only_individual_training_inputs(tmp_path, tie
     report = _recover(data, tier)
     assert report["status"] == "audited"
     assert report["coverage"]["measured"] == 1 and report["coverage"]["offered"] == 6
+    buckets = list(report["coverage"]["quality_outcomes"][side].values())
+    assert sum(c["nominated"] for c in buckets) == 3
+    assert sum(c["target"] for c in buckets) == sum(c["positive"] for c in buckets) == 1
+    assert sum(c["unmeasured"] for c in buckets) == 2
+    assert "assessment" not in report["rows"][0]
     assert report["coverage"]["by_direction"][side]["first_three"]["missing_rate"] == pytest.approx(2/3)
     assert not report["promotion_eligible"]
     result, = report["rows"]

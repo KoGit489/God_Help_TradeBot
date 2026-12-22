@@ -122,7 +122,6 @@ def _stock(archive, symbol, first_seen, config, markets, *, earlier=None):
     volumes = deque(maxlen=MAX_HISTORY)
     fallback = fallback_history.StockHistory()
     clocks = opening_archive.Stock(archive.root, symbol)
-    adaptive = []
     i = 0
     while i < len(times):
         local = datetime.fromtimestamp(times[i], EASTERN)
@@ -193,14 +192,7 @@ def _stock(archive, symbol, first_seen, config, markets, *, earlier=None):
                     if entries or alternatives or short_strength is not None:
                         inputs = finalist_inputs(pre, cutoff, readings, config)
 
-        projected = None
         dated = bool(known or earlier and day.isoformat() > earlier)
-        # The old range proxy retains its original dated roster. New names
-        # must pass the fixed 09:25 profile reconstruction separately.
-        if known and gate:
-            projected = adaptive_history.opening(
-                symbol, gate, cutoff, pre, readings, markets[cutoff],
-                len([v for v, _ in prior_volume if v is not None]))
         # Current-day OHLC cannot influence eligibility, ranking or feature availability above.
         path = _prints(times, values, bell, end)
         final = _prints(times, values, end, end + INTERVAL).get(end.timestamp())
@@ -210,7 +202,9 @@ def _stock(archive, symbol, first_seen, config, markets, *, earlier=None):
                 markets[when] = _market(archive, when)
             return markets[when]
 
-        average, prefix = clocks.add(bell, end, full_pre, close, path, final, dated, config, market)
+        # All main training candidates are projected together, after source
+        # reconciliation. The frozen incumbent studies below are independent.
+        clocks.add(bell, end, full_pre, close, path, final, dated, config, market)
         fallback.add(archive, symbol, path, bell, end, known, close,
                      median(ranges) if len(ranges) >= MIN_HISTORY else None, markets, config)
         opening = path.get(bell.timestamp())
@@ -242,14 +236,6 @@ def _stock(archive, symbol, first_seen, config, markets, *, earlier=None):
                             excluded = (reason if known else "unknown_sighting" if not first_seen else
                                         "same_day_sighting" if day.isoformat() == first_seen else "future_sighting")
                             early_exclusions.append((day.isoformat(), side, excluded))
-        if projected is not None and prefix:
-            # The legacy study below still requires a complete path. Only the
-            # auxiliary training stream may use a resolved event before a gap.
-            event = prefix[opening_archive.SIDES.index(gate)]
-            if average and readings["premarket_volume"] > 0:
-                ratio = readings["premarket_volume"] / average
-                projected["relative_volume"] = ratio / (1 + ratio)
-            adaptive.append(dict(projected, outcome=event.result, evidence=event.evidence))
         if readings:
             observations.append(Observation(day.isoformat(), symbol, known,
                                             decision.model if decision else None, decision.score if decision else 0.,
@@ -259,7 +245,7 @@ def _stock(archive, symbol, first_seen, config, markets, *, earlier=None):
     return dict(coverage=coverage, available=available, attribution=missing, moments=stats, rows=observations,
                 contrasts=contrasts, matched=matched, early_exclusions=early_exclusions,
                 fallback_days=fallback.days, fallback_records=fallback.records,
-                adaptive_scans=adaptive + fallback.adaptive, opening_frames=clocks.frames)
+                adaptive_scans=fallback.adaptive, opening_frames=clocks.frames)
 
 
 def _results(rows, side):
@@ -465,20 +451,11 @@ def _build(webull: Path, seconds: float) -> dict:
     known_days = {r.day for r in rows if r.after_sighting}
     discovery, finalists = opening_discovery.compare(rows, early_exclusions, MIN_TRAIN_DAYS)
     training = {}
-    profile = opening_archive.report(webull, frames, config, signatures, rules, deadline, training=training)
+    profile = opening_archive.report(webull, frames, config, signatures, rules, deadline,
+                                     training=training, first_seen=seen)
     if profile["status"] == "measured":
-        # Prefer a verified profile to a gap-direction guess. A merged source
-        # replaces the whole name even when a conflict leaves no usable row.
-        replaced = training["replaced"] | {(r["day"], r["symbol"]) for r in training["additions"]}
-        for key, roster in adaptive.rosters.items():
-            if key[1] == "main":
-                roster[:] = [r for r in roster if (key[0], r["symbol"]) not in replaced]
+        # Never publish a partial day or let a repaired symbol change gates.
         adaptive.add(training["additions"])
-    else:
-        # Do not seal unverified legacy observations while a repair is pending.
-        for key in list(adaptive.rosters):
-            if key[1] == "main":
-                del adaptive.rosters[key]
     report.update(status="measured", _adaptive_scans=adaptive.records(all_names=True),
                   opening_archive=profile,
                   coverage=dict(coverage), feature_count=len(FIELDS), horizons_minutes=list(WINDOWS),

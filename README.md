@@ -19,6 +19,14 @@ The sandbox strategy (`dual-session-v4`) seeks one paper trade every trading day
   it favors candidates whose movement from the open and relative strength
   support keeping a gain. Both scores use information available before entry.
   Neither score is a probability of reaching the target.
+- **Remaining movement.** Every main contender, even a sole candidate, gets
+  a directional check before confirmation. If it has consumed the smaller of
+  its two measured ranges and moved at least 30% in the trade direction from
+  both the relevant extreme (scaled by the scan price) and the prior close,
+  the bot waits for another scan unless consecutive observations confirm
+  acceleration. The regular fallback window still opens on schedule.
+  [Decision checks and replay evidence](SELECTION_DIAGNOSTICS.md#directional-quality-and-replay)
+  describes how to verify decisions, exclusions and simulated exits.
 - **Historical price study.** The original 173-ticker archive had just 5 targets
   in 17 qualifying gap-ups and 0 in 6 qualifying gap-downs. For the expanded sample,
   see `research/webull/backfill-study.json` and the `historical_prices` section of
@@ -90,6 +98,8 @@ The sandbox strategy (`dual-session-v4`) seeks one paper trade every trading day
   Within a point on the target score, a second score favors holding a gain
   through the close. Fresh quotes update the ranking for price drift, costs
   and how much of the budget the visible book could cover.
+  Estimated room for a 4% move can change which names get book checks and
+  the ordering of tradable books. It cannot eliminate a fallback candidate.
   Confirmed setups lose eligibility if the entire book crosses back through their
   price boundary. Validation repeats at submission and on later chunks, even after a restart.
   The mandatory participation choice has no pattern requirement.

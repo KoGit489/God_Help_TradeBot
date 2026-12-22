@@ -105,6 +105,7 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
     parallel = shadow_summary(root)
     from .learning_audit import summary as learning_summary
     report["adaptive_learning"] = learning_summary(parallel, inventory)
+    report["paper_bracket_research"] = parallel.get("bracket_research", {})
     if parallel:
         report["parallel_research"] = parallel
         log("adaptive_learning", f"{report['adaptive_learning']['status']} | "
@@ -124,6 +125,8 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
         if days:
             base = pipeline.replay_window(days, config, starting_cash=starting_cash)
             report["baseline"] = base
+            report["baseline_bracket_research"] = base.get("bracket_research", {})
+            report["baseline_quality_review"] = base.get("quality_review", {})
             if base.get("rolling_reviews"):
                 log("lab_execution", f"rolling reviews={compact(base['rolling_reviews'])}")
             from .validation_health import execution_fit

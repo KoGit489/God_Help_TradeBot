@@ -227,6 +227,7 @@ def _watch(days, report, comparison, table):
 
 
 def _coverage(days):
+    from .selection_review import combine
     counts = Counter()
     utilization, book = Counter(), Counter()
     by_source = {}
@@ -247,7 +248,7 @@ def _coverage(days):
         for band in groups.values():
             band["missing_rate"] = 1-band["measured"]/band["offered"] if band["offered"] else None
     return dict(sessions=counts, by_direction=lanes, counts=book, utilization=utilization,
-                by_source=by_source, latest_delivery=delivery)
+                by_source=by_source, latest_delivery=delivery, quality_outcomes=combine(days))
 
 
 def _runner_forecast(days):
@@ -358,6 +359,9 @@ def execution_review(traces):
         counts.update(entries=1, targets=int(row.get("realized_target") is True),
                       positive=int(row.get("net_positive") is True),
                       preferred=int(row.get("ranking_preferred") is True))
+        if row.get("quality"):
+            from .selection_review import band
+            counts["quality_" + band(row["quality"])] += 1
         counts.update(k for k in FIELDS if (row.get("market") or {}).get(k) is not None)
     return dict(promotion_eligible=False, tiers=groups)
 
@@ -397,6 +401,7 @@ def summary(parallel, recorded):
             candidate_for_replay=report.get("candidate_for_replay", False),
             auxiliary_rows=report.get("auxiliary_rows", 0), first_possible_cutoff=report.get("first_possible_cutoff"),
             deliveries=report.get("deliveries"), protocol=report.get("protocol"), comparison=report.get("comparison"),
+            quality_outcomes=report.get("coverage", {}).get("quality_outcomes"),
             blockers=report.get("coverage", {}).get("counts"), ablation=report.get("ablation"),
             sides={s: dict(days=item["days"], reasons=item["reasons"], effective=item["effective_contrasts"],
                            contrasts=item.get("contrast_days"), difficulty=item.get("difficulty"),

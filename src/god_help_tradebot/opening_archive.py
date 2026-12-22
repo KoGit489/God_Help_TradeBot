@@ -8,25 +8,26 @@ from __future__ import annotations
 from collections import Counter, defaultdict, deque
 from dataclasses import replace
 from datetime import date, datetime, timedelta
-from math import isclose
+from math import isclose, isfinite
 from sqlite3 import Error as DatabaseError
 from statistics import mean, median
 from time import monotonic
 from typing import NamedTuple
 from zlib import error as CompressionError
 
-from . import signal_features
+from . import candidate_quality, cohort_audit, signal_features
 from .locked_validation import digest
 from .reach_study import _bounds, _outcome, _prints
 from .research import read_json, write_json
 from .schedule import EASTERN
-from .screen import (MarketSnapshot, REACH_MIN_PREMARKET_RANGE, REACH_MIN_PRIOR_RANGE,
+from .screen import (MarketSnapshot, PREPOP_MAX_CHANGE_PERCENT, PREPOP_MIN_CHANGE_PERCENT,
+                     PREPOP_MIN_RELATIVE_VOLUME, REACH_MIN_PREMARKET_RANGE, REACH_MIN_PRIOR_RANGE,
                      rank_opening_profiles, reach_ready)
 from .selection_signals import (INTERVAL, LOOKBACK, MAX_HISTORY, MIN_HISTORY, REACH_MIN_SESSION_FRACTION,
                                 REACH_RULES, SELECTION_RULES, premarket_rejections, reach_cutoff, validate,
                                 validate_reach)
 
-RULES = "opening-clock-profile-audit-v4"
+RULES = "opening-clock-profile-audit-v5"
 CLOCKS = (-15, -5, 0)
 SIDES = ("long", "short")
 
@@ -124,11 +125,14 @@ class Frame(NamedTuple):
     history: int
     rejection: tuple[bool | None, bool | None]
     labels: tuple
+    premarket_open: float | None = None
+    previous_close: float | None = None
 
-    def snapshot(self, when):
+    def snapshot(self, when, *, opening=None):
         return MarketSnapshot(
             self.symbol, self.price, self.gap, self.volume, self.average,
             self.price, self.price, self.low, self.high, live_quote_available=False,
+            open_price=opening, previous_close=self.previous_close,
             same_time_relative_volume=self.matched, market_relative_strength=self.strength,
             benchmark_return_pct=self.market, selection_asof=when.isoformat(), selection_rules=SELECTION_RULES,
             selection_history_days=self.history, premarket_high_rejected=self.rejection[0],
@@ -157,8 +161,9 @@ class Stock:
             last = pre.get((when-INTERVAL).timestamp())
             if last is None:
                 continue
-            bars = [b for t, b in pre.items() if t < when.timestamp()]
-            count = (when-when.replace(hour=4, minute=0))/INTERVAL
+            start_pre = when.replace(hour=4, minute=0)
+            bars = [pre[t] for t in sorted(pre) if start_pre.timestamp() <= t <= (when-INTERVAL).timestamp()]
+            count = (when-start_pre)/INTERVAL
             volume = sum(b[4] for b in bars)
             if len(bars) == count:
                 matched[minutes] = volume
@@ -181,9 +186,13 @@ class Stock:
                 labels[start] = tuple(label(path, start, end, side, config,
                                              finer=lambda t: _minutes(self.root, self.symbol, t, end))
                                       for side in SIDES)
+            # This proxy requires an actual 04:00 print. Never substitute
+            # an arbitrary first surviving candle or the future 09:30 open.
+            first = pre.get(start_pre.timestamp())
             self.frames.append(Frame(bell.date().isoformat(), minutes, self.symbol, last[3],
                                      (last[3]/close[3]-1)*100, int(volume), average, low, high, prior,
-                                     benchmark, ratio, strength, len(values), rejected, labels[start]))
+                                     benchmark, ratio, strength, len(values), rejected, labels[start],
+                                     first[0] if first and first[4] > 0 else None, close[3]))
         if pre or path or final:
             count = (end-bell)/INTERVAL
             daily_total = None
@@ -227,6 +236,22 @@ def _boards(snaps, when, source, boards):
     return ranks
 
 
+def _exclusion(s, config, cohort):
+    """First identifiable blocker. Do not infer a missing input from the outcome."""
+    if cohort != "range_only":
+        return None if cohort == "eligible" else cohort
+    if not s.average_volume:
+        return "missing_average_volume"
+    if s.volume < config.min_average_volume:
+        return "low_volume"
+    prepop = PREPOP_MIN_CHANGE_PERCENT <= s.change_percent <= PREPOP_MAX_CHANGE_PERCENT
+    if s.relative_volume < (PREPOP_MIN_RELATIVE_VOLUME if prepop else config.min_relative_volume):
+        return "low_relative_volume"
+    if abs(s.change_percent) > config.momentum_max_change_percent:
+        return "missing_continuation_open" if s.open_price is None else "continuation_or_profile_gate"
+    return "other_profile_gate"
+
+
 def _freeze(snaps, when, bell, config, source, *, ranks=None):
     """Rank the whole observable board, keeping one row per ticker and poll."""
     candidates, profiles = {}, defaultdict(list)
@@ -248,6 +273,7 @@ def _freeze(snaps, when, bell, config, source, *, ranks=None):
         side = _side(profile) if profile else None
         gap = "long" if s.change_percent > 0 else "short" if s.change_percent < 0 else "flat"
         cohort = _cohort(s, profile)
+        direction = side or (gap if gap in SIDES else None)
         rank[cohort] += 1
         rank[cohort, side] += 1
         board, position = ranks.get(symbol, (None, None))
@@ -257,11 +283,13 @@ def _freeze(snaps, when, bell, config, source, *, ranks=None):
                          change_percent=s.change_percent,
                          recorded_sources=sorted(set(s.discovery_sources))[:32],
                          profiles=profiles[symbol],
+                         exclusion=_exclusion(s, config, cohort), open_price=s.open_price,
+                         quality=candidate_quality.main(s, direction, when) if direction else {},
                          profile=profile, side=side, score=item.candidate.score if item else None,
                          cohort=cohort, rank=rank[cohort], side_rank=rank[cohort, side],
                          prior_range=s.prior_session_range, premarket_range=s.premarket_range,
                          average_volume=s.average_volume or None, volume=s.volume, price=s.price,
-                         signals=signal_features.main(s, side) if side else {}))
+                         signals=signal_features.main(s, direction) if direction else {}))
     return rows
 
 
@@ -269,18 +297,32 @@ def _attach(row, labels):
     row["labels"] = {side: Label(*label)._asdict() for side, label in zip(SIDES, labels)}
 
 
-def _fixed(day, frames, config, boards):
+def _fixed(day, frames, config, boards, *, observations=None):
     bell = _bounds(date.fromisoformat(day))[0]
     rows, counts = [], Counter()
     for clock in CLOCKS:
         when = bell+timedelta(minutes=clock)
         group = {r.symbol: r for r in frames if r.clock == clock}
-        snaps = [r.snapshot(when) for r in group.values()]
+        snaps, origins = [], {}
+        observed = (observations or {}).get(str(clock), {})
+        for symbol, frame in group.items():
+            if symbol in observed:
+                value, stamp = observed[symbol]
+                origin = "observed_open" if value is not None else "conflicting_open"
+            elif frame.premarket_open is not None:
+                value, stamp = frame.premarket_open, when.replace(hour=4, minute=5).isoformat()
+                origin = "04:00_m5_proxy"
+            else:
+                value, stamp, origin = None, None, "unavailable"
+            origins[symbol] = origin, stamp
+            snaps.append(frame.snapshot(when, opening=value))
+            counts["open/"+origin] += 1
         counts["fixed_snapshots"] += len(snaps)
         counts["prior_daily_average"] += sum(bool(s.average_volume) for s in snaps)
         source = when.strftime("%H:%M")
         ranks = _boards(snaps, when, source, boards)
         for row in _freeze(snaps, when, bell, config, source, ranks=ranks):
+            row["open_source"], row["open_asof"] = origins[row["symbol"]]
             _attach(row, group[row["symbol"]].labels)
             rows.append(row)
     return rows, counts
@@ -307,7 +349,23 @@ def _joined(snapshot, when, archive, cache):
     return validate_reach(replace(snapshot, **values), when), "reconstructed"
 
 
-def _recorded(day, scans, archive, root, config, check, *, progress=None):
+def _remember_open(observations, snap, when, bell):
+    """Keep only observations already published by each fixed cutoff."""
+    value = snap.open_price
+    if type(value) not in (float, int) or not isfinite(value) or value <= 0 or when >= bell:
+        return
+    for clock in CLOCKS:
+        if when > bell+timedelta(minutes=clock):
+            continue
+        board = observations.setdefault(str(clock), {})
+        previous = board.get(snap.symbol)
+        if previous is None:
+            board[snap.symbol] = [value, when.isoformat()]
+        elif previous[0] is not None and not isclose(previous[0], value, abs_tol=1e-6):
+            board[snap.symbol] = [None, when.isoformat()]
+
+
+def _recorded(day, scans, archive, root, config, check, *, progress=None, fixed_names=()):
     """First observation in each cohort. A later poll cannot replace a loser."""
     bell, end, _ = _bounds(date.fromisoformat(day))
     progress = {} if progress is None else progress
@@ -341,8 +399,11 @@ def _recorded(day, scans, archive, root, config, check, *, progress=None):
             if unique[symbol] > 1:
                 counts["duplicate_symbol"] += 1
                 continue
+            if symbol in fixed_names and snap.open_price is not None:
+                _remember_open(progress.setdefault("observations", {}), snap, when, bell)
             if symbol not in nominees and not reach_ready(snap):
                 continue
+            progress.setdefault("dependencies", {})[symbol] = None
             if not archive.safe(symbol) or archive.halted(symbol, when):
                 counts["excluded_identity_action_or_halt"] += 1
                 continue
@@ -473,17 +534,21 @@ def _matched_years(history, totals):
         prior.update(groups)
 
 
-def _cached(path, key):
+def _cached(path, key, signatures=None):
     try:
         item = read_json(path, {})
         if item.get("key") == key and item.get("checksum") == digest([key, item["payload"]]):
-            return item["payload"]
+            payload = item["payload"]
+            if signatures is None or all(signatures.get(s) == v for s, v in payload["dependencies"].items()):
+                return payload
     except (OSError, AttributeError, ValueError, KeyError, TypeError):
         pass
     return None
 
 
-def _save(path, key, payload):
+def _save(path, key, payload, signatures=None):
+    if signatures is not None:
+        payload["dependencies"] = {s: signatures.get(s) for s in payload["dependencies"]}
     write_json(path, dict(key=key, payload=payload, rules=RULES, promotion_eligible=False,
                           checksum=digest([key, payload])), compact=True)
 
@@ -494,52 +559,77 @@ def _day(webull, day, fixed, recorded, earlier, config, progress, check):
     # the tail of a poll after a timeout with its cursor already committed.
     archive = history_recovery.Archive(webull, day)
     bell = _bounds(date.fromisoformat(day))[0]
-    if "fixed_rows" not in progress:
-        if "added" not in progress:
-            recorded_symbols = {r.symbol for r in fixed}
-            added = set(history_recovery.symbols(webull, day))
-            added.update(recorded_symbols.intersection(history_recovery.symbols(webull, day, trailing=True)))
-            added.update(s for s in recorded_symbols if archive.requires_rebuild(s))
-            filtered = [r for r in fixed if r.symbol not in added and archive.safe(r.symbol)
-                        and not archive.halted(r.symbol, bell+timedelta(minutes=r.clock))]
-            known = ({s for s, first in earlier.items() if first < day}
-                     | set(history_recovery.listed(webull, day)) | recorded_symbols)
-            progress.update(added=sorted(added & known), filtered=filtered, cursor=0)
-        benchmarks = {}
-        while progress["cursor"] < len(progress["added"]):
-            check()
-            symbol = progress["added"][progress["cursor"]]
-            progress["filtered"].extend(_supplement(webull, archive, bell, symbol, config, benchmarks))
-            progress["cursor"] += 1
-        rows, audit = _fixed(day, [Frame(*r) for r in progress.pop("filtered")], config,
-                             progress.setdefault("boards", []))
-        for row in rows:
-            row["bar_source"] = "merged_partition" if row["symbol"] in progress["added"] else "legacy"
-        progress.update(fixed_rows=rows, fixed_counts=audit)
-    rows = list(progress["fixed_rows"])
-    audit = Counter(progress["fixed_counts"])
+    if "added" not in progress:
+        recorded_symbols = {r.symbol for r in fixed}
+        added = set(history_recovery.symbols(webull, day))
+        added.update(recorded_symbols.intersection(history_recovery.symbols(webull, day, trailing=True)))
+        added.update(s for s in recorded_symbols if archive.requires_rebuild(s))
+        filtered = [r for r in fixed if r.symbol not in added and archive.safe(r.symbol)
+                    and not archive.halted(r.symbol, bell+timedelta(minutes=r.clock))]
+        known = ({s for s, first in earlier.items() if first < day}
+                 | set(history_recovery.listed(webull, day)) | recorded_symbols)
+        progress.update(added=sorted(added & known), filtered=filtered, cursor=0,
+                        dependencies=dict.fromkeys(added & known), missing={})
+    benchmarks = {}
+    while progress["cursor"] < len(progress["added"]):
+        check()
+        symbol = progress["added"][progress["cursor"]]
+        supplemental = _supplement(webull, archive, bell, symbol, config, benchmarks)
+        progress["filtered"].extend(supplemental)
+        if not any(r.clock == -5 for r in supplemental):
+            progress["missing"][symbol] = (
+                "identity_or_action" if not archive.safe(symbol) else
+                "halt" if archive.halted(symbol, bell-INTERVAL) else
+                "conflicting_bars" if archive.conflicts.get(symbol) else "missing_or_ineligible_input")
+        progress["cursor"] += 1
+    frames = [Frame(*r) for r in progress["filtered"]]
+    boards = progress.setdefault("boards", [])
     if recorded:
         check()
         polls = history_recovery.scans(webull, day, offset=progress.get("offset", 0))
-        recorded_rows, seen = _recorded(day, polls, archive, webull/"bars", config, check, progress=progress)
-        rows.extend(recorded_rows)
-        audit.update(seen)
-    audit["mover_boards"] = len(progress["boards"])
-    return dict(rows=rows, counts=audit, boards=progress["boards"], replaced=progress["added"])
+        _recorded(day, polls, archive, webull/"bars", config, check, progress=progress,
+                  fixed_names={f.symbol for f in frames} | {f.symbol for f in fixed})
+    check()
+    observations = progress.get("observations", {})
+    rows, audit = _fixed(day, frames, config, boards, observations=observations)
+    merged = set(progress["added"])
+    for row in rows:
+        row["bar_source"] = "merged_partition" if row["symbol"] in merged else "legacy"
+    # Replay the same rule on the pre-merge view. Compare only at 09:25
+    # and on the same date, including newly recovered and lost candidates.
+    before, _ = _fixed(day, [r for r in fixed if r.clock == -5 and r.symbol in merged],
+                       config, None, observations=observations)
+    impact = cohort_audit.compare(cohort_audit.states(before),
+                                  cohort_audit.states([r for r in rows if r["symbol"] in merged]),
+                                  progress["missing"])
+    exclusions = cohort_audit.attrition(frames, rows, merged)
+    rows.extend(progress.get("recorded_rows", []))
+    audit.update(progress.get("recorded_counts", {}))
+    audit["mover_boards"] = len(boards)
+    return dict(rows=rows, counts=audit, boards=boards, dependencies=progress["dependencies"],
+                recovery=impact, exclusions=exclusions, missing=progress["missing"])
 
 
 def _training(day, item, additions, controls):
-    """One fixed pre-open forecast. Keep near misses in their own study."""
+    """One fixed pre-open forecast, with separate profile and gap-direction pools."""
     for r in item["rows"]:
-        if r["source"] != "09:25" or not r["side"] or r["delayed"]:
+        if r["source"] != "09:25" or r["delayed"]:
             continue
-        event = r["labels"][r["side"]]
+        profile = r["cohort"] == "eligible" and r["average_volume"]
+        gap_only = r["cohort"] == "range_only"
+        side = r["gap_side"] if gap_only else r["side"]
+        if side not in SIDES:
+            continue
+        event = r["labels"][side]
         if r["cohort"] in ("premarket_control", "prior_control"):
             if event["result"] in ("target", "stop", "neither"):
-                controls[r["cohort"]+"/"+r["side"]][day].append(int(event["result"] == "target"))
-        elif r["cohort"] == "eligible" and r["average_volume"]:
-            additions.append(dict(day=day, tier="main", symbol=r["symbol"], side=r["side"], time=r["time"],
-                strategy=r["profile"], score=r["score"], outcome=event["result"], evidence=event["evidence"],
+                controls[r["cohort"]+"/"+side][day].append(int(event["result"] == "target"))
+        elif profile or gap_only:
+            additions.append(dict(day=day, tier="main", symbol=r["symbol"], side=side, time=r["time"],
+                strategy=r["profile"] if profile else "range", score=r["score"] if profile else r["volume"],
+                population="profile" if profile else "range_only", quality=r.get("quality", {}),
+                fixed_rank=r.get("side_rank") if profile else None,
+                outcome=event["result"], evidence=event["evidence"], open_source=r.get("open_source"),
                 bar_source=r["bar_source"], **r["signals"]))
 
 
@@ -562,11 +652,11 @@ def _controls(groups):
     return out
 
 
-def report(webull, frames, config, signatures, rules, deadline, *, training=None):
+def report(webull, frames, config, signatures, rules, deadline, *, training=None, first_seen=None):
     """Resume by day. No partial statistics or failures leak to incumbent studies."""
     from . import history_recovery
     output = dict(status="processing", promotion_eligible=False, rules=RULES, covered=0, recomputed=0)
-    deadline = min(deadline, monotonic()+5.)
+    deadline = min(deadline, monotonic()+20.)
     def check():
         if monotonic() >= deadline:
             raise TimeoutError
@@ -575,36 +665,57 @@ def report(webull, frames, config, signatures, rules, deadline, *, training=None
         check()
         recorded = set(history_recovery.days(webull))
         extra = set(history_recovery.days(webull, include_bars=True))
-        dates = sorted(set(frames) | extra, reverse=True)
+        folder = webull / "opening-archive"
+        cached_days = {p.stem for p in folder.glob("????-??-??.json")}
+        dates = sorted(set(frames) | extra | cached_days, reverse=True)
         output["days"] = len(dates)
         earlier = sightings(webull)
-        base = digest([RULES, rules, signatures])
+        # A recovered price or previous close can restore a missing legacy
+        # frame. Retain the original dated membership even in its absence.
+        for symbol, first in (first_seen or {}).items():
+            earlier[symbol] = min(earlier.get(symbol, first), first)
+        # A name can have its M5 history only in a recovered partition.
+        # Arrival of a matching M1 page must still invalidate its labels.
+        signatures = dict(signatures)
+        for folder_m1 in (webull/"bars").glob("*-M1"):
+            name = folder_m1.name[:-3]
+            if name not in signatures and folder_m1.is_dir() and not folder_m1.is_symlink():
+                signatures[name] = digest(minute_stamp(webull/"bars", name))
+        # Legacy rows already include the exact dated frames and labels.
+        # Check only other symbols actually read by each partition so a
+        # rolling repair cannot invalidate every day's checkpoint.
+        base = digest([RULES, rules, candidate_quality.RULES, cohort_audit.RULES, first_seen])
         totals, counts, history = defaultdict(Counter), Counter(), defaultdict(Counter)
-        additions, replaced = [], set()
+        additions, stamps = [], {}
+        recovery, revisions, exclusions = Counter(), Counter(), Counter()
         controls = defaultdict(lambda: defaultdict(list))
         for day in dates:
             check()
             if not _bounds(date.fromisoformat(day)):
                 continue
             external = history_recovery.stamp(webull, day)
+            stamps[day] = external
             fixed = frames.get(day, [])
             key = digest([base, day, external, fixed])
-            path = webull / "opening-archive" / (day+".json")
-            item = _cached(path, key)
+            path = folder / (day+".json")
+            item = _cached(path, key, signatures)
             if item is None or "rows" not in item:
                 progress = item or {}
                 try:
                     item = _day(webull, day, fixed, day in recorded, earlier, config, progress, check)
                 except TimeoutError:
-                    _save(path, key, progress)
+                    _save(path, key, progress, signatures)
                     return output
                 if history_recovery.stamp(webull, day) != external:
                     return output
-                _save(path, key, item)
+                item["revisions"] = cohort_audit.journal(folder, day, item)
+                _save(path, key, item, signatures)
                 output["recomputed"] += 1
             counts.update(item["counts"])
             _training(day, item, additions, controls)
-            replaced.update((day, symbol) for symbol in item["replaced"])
+            recovery.update(item["recovery"])
+            revisions.update(item["revisions"])
+            exclusions.update(item["exclusions"])
             for source, values in _summarize(item["rows"]).items():
                 totals[source].update(values)
             winners = set()
@@ -616,14 +727,23 @@ def report(webull, frames, config, signatures, rules, deadline, *, training=None
                     if regime != "unknown":
                         history[day[:4]][key + (regime,)] += 1
             output["covered"] += 1
+        # Never publish a mixed generation if a changed day has already
+        # passed its checkpoint in this run.
+        for day, value in stamps.items():
+            check()
+            if history_recovery.stamp(webull, day) != value:
+                return output
         _matched_years(history, totals)
         if training is not None:
-            training.update(additions=additions, replaced=replaced)
+            training.update(additions=additions)
         output["control_training"] = _controls(controls)
+        output["qualification_audit"] = cohort_audit.summary(recovery, revisions, exclusions)
         output.update(status="measured", counts=dict(counts), by_clock={k: dict(v) for k, v in totals.items()},
                       method="One observation per ticker, day, cohort and source. Never sum clocks. "
                              "Fixed windows use prior sightings, completed M5 bars and average volume from "
-                             "3–5 full prior regular sessions. Recorded polls use observed average volume. "
+                             "3–5 full prior regular sessions. Continuation uses an open already observed "
+                             "by the cutoff or a separately marked 04:00 print proxy. Recorded polls use "
+                             "observed average volume. Only fixed 09:25 profiles can feed auxiliary fitting. "
                              "Each source replays opening profiles before confirmation, borrow and depth. "
                              "Mover boards rank the available subset only. One mixed winner on the first "
                              "eligible poll. A missed range gate forms a separate control group. "

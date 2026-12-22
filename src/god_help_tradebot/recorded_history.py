@@ -169,6 +169,7 @@ class _DayBuilder:
         self.review_seed: dict[str, Any] | None = None
         self.seeded_start = False
         self.seed_epoch: str | None = None
+        self.quality_rules: str | None = None
         self.selection_recorded = False
         self.borrow: dict[str, Any] = {}
         self.short_requests: dict[str, tuple[str, int]] = {}
@@ -496,6 +497,7 @@ class _DayBuilder:
         self.out.write(text + "\n")
         if self.steps == 0:
             self.seeded_start = self.review_seed is not None
+            self.quality_rules = (self.review_seed or {}).get("quality_rules")
             seed = (self.review_seed or {}).get("ledger")
             reviews = seed.get("daily_reviews") if isinstance(seed, dict) else None
             if isinstance(reviews, dict):
@@ -542,6 +544,7 @@ class _DayBuilder:
                 "band_decisions": self.band_decisions, "share_refusal_steps": self.share_refusals,
                 "extended_allocation_checks": self.extended_checks,
                 "selection_recorded": self.selection_recorded, "seed_epoch": self.seed_epoch,
+                "quality_rules": self.quality_rules,
                 "symbols": sorted(self.symbols)[:40], "placeholders": self.placeholders,
                 "first": self.first.isoformat() if self.first else None,
                 "last": self.last.isoformat() if self.last else None, "drops": dict(self.drops),
@@ -551,6 +554,14 @@ class _DayBuilder:
 
 def seeded_window(days: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Start with the first recording of this strategy when available. Keep every later gap."""
+    from .candidate_quality import RULES as quality_rules
+    # The new screen can intentionally skip even a sole recorded entry.
+    # Freeze the start before the first decision, independent of any outcome.
+    # Old days remain available for diagnostic replay and archive coverage.
+    first = next((i for i, day in enumerate(days) if day.get("seeded_start")
+                  and day.get("seed_epoch") == STRATEGY_EPOCH and day.get("quality_rules") == quality_rules), None)
+    if first is not None:
+        return days[first:]
     current = next((index for index, item in enumerate(days) if item.get("seed_epoch") == STRATEGY_EPOCH), None)
     if current is not None:
         return days[current:]
@@ -573,6 +584,7 @@ def replay_coverage(days: list[dict[str, Any]]) -> dict[str, Any]:
     for item in days:
         reach.update(item.get("reach_evidence") or {})
     return {"first_day": days[0]["day"] if days else None, "last_day": days[-1]["day"] if days else None,
+            "quality_rules": days[0].get("quality_rules") if days else None,
             "completed_days": len(days), "eligible_days": sum(item["band_entry_steps"] > 0 for item in days),
             "reach_evidence": dict(reach),
             "entry_evidence": {

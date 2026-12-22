@@ -311,6 +311,10 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
             active = config
         recorded["current_rankings"] = {t: "ABCDEFGHI"[getattr(active, t + "_ranking")] for t in ranking_policy.TIERS}
         recorded["notes"] = [
+            "The first session seeded with the current quality rules starts a new continuous window. "
+            "Earlier history remains diagnostic. After that boundary every gap still counts.",
+            "Both tiers use directional room and measured acceleration. Main may defer until a later "
+            "scan or scheduled fallback. Weighted-average brackets are a separate, non-promotable comparison.",
             "Execution paths separate sampled movement from actual fills. Opening competitors, paper path "
             "diagnostics and prospective blocks in parallel_research are excluded from promotion evidence.",
             "Rankings A-I compete for promotion in separate full-size recorded execution trials. Sealed prior "
@@ -357,7 +361,9 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
             recorded.update(replay_coverage(replay_days(store.days(), state["ranking_since"])))
         from .recorded_history import replay_days
         from .validation_health import detection, readiness
-        recorded["adaptive_learning"] = learning_summary(shadow_summary(pipeline.root), recorded)
+        parallel = shadow_summary(pipeline.root)
+        recorded["adaptive_learning"] = learning_summary(parallel, recorded)
+        recorded["paper_bracket_research"] = parallel.get("bracket_research", {})
         recorded["detection_study"] = detection(pipeline.root, state)
         check = readiness(replay_days(store.days(), state.get("ranking_since")))
         lab = _read(pipeline.root / "strategy-lab.json", {})
@@ -463,6 +469,8 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
         recorded["baseline_rolling_reviews"] = base.get("rolling_reviews")
         recorded["baseline_entry_signals"] = base.get("entry_signals", [])
         recorded["baseline_learning_review"] = base.get("learning_review", {})
+        recorded["baseline_bracket_research"] = base.get("bracket_research", {})
+        recorded["baseline_quality_review"] = base.get("quality_review", {})
         recorded["baseline_fallback"] = base.get("logger_evidence", {}).get("metrics", {}).get("fallback")
         problems = [key for key in ("errors", "missing_signals", "open_exposure", "entry_quote_gaps", "exit_quote_gaps",
                                     "truncated_exit_replay", "borrow_gaps", "review_seed_gaps") if base.get(key)]

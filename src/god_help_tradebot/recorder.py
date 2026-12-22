@@ -172,6 +172,7 @@ class SessionRecorder:
             self._peak_bars[symbol] = raw.get("bars")
 
     def record_review_seed(self, when: datetime, ledger: Any, min_confirmation: float) -> None:
+        from .candidate_quality import RULES as quality_rules
         if self._seed_day == when.date():
             return
         seed = copy.deepcopy(ledger.data)
@@ -186,7 +187,8 @@ class SessionRecorder:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         with self._path_for(when).open("a", encoding="utf-8") as handle:
             handle.write(json.dumps({"time": when.isoformat(),
-                                     "review_seed": {"ledger": seed, "min_confirmation": min_confirmation}},
+                                     "review_seed": {"ledger": seed, "min_confirmation": min_confirmation,
+                                                     "quality_rules": quality_rules}},
                                     allow_nan=False) + "\n")
         self._seed_day = when.date()
 

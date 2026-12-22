@@ -12,7 +12,7 @@ from datetime import date
 from math import isfinite
 from time import monotonic
 
-from . import market_context, signal_features
+from . import cohort_audit, market_context, signal_features
 from .execution_evidence import source_time
 from .finalist_models import SIDES, STOP, TARGET
 from .historical_inputs import valid_symbol
@@ -21,7 +21,7 @@ from .schedule import EASTERN, get_trading_session
 from .screen import MarketSnapshot
 from .selection_signals import REACH_RULES, SELECTION_RULES, premarket_rejections
 
-RULES = "archived-signal-proxy-v2"
+RULES = "archived-signal-proxy-v3"
 MAX_SESSIONS = 5 * 253
 ERRORS = (KeyError, AttributeError, ValueError, TypeError, ArithmeticError, OSError, RecursionError)
 
@@ -45,46 +45,57 @@ def opening(symbol, side, cutoff, pre, readings, benchmark, history):
         selection_history_days=history, selection_asof=cutoff.isoformat(), selection_rules=SELECTION_RULES,
         reach_asof=cutoff.isoformat(), reach_rules=REACH_RULES)
     return dict(day=cutoff.date().isoformat(), symbol=symbol, tier="main", side=side,
-                time=cutoff.isoformat(), score=snap.volume, strategy="range",
+                time=cutoff.isoformat(), score=snap.volume, strategy="range", population="range_only",
                 **signal_features.main(snap, side))
+
+
+def _population(row):
+    expected = "range_only" if row["tier"] == "main" and row["strategy"] == "range" else "profile"
+    if row.get("population", expected) != expected:
+        raise ValueError("invalid historical population")
+    return expected
 
 
 class Rosters:
     """Keep the first directional rosters and fixed-clock comparisons in bounded space."""
     def __init__(self):
         self.rosters = defaultdict(list)
-        self.days = {tier: set() for tier in TARGET}
+        self.days = defaultdict(set)
 
     def add(self, scans):
         for row in scans:
             day, tier = row["day"], row["tier"]
-            dates = self.days[tier]
+            population = _population(row)
+            dates = self.days[tier, population]
             if day not in dates and len(dates) == MAX_SESSIONS:
                 earliest = min(dates)
                 if day < earliest:
                     continue
                 dates.remove(earliest)
-                for k in [k for k in self.rosters if k[:2] == (earliest, tier)]:
+                for k in [k for k in self.rosters if k[:2] == (earliest, tier) and k[-1] == population]:
                     del self.rosters[k]
             dates.add(day)
-            self.rosters[day, tier, row["side"], row["time"]].append(row)
+            self.rosters[day, tier, row["side"], row["time"], population].append(row)
 
     def records(self, *, all_names=False):
         def order(r):
-            return r["strategy"] == "participation", -r["score"], r["symbol"]
+            return r["strategy"] == "participation", -r["score"], r.get("fixed_rank") or 0, r["symbol"]
         return [dict(r, rank=i) for key in sorted(self.rosters)
                 for i, r in enumerate(sorted(self.rosters[key], key=order), 1) if all_names or i <= 3]
 
 
 def _rosters(scans, now):
     groups = defaultdict(list)
+    seen = set()
     for r in scans:
         day = date.fromisoformat(r["day"])
         stamp = source_time(r["time"])
         tier = r["tier"]
+        population = _population(r)
         session = get_trading_session(day)
         if (not session or stamp is None or stamp.astimezone(EASTERN).date() != day or tier not in TARGET
                 or r["side"] not in SIDES or not valid_symbol(r["symbol"])
+                or type(r["score"]) not in (int, float) or not isfinite(r["score"])
                 or r["outcome"] not in ("target", "stop", "neither", "unmeasured", "ambiguous_stop")
                 or r["regime"] not in signal_features.REGIMES
                 or any(r[k] is not None and (type(r[k]) not in (float, int) or not 0 <= r[k] <= 1)
@@ -93,8 +104,12 @@ def _rosters(scans, now):
         minutes = (stamp-session.market_open).total_seconds()/60
         if minutes not in ((-5,) if tier == "main" else (15, 30, 60, 90)):
             raise ValueError("unknown reconstruction clock")
+        key = r["day"], tier, int(minutes), r["symbol"]
+        if key in seen:
+            raise ValueError("overlapping archived populations")
+        seen.add(key)
         if now >= session.market_close:
-            groups[r["day"], tier, r["side"], int(minutes)].append(r)
+            groups[r["day"], tier, r["side"], int(minutes), population].append(r)
     for g in groups.values():
         if (not g or len({r["symbol"] for r in g}) != len(g)
                 or [r["rank"] for r in g] != list(range(1, len(g)+1))):
@@ -126,10 +141,17 @@ def replay(root, data, now, *, deadline=float("inf"), study=None):
             raise ValueError("invalid publication time")
         today = now.astimezone(EASTERN).date()
         groups = _rosters(scans, now)
+        report["population_training"] = cohort_audit.benchmark(groups)
+        if "opening_archive" in study:
+            report["opening_status"] = study["opening_archive"]["status"]
         first, clock_summary = set(), defaultdict(Counter)
         selected = defaultdict(list)
         counts = Counter()
-        for (day, tier, side, minute), group in sorted(groups.items()):
+        for (day, tier, side, minute, population), group in sorted(groups.items()):
+            if population != "profile":
+                # Range-only estimates are diagnostic. They cannot rank a
+                # profile, affect fit weights or count as promotion dates.
+                continue
             timing = clock_summary[f"{tier}/{side}/{minute}"]
             timing[group[0]["outcome"]] += 1
             timing["sessions"] += 1
@@ -150,7 +172,11 @@ def replay(root, data, now, *, deadline=float("inf"), study=None):
         for (day, tier), slate in sorted(selected.items()):
             if monotonic() >= deadline:
                 raise TimeoutError
-            signature = digest([RULES, slate])
+            # Re-receiving identical bars from an additional source must
+            # not move the first availability of unchanged fit inputs.
+            provenance = {"bar_source", "open_source", "quality", "fixed_rank"}
+            signature = digest([RULES, [{k: v for k, v in row.items() if k not in provenance}
+                                        for row in slate]])
             path = root / "adaptive-history" / (signature[:32]+".json")
             receipt = _seal(path, dict(signature=signature, available_day=today.isoformat()))
             available = date.fromisoformat(receipt["available_day"])

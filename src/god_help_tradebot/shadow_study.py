@@ -183,6 +183,12 @@ def refresh(root: Path, data: Path, now: datetime, *, seconds: float = 90):
     else:
         payload["main_research"] = {"status": "waiting_for_history", "promotion_eligible": False}
     payload["paper_paths"], campaigns = paper_history(data, now)
+    from . import bracket_research
+    try:
+        payload["bracket_research"] = bracket_research.shadow(
+            root, data, now, campaigns, deadline=min(deadline, monotonic()+10))
+    except Exception as error:
+        payload["bracket_research"] = dict(status="invalid", error=type(error).__name__, promotion_eligible=False)
     payload["fallback_research"] = fallback_study.build(
         root, data, now, seconds=min(30, max(0, deadline - monotonic())), campaigns=campaigns)
     from .borrow_evidence import report as short_report

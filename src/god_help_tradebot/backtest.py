@@ -39,6 +39,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Iterator
 
 from .config import STRATEGY_EPOCH, BotConfig, regular_session_strategy
+from .bracket_research import Comparison
 from .execution_evidence import (ENTRY_CHAIN_SECONDS, align_observations, entry_report_known, executable, fresh,
                                  observed_borrow, observed_quote, source_time)
 from .monitor import FORCED_EXIT_TRIGGERS, LoopEvent, LoopSummary, MonitorLoop
@@ -77,6 +78,8 @@ class BacktestResult:
     rolling_reviews: dict = field(default_factory=dict)
     entry_signals: list[dict] = field(default_factory=list)
     learning_review: dict = field(default_factory=dict)
+    quality_review: dict = field(default_factory=dict)
+    bracket_research: dict = field(default_factory=dict)
 
     @property
     def win_rate(self) -> float:
@@ -296,6 +299,8 @@ def run_backtest(
             result.rolling_reviews = metrics.get("rolling_reviews", {})
             result.entry_signals = metrics.get("entry_signals", [])
             result.learning_review = metrics.get("learning_review", {})
+            result.quality_review = metrics.get("quality_review", {})
+            result.bracket_research = metrics.get("bracket_research", {})
             return _tally(json.loads((Path(directory) / "execution.json").read_text(encoding="utf-8"))["trades"], result)
         broker = _ReplayBroker(starting_cash)
         broker.now = datetime.fromisoformat(str(timeline[0]["time"]))
@@ -573,6 +578,7 @@ class ResearchBroker(_ReplayBroker):
         self.first_entries: dict[str, dict] = {}
         self.allocation_by_day: dict[str, dict] = {}
         self._entry_samples: dict[int, tuple[dict, PaperOrder]] = {}
+        self.bracket_comparison: Comparison | None = None
         self.entry_fallback = False
         self.residual_entry = False
         self.entry_plan: int | None = None
@@ -799,6 +805,9 @@ class ResearchBroker(_ReplayBroker):
             order.status = OrderStatus.FILLED if order.filled_quantity == order.quantity else OrderStatus.OPEN
             if order.order_id in self._entry_samples:
                 sample, _ = self._entry_samples[order.order_id]
+                if self.bracket_comparison is not None:
+                    self.bracket_comparison.fill(self.now, order.symbol, "short" if order.side is OrderSide.SHORT else "long",
+                                                 "fallback" if sample["fallback"] else "main", quantity, price)
                 sample.setdefault("first_fill", self.now.isoformat())
                 sample.setdefault("partial", order.filled_quantity < order.quantity)
                 sample.update(filled_quantity=order.filled_quantity, fill_price=float(order.fill_price),
@@ -1056,6 +1065,8 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     starting_cash *= stress.capital_multiplier
     broker = ResearchBroker(starting_cash, stress)
     broker.opening_only = config.timed_trailing_mode
+    if config.timed_trailing_mode:
+        broker.bracket_comparison = Comparison(config, stress)
     entry_limits = {tier: {"submitted": 0, "any_fill": 0, "fully_filled": 0} for tier in ("main", "fallback")}
     entries: list[tuple[PaperOrder, str]] = []
     if recorded and allow_shorts is None and logger_data is None and not config.timed_trailing_mode:
@@ -1068,7 +1079,8 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         return {"trades": 0, "net_pnl": 0.0, "drawdown": 0.0, "loss_severity": 0.0,
                 "first_entries": {}, "allocation_by_day": {},
                 **({"rolling_reviews": summarize_rows([], fee_per_share=Decimal(str(stress.fee_per_share))),
-                    "entry_signals": []} if config.timed_trailing_mode else {}),
+                    "entry_signals": [], "quality_review": {},
+                    "bracket_research": broker.bracket_comparison.report()} if config.timed_trailing_mode else {}),
                 "open_exposure": False, "errors": 0, "missing_signals": 0, "fill_events": 0, "entry_limits": entry_limits,
                 "closed_drawdown": 0.0, "win_rate": 0.0, "fees": 0.0, "gross_pnl": 0.0, "trade_keys": [],
                 "on_time_exit_rate": 0.0, "missed_exit_windows": 0,
@@ -1242,6 +1254,8 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
         broker.overnight_symbols = {symbol for symbol, allowed in overnight_known.items() if allowed}
         broker.halted = set(step.get("halted", []))
         broker.outage = bool(stress.outage_every and (index + 1) % stress.outage_every == 0)
+        if broker.bracket_comparison is not None:
+            broker.bracket_comparison.check_step(when, step, broker.outage)
         for action in step.get("corporate_actions", []):
             position = broker.positions.get(action["symbol"])
             if position is None or not position.quantity:
@@ -1297,6 +1311,10 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             midpoint = (quote.bid + quote.ask) / 2
             width = (quote.ask - quote.bid) * spread_multiplier / 2
             quote = replace(quote, bid=max(Decimal("0.0001"), midpoint - width), ask=midpoint + width)
+            # A quote can price an entry or follow that fill, never both. Synthetic
+            # settlement books and residual closing depth bypass this observer.
+            if broker.bracket_comparison is not None:
+                broker.bracket_comparison.observe(when, quote, raw)
             broker.process_quote(quote)
             if (latest := broker.get_latest_quote(quote.symbol)) is not None:
                 quotes.append(latest)
@@ -1506,6 +1524,8 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             if trade.get("entry_signals")]
         from .learning_audit import execution_review
         feedback["learning_review"] = execution_review(feedback["entry_signals"])
+        feedback["quality_review"] = loop.quality_review()
+        feedback["bracket_research"] = broker.bracket_comparison.report(broker.allocation_by_day)
     broker.finish_entry_samples()
     for trade in attempts:
         if trade.get("allocation_budget_usd"):

@@ -29,6 +29,7 @@ def methods(original):
         for k in ("adaptive_fit", "adaptive_runtime", "adaptive_model", "market_context", "adaptive_coverage",
                   "adaptive_capture", "adaptive_history", "learning_audit", "research_quality",
                   "capture_audit", "main_research", "fallback_history", "opening_archive",
+                  "candidate_quality", "selection_review", "cohort_audit",
                   "history_recovery", "history_partitions", "strategy_lab"))])
 
 

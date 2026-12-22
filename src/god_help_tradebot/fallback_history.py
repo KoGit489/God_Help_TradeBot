@@ -6,6 +6,7 @@ from datetime import date, timedelta
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from statistics import mean
 
+from . import candidate_quality
 from .exits import FALLBACK_STOP, FALLBACK_TARGET
 from .fallback import FallbackEngine, FALLBACK_RULES
 from .fallback_features import FEATURE_RULES, FIELDS, features
@@ -14,7 +15,7 @@ from .schedule import get_trading_session
 from .screen import MarketSnapshot
 from .selection_signals import BENCHMARKS, INTERVAL, LOOKBACK, MAX_HISTORY, MIN_HISTORY, REACH_RULES, SELECTION_RULES
 
-RULES = f"{FALLBACK_RULES}-fixed-m5-{FALLBACK_TARGET}-{FALLBACK_STOP}-v1"
+RULES = f"{FALLBACK_RULES}-fixed-m5-{FALLBACK_TARGET}-{FALLBACK_STOP}-v2-{candidate_quality.RULES}"
 CLOCKS = (15, 30, 60, 90)
 SIDES = ("joint", "long", "short")
 
@@ -123,12 +124,13 @@ class StockHistory:
             pick = picks[0]
             from .signal_features import fallback as adaptive_features
             projected = adaptive_features(pick, when)
+            quality = candidate_quality.fallback(pick, when)
             inputs = features(pick.side, pick.evidence, when, get_trading_session(bell.date()),
                               price=price, low=low, high=high, volume=volume, prefix=prefix)
             outcome, mark = _label(path, when, end, pick.side, config)
             self.adaptive.append(dict(day=day, symbol=symbol, side=pick.side, tier="fallback",
                                       time=when.isoformat(), score=pick.score, strategy=pick.strategy,
-                                      outcome=outcome, **projected))
+                                      population="profile", quality=quality, outcome=outcome, **projected))
             self.records.append(dict(day=day, symbol=symbol, side=pick.side, strategy=pick.strategy,
                                      minutes=minutes, score=pick.score, volume=volume, finalist=inputs,
                                      outcome="stop" if outcome == "ambiguous_stop" else outcome,

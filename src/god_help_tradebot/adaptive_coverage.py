@@ -90,6 +90,7 @@ def _context(context, observed, symbol, side, tier):
 
 
 def _candidate(tier, row, when, observed, session, rank, context, source):
+    from . import candidate_quality
     symbol, side = row["symbol"], row["side"]
     if (not valid_symbol(symbol) or len(symbol) > 20 or side not in SIDES
             or type(rank) is not int or rank < 1 or not fresh(observed, when, 60)
@@ -104,6 +105,7 @@ def _candidate(tier, row, when, observed, session, rank, context, source):
         if not reach_ready(snap) or snap.symbol != symbol or when + WAIT >= session.market_open + OPENING_WINDOW:
             raise ValueError("invalid main input")
         fields = signal_features.main(snap, side)
+        assessment = candidate_quality.main(snap, side, observed, context)
     else:
         setup = row.get("strategy", row.get("setup"))
         lo, price, hi = (row.get("signal_" + field) for field in ("low", "price", "high"))
@@ -113,12 +115,14 @@ def _candidate(tier, row, when, observed, session, rank, context, source):
                 or not 0 < lo <= price <= hi):
             raise ValueError("invalid fallback input")
         fields = signal_features.fallback_raw(row, observed)
+        assessment = candidate_quality.fallback_raw(row, observed, context)
     if not any(fields[k] is not None for k in signal_features.FIELDS):
         raise ValueError("no decision inputs")
     return dict(symbol=symbol, side=side, rank=rank, tier=tier, day=session.session_date.isoformat(),
                 time=when.isoformat(), observed_at=observed.isoformat(), source=source,
                 anchor=row.get("anchor") if tier == "fallback" else None,
-                promotion_eligible=False, auxiliary=True, **fields, **_context(context, observed, symbol, side, tier))
+                promotion_eligible=False, auxiliary=True, assessment=assessment,
+                **fields, **_context(context, observed, symbol, side, tier))
 
 
 def _nominations(files, session, tier, deadline, counts):
@@ -186,6 +190,12 @@ def _nominations(files, session, tier, deadline, counts):
                 if key in result:
                     if candidate["observed_at"] == result[key]["observed_at"]:
                         result[key].update({k: candidate[k] for k in market_context.FIELDS})
+                        # Only use the expansion's acceleration when both copies
+                        # agree on the actual inputs at this observation.
+                        original, extra = result[key]["assessment"], candidate["assessment"]
+                        if all(original[k] == extra[k] for k in ("range_pct", "used_pct", "target_price",
+                                                                  "directional_change_pct", "remaining")):
+                            result[key]["assessment"] = extra
                         if "discovery_sources" in candidate:
                             result[key]["discovery_sources"] = candidate["discovery_sources"]
                 else:
@@ -269,6 +279,8 @@ def _events(stream, path, symbols, session, deadline, counts, external, audit):
 
 
 def _measure(files, roster, session, tier, deadline, counts, external, audit):
+    from .selection_review import audit_outcome
+    outcomes = {}
     trials = defaultdict(list)
     for candidate in roster.values():
         start = source_time(candidate["time"])
@@ -310,6 +322,9 @@ def _measure(files, roster, session, tier, deadline, counts, external, audit):
             result = trial.result(session.market_close)
             label = _label(result, "conflicting_books" if symbol in conflicts else audit.reason(candidate, result))
             audit.finish(candidate, result, label)
+            audit_outcome(outcomes, candidate, label)
+            # Never train on the result of the quality check itself.
+            candidate.pop("assessment", None)
             if label["outcome"] == "unmeasured":
                 counts[label["attrition"]] += 1
             else:
@@ -319,7 +334,7 @@ def _measure(files, roster, session, tier, deadline, counts, external, audit):
     for group in bias.values():
         for b in group.values():
             b["missing_rate"] = 1 - b["measured"]/b["offered"] if b["offered"] else None
-    return rows, bias
+    return rows, bias, outcomes
 
 
 def recover(data, day, tier, *, deadline=float("inf"), include_supplemental=True):
@@ -353,10 +368,11 @@ def recover(data, day, tier, *, deadline=float("inf"), include_supplemental=True
             return result
         external = _external(files["supplemental"]) if include_supplemental else None
         audit = Delivery(roster, session, cutoffs)
-        rows, bias = _measure(files, roster, session, tier, deadline, counts, external, audit)
+        rows, bias, outcomes = _measure(files, roster, session, tier, deadline, counts, external, audit)
         if before != [_signature(p) for p in files.values()]:
             raise ValueError("observation changed during recovery")
-        result["coverage"].update(offered=len(roster), measured=len(rows), by_direction=bias, audit=audit.report())
+        result["coverage"].update(offered=len(roster), measured=len(rows), by_direction=bias,
+                                  quality_outcomes=outcomes, audit=audit.report())
         return dict(result, status="audited", rows=rows)
     except TimeoutError:
         return dict(result, status="processing")

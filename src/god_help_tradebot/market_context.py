@@ -18,6 +18,7 @@ from math import isfinite, sqrt
 from pathlib import Path
 from time import monotonic
 
+from .autoscreen import DISCOVERY_REFRESH_SECONDS
 from .execution_evidence import entry_report_known, fresh, source_time
 from .finalist_models import TARGET
 from .historical_inputs import valid_symbol
@@ -127,9 +128,45 @@ def build(snapshots, when, *, sectors=None, previous=()):
 
 
 class Tracker:
-    """At most eight intra-session scans, no network or filesystem access."""
+    """Keep poll history for adaptive features and distinct scans for velocity."""
     def __init__(self):
         self.history = deque(maxlen=HISTORY)
+        self._discovery = deque(maxlen=3)
+
+    def _track_discovery(self, result, when):
+        # Discovery is cached longer than the polling interval. Repeated
+        # rosters must neither create new price observations nor roll the
+        # timestamp of an acceleration forward. Use the same data in replay.
+        if not result:
+            self._discovery.clear()
+            return
+        if self._discovery:
+            previous = source_time(self._discovery[-1]["time"])
+            if previous > when or previous.date() != when.astimezone(EASTERN).date():
+                self._discovery.clear()
+        if (not self._discovery or result["prices"] != self._discovery[-1]["prices"]
+                or (when - previous).total_seconds() >= DISCOVERY_REFRESH_SECONDS):
+            self._discovery.append(dict(time=result["time"], prices=result["prices"]))
+        *prior, current = self._discovery
+        history = result["history"]
+        if (current["time"] == result["time"]
+                and [r["time"] for r in prior] == [r["time"] for r in history[-2:]]):
+            return
+        # Reference poll rows already in the journal. Supply a price map
+        # only if an original scan has rotated out of the shorter poll history.
+        existing = {r["time"] for r in history}
+        extra = []
+        for row in prior:
+            point = dict(time=row["time"])
+            if row["time"] not in existing:
+                point["prices"] = {s: v for s, v in row["prices"].items() if s in result["prices"]}
+            extra.append(point)
+        result["discovery"] = dict(time=current["time"], history=extra)
+        # Leave at least 64 KiB of the 512 KiB envelope for nominations.
+        # Preserve all original adaptive fields even on very large scans.
+        if (any("prices" in row for row in extra)
+                and len(json.dumps(result, separators=(",", ":"))) > 448 * 1024):
+            result["discovery"]["history"] = []
 
     def observe(self, snapshots, when, *, sectors=None):
         if not source_time(when):
@@ -139,9 +176,30 @@ class Tracker:
             if prior > when or prior.date() != when.astimezone(EASTERN).date():
                 self.history.clear()
         result = build(snapshots, when, sectors=sectors, previous=self.history)
+        self._track_discovery(result, when)
         if result and (not self.history or (when - source_time(self.history[-1]["time"])).total_seconds() >= 10):
             self.history.append({k: result[k] for k in ("time", "prices", "changes", "leaders")})
         return result
+
+
+def discovery_points(context, when):
+    """Three consecutive observations, with original clocks on cached polls."""
+    if not isinstance(context, dict) or source_time(context.get("time")) != when:
+        return ()
+    history = context.get("history")
+    if not isinstance(history, (tuple, list)):
+        return ()
+    if "discovery" not in context:
+        return (*history[-2:], context) if len(history) >= 2 else ()
+    saved = context["discovery"]
+    if not isinstance(saved, dict) or not isinstance(saved.get("history"), list) or len(saved["history"]) != 2:
+        return ()
+    stamp = source_time(saved.get("time"))
+    if not stamp or not 0 <= (when - stamp).total_seconds() < DISCOVERY_REFRESH_SECONDS:
+        return ()
+    known = {r["time"]: r for r in history}
+    earlier = [known.get(r["time"]) if set(r) == {"time"} else r for r in saved["history"]]
+    return (*earlier, dict(context, time=saved["time"]))
 
 
 def _correlation(context, symbol):

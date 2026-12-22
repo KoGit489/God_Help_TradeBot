@@ -82,3 +82,74 @@ the original and candidate strategy and direction, full targets and net change.
 Rows with no fill are explicit. Added participation on one date cannot conceal
 lost participation on another. Missing, duplicated or conflicting evidence
 withholds the affected comparison. Training and stress repeats add no dates.
+
+## Directional quality and replay
+
+The live paper loop and recorded replay share `directional-target-room-v1`.
+Both long and short candidates use the scan mark. For a long, distance
+already traveled is the rise from the observed low divided by that mark.
+For a short it is the drop from the observed high divided by the mark.
+The main comparison range is the smaller of the median prior regular
+session range and the current premarket range. Fallback uses the prior
+session estimate with a discount for the fraction of the session left.
+The existing matched-volume adjustment also applies when measured.
+
+1. The bot compares the residual range with the tier's target. A shortfall
+   equal to half the target costs 5% of the score's magnitude. A full
+   shortfall costs 10%. The adjustment applies to ranking only. The paper
+   allocation still targets 100% of buying power.
+2. Two consecutive directional moves must clear the existing quiet band
+   and the second must be faster after allowing for elapsed time to exempt
+   the candidate from that discount. Each interval must be 10–120 seconds.
+   Repeated polls of the cached roster retain the original discovery clock.
+   A missing name or stale observation cannot confirm acceleration.
+3. The main screen can defer a name when its measured range is exhausted,
+   the directional distance from the extreme is at least 30% of the mark,
+   and the move from the prior close is also at least 30%. Confirmed
+   acceleration permits the name to continue to the other checks. Zero
+   estimated room by itself cannot defer a candidate. A deferral leaves
+   later polls free to consider the name again. If the opening window
+   ends without an entry, regular fallback still begins at 09:45 ET.
+4. Fallback applies the discount independently to the pre-book score and
+   the fresh-book score. Unknown room is neutral. Pattern candidates
+   retain priority over mandatory participation. Neither score can veto
+   fallback. The 11:00 ET mandatory phase and broker checks still apply.
+
+### Reading the evidence
+
+* `decision_trace.quality` is a bounded pre-challenger sample. The chosen
+  trade carries its full `entry_signals.quality` record. Percentage fields
+  use percentage points. A scan target price is unrounded and predates
+  the actual fills. `baseline_quality_review` counts evaluations, so a
+  repeated name is not another independent training day.
+* `adaptive_learning.opening_archive.qualification_audit` compares the
+  original and merged data at 09:25 ET under the same rules. It tracks
+  distinct revisions and the reasons for exclusions by direction and
+  outcome. Its denominator includes only observable in-band frames.
+  Reconstructed premarket opens, observed opens, unavailable values and
+  conflicts remain distinguishable. A later regular-session print cannot
+  retroactively establish an opening signal.
+* `adaptive_learning.historical.population_training.groups` separates
+  range-only examples from full profiles. It compares fixed distance
+  bands against earlier dates, with one vote per date per population.
+  A range-only example cannot train the profile ranker. Intraday shadow
+  `quality_outcomes` counts measured outcomes and missing paths on the
+  original nominations. Missing or ambiguous paths cannot supply wins.
+* `baseline_bracket_research` compares the same simulated fills, and
+  `paper_bracket_research` starts from reconciled paper receipts. One
+  model protects each chunk and the other uses the share-weighted mean
+  acquisition price as fills accumulate. Both use main +30%/−10% and
+  fallback +4%/−2% with the same closing-minute deadline. Resting orders
+  use available executable depth. Liquidating the balance requires later
+  fresh books. Missing paths, mismatched receipts and identical thresholds
+  cannot establish a difference. These estimates cannot establish queue
+  priority, change broker orders or authorize a promotion.
+
+The first recording seeded with both the current strategy and quality
+rules starts a new continuous execution window. Every later gap remains
+visible. Older recordings are retained for diagnosis, including any
+decisions the revised policy would have skipped. Missing counterfactual
+orders or books cannot be replaced with hindsight. The old prospective
+journals, all four performance loggers and promotion thresholds remain
+in place. A new adaptive method fingerprint separates revised estimates
+from earlier ones.
