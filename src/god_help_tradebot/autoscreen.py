@@ -319,9 +319,11 @@ def discover_market_snapshots(
         # volume baseline before yesterday's DAY_1 row for the same symbol.
         sources.sort(key=lambda source: source[1] != "PRE_MARKET")
     seen: dict[str, MarketSnapshot] = {}
+    attribution: dict[str, dict[str, None]] = {}
     ranked_lists: dict[str, list[dict[str, Any]]] = {}
     rank_failed = False
     for fetch, rank in sources:
+        label = "gainers" if fetch is fetch_top_gainers else "losers" if fetch is fetch_top_losers else "most_active"
         rank_source = rank in rank_sources and fetch in (fetch_top_gainers, fetch_top_losers)
         try:
             rows = fetch(broker, limit=SCREENER_MAX_ROWS if config.timed_trailing_mode else config.screener_list_limit,
@@ -344,6 +346,7 @@ def discover_market_snapshots(
                         or (buying_power is not None and snapshot.price > buying_power)):
                     continue
                 seen.setdefault(snapshot.symbol, snapshot)
+                attribution.setdefault(snapshot.symbol, {})[f"{label}:{rank}"] = None
                 retained += 1
                 if retained >= config.screener_list_limit:
                     break
@@ -362,7 +365,8 @@ def discover_market_snapshots(
         return DiscoveryResult([], len(seen), 0, 0)
     offset = quote_offset % len(eligible)
     rotated = eligible[offset:] + eligible[:offset]
-    selected = rotated[:DISCOVERY_QUOTE_BATCHES * 100]
+    selected = [replace(s, discovery_sources=tuple(attribution[s.symbol]))
+                for s in rotated[:DISCOVERY_QUOTE_BATCHES * 100]]
     if allow_price_fallback:
         snapshots = [replace(snapshot, bid=snapshot.price, ask=snapshot.price, live_quote_available=False)
                      for snapshot in selected if isfinite(snapshot.price) and snapshot.price > 0]

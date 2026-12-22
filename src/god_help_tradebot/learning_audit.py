@@ -12,11 +12,11 @@ from math import ceil
 from time import monotonic
 
 from . import adaptive_fit as fits, adaptive_history, adaptive_model as model, ranking_runtime
-from .finalist_models import TARGET, SIDES
+from .finalist_models import FEATURES, TARGET, SIDES
 from .locked_validation import _load, _period, _seal, digest
 from .schedule import EASTERN, get_trading_session
 
-RULES = "directional-learning-audit-v1"
+RULES = "directional-learning-audit-v2"
 ARMS = ("original", "simple", "configured", "frozen", "challenger")
 
 
@@ -66,7 +66,9 @@ def _plan(folder, tier, now, table, config, through):
 
 
 def _choices(slate, plan, tier):
-    pairs = [(r["side"], r) for r in slate]
+    # The observation also contains later outcomes, identifiers and ranks.
+    # Pass the same pre-entry feature schema as the paper monitor.
+    pairs = [(r["side"], {k:r.get(k) for k in (*model.FIELDS, "regime")}) for r in slate]
     values = [r.get("persistence") for r in slate]
     slots = dict(original=0, simple=max(range(3), key=values.__getitem__) if None not in values else None)
     for arm in ("frozen", "challenger"):
@@ -82,30 +84,79 @@ def _choices(slate, plan, tier):
             raise ValueError("unavailable configured model")
         slots["configured"] = model.choose(prior["table"], pairs)
     else:
+        if 1 <= strategy <= 6:
+            pairs = [(r["side"], {k:r.get(k) for k in FEATURES}) for r in slate]
         slots["configured"] = ranking_runtime._winner(tier, datetime.fromisoformat(slate[0]["time"]),
                                                        strategy, plan["text"], pairs)
     return slots
 
 
+def _recovery(changes):
+    """A hold can clear only on a disjoint block of ten fresh paired changes."""
+    held = False
+    cumulative = 0
+    target_total = net_total = 0.
+    window = []
+    triggered = recovered = None
+    for day, targets, net in changes:
+        window.append((targets, net))
+        cumulative += 1
+        target_total += targets
+        net_total += net
+        if not held and cumulative >= 10 and target_total < 0 and net_total < 0:
+            held, triggered = True, day
+            window = []
+            continue
+        if len(window) < 10:
+            continue
+        hits = sum(t for t, _ in window)
+        delta = sum(n for _, n in window)
+        if held and hits > 0 and delta > 0:
+            held, recovered = False, day
+            cumulative = 0
+            target_total = net_total = 0.
+        elif not held and hits < 0 and delta < 0:
+            held, triggered = True, day
+        window = []
+    return dict(hold=held, triggered=triggered, recovered=recovered, block_changes=len(window),
+                paired_changes=len(changes))
+
+
 def _compare(folder, tier, days):
     """Compare identical complete candidate slates only. Measure abstentions separately."""
-    scores = {side: {arm: Counter() for arm in ARMS} for side in SIDES}
+    panels = (*SIDES, "joint")
+    scores = {side: {arm: Counter() for arm in ARMS} for side in panels}
+    changes = {s: {arm: [] for arm in ("original", "configured")} for s in panels}
+    calibration = {s: Counter() for s in SIDES}
     for saved in days:
         day = saved["day"]
         path = folder / ("compare-" + day + ".json")
+        if "comparison" in saved and saved["comparison"] is None:
+            continue
         if not path.exists():
+            if saved.get("comparison"):
+                raise ValueError("missing comparison")
             continue
         plan = _load(path)
+        if "comparison" in saved and digest(plan) != saved["comparison"]:
+            raise ValueError("changed comparison")
         created = datetime.fromisoformat(plan["created"])
         session = get_trading_session(date.fromisoformat(day))
         if (not session or created.utcoffset() is None or created >= session.market_open-timedelta(minutes=30)
                 or plan["day"] != day or plan["tier"] != tier or plan["through"] and plan["through"] >= day):
             raise ValueError("late or changed forecast")
-        for side in SIDES:
-            slate = [r for r in saved["rows"] if r["side"] == side]
+        for side in panels:
+            slate = saved.get("joint", []) if side == "joint" else [r for r in saved["rows"] if r["side"] == side]
             if len(slate) != 3:
                 continue
-            for arm, index in _choices(slate, plan, tier).items():
+            slots = _choices(slate, plan, tier)
+            if side == "joint" and slots["challenger"] is not None:
+                for r in slate:
+                    estimate = model.explain(plan["challenger"], r["side"], r)
+                    index = min(1., max(0., estimate["target_index"]))
+                    error = index-int(r["outcome"] == "target")
+                    calibration[r["side"]].update(names=1, signed_error=error, squared_error=error*error)
+            for arm, index in slots.items():
                 counters = scores[side][arm]
                 if index is None:
                     counters["abstained"] += 1
@@ -115,6 +166,31 @@ def _compare(folder, tier, days):
                 counters.update(sessions=1, targets=int(hit), stops=int(chosen["outcome"] == "stop"),
                                 changed=int(index != 0), paired_target_delta=int(hit)-int(original["outcome"] == "target"),
                                 paired_net_delta=chosen["net_return"]-original["net_return"])
+                counters[chosen["side"]] += 1
+                if arm == "challenger":
+                    for reference in changes[side]:
+                        other = slots[reference]
+                        if other is None:
+                            counters["unpaired_"+reference] += 1
+                            continue
+                        prior = slate[other]
+                        target_delta = int(hit)-int(prior["outcome"] == "target")
+                        delta = chosen["net_return"]-prior["net_return"]
+                        counters["paired_"+reference] += 1
+                        counters[reference+"_target_delta"] += target_delta
+                        counters[reference+"_net_delta"] += delta
+                        if index != other:
+                            changes[side][reference].append((day, target_delta, delta))
+    for s in panels:
+        scores[s]["recovery"] = {arm: _recovery(series) for arm, series in changes[s].items()}
+    biases = []
+    for stats in calibration.values():
+        if stats["names"]:
+            stats["bias"] = stats["signed_error"]/stats["names"]
+            stats["brier"] = stats["squared_error"]/stats["names"]
+            biases.append(stats["bias"])
+    scores["joint"]["calibration"] = dict(sides=calibration,
+        absolute_bias_gap=abs(biases[0]-biases[1]) if len(biases)==2 else None)
     return scores
 
 
@@ -128,33 +204,50 @@ def _watch(days, report, comparison, table):
     for side in SIDES:
         info = report["sides"][side]
         observed = {r["day"] for d in days for r in d["rows"] if r["side"] == side}
-        if info["days"] > len(observed) or info["held_days"] != max(0, info["days"] - model.WARMUP):
+        if (info["days"] > len(observed)
+                or info["held_days"]+info.get("excluded_old_tests", 0) != max(0, info["days"] - model.WARMUP)):
             problems.append(side+"_repeated_observations")
         if info["strongest_null"] >= model.THRESHOLD:
             problems.append(side+"_null_alarm")
         if table and (info["days"] < model.MIN_DAYS or not info["sequential"]["passed"]):
             problems.append(side+"_premature")
         result = comparison[side]["challenger"]
-        if result["changed"] >= 10 and result["paired_target_delta"] < 0 and result["paired_net_delta"] < 0:
+        review = comparison[side].get("recovery", {})
+        if (not review.get("original", {}).get("recovered") and result["changed"] >= 10
+                and result["paired_target_delta"] < 0 and result["paired_net_delta"] < 0):
             problems.append(side+"_paired_regression")
         if any(row["decay"] for row in info["signals"].values()):
             warnings.append(side+"_signal_decay")
+    for side, scores in comparison.items():
+        for reference, review in scores.get("recovery", {}).items():
+            if review["hold"]:
+                problems.append(side+"_"+reference+"_regression")
     return dict(decision="hold" if problems else "clear", problems=problems, warnings=warnings,
                 promotion_eligible=False)
 
 
 def _coverage(days):
     counts = Counter()
+    utilization, book = Counter(), Counter()
+    by_source = {}
+    delivery = None
     lanes = {s: {b: Counter() for b in ("first_three", "additional")} for s in SIDES}
     for d in days:
         counts[d["status"]] += 1
+        utilization.update(d.get("utilization", {}))
+        book.update(d["coverage"].get("counts", {}))
+        if "audit" in d["coverage"]:
+            delivery = dict(day=d["day"], **d["coverage"]["audit"])
+            for source, c in delivery.get("by_source", {}).items():
+                by_source.setdefault(source, Counter()).update(c)
         for side, groups in d["coverage"].get("by_direction", {}).items():
             for band, metrics in groups.items():
                 lanes[side][band].update({key: metrics[key] for key in ("offered", "measured")})
     for groups in lanes.values():
         for band in groups.values():
             band["missing_rate"] = 1-band["measured"]/band["offered"] if band["offered"] else None
-    return dict(sessions=counts, by_direction=lanes)
+    return dict(sessions=counts, by_direction=lanes, counts=book, utilization=utilization,
+                by_source=by_source, latest_delivery=delivery)
 
 
 def _runner_forecast(days):
@@ -187,25 +280,36 @@ def _runner_forecast(days):
     return output
 
 
+def evaluate(folder, tier, days, protocol):
+    """Recreate the guard on this exact prefix. Later outcomes have no vote."""
+    primary, auxiliary = fits.sample(days)
+    settings = dict(auxiliary=auxiliary, after=protocol["after"], threshold=protocol["threshold"])
+    diag = model.diagnostics(primary, tier, **settings)
+    table = model.fit(primary, tier, **settings)
+    comparison = _compare(folder, tier, days)
+    return diag, table, comparison, _watch(days, diag, comparison, table)
+
+
 def _study(root, data, payload, tier, now, history, deadline, config):
+    from .research_quality import ablation
     report, days = fits.collect(root, data, payload, tier, now, history, deadline)
     folder = fits._folder(root, report["plan"], report["methods"], tier)
     primary, auxiliary = fits.sample(days)
-    diag = model.diagnostics(primary, tier, auxiliary=auxiliary)
-    table = model.fit(primary, tier, auxiliary=auxiliary)
-    comparison = _compare(folder, tier, days)
-    guard = _watch(days, diag, comparison, table)
+    diag, table, comparison, guard = evaluate(folder, tier, days, report["protocol"])
     proposal = table if guard["decision"] == "clear" else None
-    plan = _plan(folder, tier, now, proposal, config, report["through"])
+    plan = _plan(folder, tier, now, table, config, report["through"])
     counts = Counter()
     first = None
     for saved in days:
-        counts.update(set(r["side"] for r in saved["rows"]))
+        for side in set(r["side"] for r in saved["rows"]):
+            if counts[side] < model.WARMUP or saved["day"] > report["protocol"]["after"]:
+                counts[side] += 1
         if first is None and min(counts[s] for s in SIDES) >= model.MIN_DAYS:
             first = saved["day"]
     report.update(diagnostics=diag, coverage=_coverage(days), watchdog=guard, comparison=comparison,
                   auxiliary_rows=len(auxiliary), complete_rows=len(primary), forecast_for=plan["day"],
                   first_possible_cutoff=first, candidate_for_replay=bool(proposal),
+                  ablation=ablation(primary, auxiliary, tier, report["protocol"]["after"]),
                   roster_opportunity=_runner_forecast(days))
     return report, primary, auxiliary
 
@@ -232,7 +336,11 @@ def refresh(root, data, payload, now, campaigns, deadline):
         except fits.ERRORS as error:
             study = dict(status="invalid", promotion_eligible=False, error=type(error).__name__)
         result["tiers"][tier] = study
-    result["comparisons"] = adaptive_history.diagnostics(rows, trades=campaigns)
+    result["comparisons"] = adaptive_history.diagnostics(rows, trades=campaigns, archive=earlier)
+    for lane in order:
+        s = result["tiers"][lane["tier"]].get("diagnostics", {}).get("sides", {}).get(lane["side"])
+        if s:
+            lane["information"] = s["difficulty"]
     result["additional_observations"] = len(supplemental)
     result["status"] = ("collecting" if all(t["status"] == "collecting" for t in result["tiers"].values())
                         else "incomplete")
@@ -279,11 +387,19 @@ def summary(parallel, recorded):
                   required_days=recorded.get("required_eligible_days"), tiers={})
     adaptive = parallel.get("adaptive_learning", {})
     result["status"] = adaptive.get("status", "waiting_for_capture")
+    result["historical"] = adaptive.get("historical", {})
+    result["history_recovery"] = parallel.get("history_recovery", {})
+    result["opening_archive"] = parallel.get("main_research", {}).get("opening_archive", {})
+    result["capture_archive"] = parallel.get("capture_archive", {})
     for tier, report in adaptive.get("tiers", {}).items():
         sides = report.get("diagnostics", {}).get("sides", {})
         result["tiers"][tier] = dict(status=report["status"], watchdog=report.get("watchdog", {}).get("decision"),
             candidate_for_replay=report.get("candidate_for_replay", False),
             auxiliary_rows=report.get("auxiliary_rows", 0), first_possible_cutoff=report.get("first_possible_cutoff"),
-            sides={s: dict(days=item["days"], reasons=item["reasons"], effective=item["effective_contrasts"])
+            deliveries=report.get("deliveries"), protocol=report.get("protocol"), comparison=report.get("comparison"),
+            blockers=report.get("coverage", {}).get("counts"), ablation=report.get("ablation"),
+            sides={s: dict(days=item["days"], reasons=item["reasons"], effective=item["effective_contrasts"],
+                           contrasts=item.get("contrast_days"), difficulty=item.get("difficulty"),
+                           concentration=item.get("concentration"), auxiliary_days=item.get("auxiliary_days"))
                    for s, item in sides.items()})
     return result

@@ -19,7 +19,8 @@ from . import market_context, signal_features
 from .adaptive_capture import RULES, PER_SIDE, SIDES
 from .alternative_capture import SOURCES
 from .backtest import _snapshot_from
-from .capture_health import impaired
+from .capture_health import gap_path
+from .capture_audit import Delivery, scoped_gaps
 from .execution_evidence import entry_report_known, fresh, observed_borrow, observed_quote, source_time
 from .fallback import FALLBACK_RULES, MANDATORY, OBSERVE, STRATEGIES
 from .forward_finalists import WAIT, _known, _label
@@ -176,9 +177,17 @@ def _nominations(files, session, tier, deadline, counts):
                     counts["invalid_input"] += 1
                     continue
                 key = side, symbol
+                sources = item.get("discovery_sources", (item.get("snapshot") or {}).get("discovery_sources"))
+                if (isinstance(sources, list) and len(sources) <= 32
+                        and all(isinstance(s, str) and 0 < len(s) <= 64 for s in sources)):
+                    candidate["discovery_sources"] = sorted(set(sources))
+                if not expanded:
+                    candidate["watched"] = item.get("watched") is True
                 if key in result:
                     if candidate["observed_at"] == result[key]["observed_at"]:
                         result[key].update({k: candidate[k] for k in market_context.FIELDS})
+                        if "discovery_sources" in candidate:
+                            result[key]["discovery_sources"] = candidate["discovery_sources"]
                 else:
                     result[key] = candidate
         for side, ordinals in legacy.items():
@@ -191,22 +200,31 @@ def _nominations(files, session, tier, deadline, counts):
     return result
 
 
-def _events(stream, path, symbols, session, deadline, counts, external):
+def _events(stream, path, symbols, session, deadline, counts, external, audit):
     """Merge by receipt clock. Reorder bounded writer jitter without backdating any book."""
     queue, index = [], 0
     jitter = timedelta(seconds=30) if stream == "learning" else JITTER
     last = session.market_open
     for row in _rows(path, deadline):
-        if not (row.get("quotes") or row.get("trades") or row.get("borrow")):
+        market = row.get("quotes") or row.get("trades") or row.get("borrow")
+        if not market and not any(row.get(k) for k in ("event", "short_evidence", "picks", "short_request",
+                                                        "short_fill", "halted", "volatility_pauses", "provider_gaps")):
             continue
         when = source_time(row["time"]).astimezone(EASTERN)
         if not session.market_open <= when < session.market_close:
             continue
         if (not _known(row) or stream != "primary" and row.get("promotion_eligible") is not False
-                or stream == "learning" and (row.get("rules") != RULES or row.get("event") != "book")
-                or stream in ("main", "fallback", "learning") and row.get("source") not in SOURCES
-                or stream == "supplemental" and (row.get("source") != external["source"] or "available_at" not in row)
+                or stream == "learning" and row.get("rules") != RULES
                 or "available_at" in row and not fresh(source_time(row["available_at"]), when, 30)):
+            counts["unverified_source"] += 1
+            continue
+        if stream != "supplemental":
+            audit.observe(stream, row, when)
+        if not market:
+            continue
+        if (stream == "learning" and row.get("event") not in ("book", "barrier")
+                or stream in ("main", "fallback", "learning") and row.get("source") not in SOURCES
+                or stream == "supplemental" and (row.get("source") != external["source"] or "available_at" not in row)):
             counts["unverified_source"] += 1
             continue
         items = [(item.get("symbol"), item, key[:-1]) for key in ("quotes", "trades")
@@ -216,6 +234,13 @@ def _events(stream, path, symbols, session, deadline, counts, external):
         for symbol, item, kind in items:
             if symbol not in symbols:
                 continue
+            if kind == "borrow" and isinstance(item, dict) and item.get("shortable") is True:
+                # A conflicting zero or malformed quantity cannot authorize
+                # even an auxiliary one-share test. Explicit denials still apply.
+                qty = item.get("permitted_quantity", item.get("quantity", 1))
+                if type(qty) is not int or qty <= 0:
+                    item = dict(item, shortable=False)
+                    counts["unusable_borrow_quantity"] += 1
             if (not _known(item) or not entry_report_known(item, when, max_age_seconds=86400 if kind == "borrow" else 30)
                     or kind == "borrow" and observed_borrow(item, when) is None
                     or kind == "quote" and observed_quote(item, when) is None
@@ -230,6 +255,8 @@ def _events(stream, path, symbols, session, deadline, counts, external):
             if when < last:
                 counts["reordered"] += 1
             last = max(last, when)
+            if kind == "quote" and stream != "supplemental":
+                audit.book(observed_quote(item, when), when, row.get("source"))
             index += 1
             item = dict(item, type=kind, symbol=symbol, time=when)
             heappush(queue, (when, ("borrow", "trade", "quote").index(kind), index, stream, item))
@@ -241,7 +268,7 @@ def _events(stream, path, symbols, session, deadline, counts, external):
         yield heappop(queue)
 
 
-def _measure(files, roster, session, tier, deadline, counts, external):
+def _measure(files, roster, session, tier, deadline, counts, external, audit):
     trials = defaultdict(list)
     for candidate in roster.values():
         start = source_time(candidate["time"])
@@ -250,8 +277,8 @@ def _measure(files, roster, session, tier, deadline, counts, external):
         sim = Simulation(dict(candidate, time=start.isoformat()), "auxiliary",
                          fallback_exit="bracket" if tier == "fallback" else None)
         trials[candidate["symbol"]].append((candidate, sim))
-    streams = [_events(name, path, trials, session, deadline, counts, external) for name, path in files.items()
-               if name != "manifest" and (name != "supplemental" or external)]
+    streams = [_events(name, path, trials, session, deadline, counts, external, audit) for name, path in files.items()
+               if name not in ("manifest", "health", "writer") and (name != "supplemental" or external)]
     conflicts, last = set(), {}
     for when, _, _, stream, item in merge(*streams, key=lambda t: t[:2]):
         symbol = item["symbol"]
@@ -281,7 +308,8 @@ def _measure(files, roster, session, tier, deadline, counts, external):
             stats = bias[candidate["side"]]["first_three" if candidate["rank"] <= 3 else "additional"]
             stats["offered"] += 1
             result = trial.result(session.market_close)
-            label = _label(result, "conflicting_books" if symbol in conflicts else None)
+            label = _label(result, "conflicting_books" if symbol in conflicts else audit.reason(candidate, result))
+            audit.finish(candidate, result, label)
             if label["outcome"] == "unmeasured":
                 counts[label["attrition"]] += 1
             else:
@@ -294,7 +322,7 @@ def _measure(files, roster, session, tier, deadline, counts, external):
     return rows, bias
 
 
-def recover(data, day, tier, *, deadline=float("inf")):
+def recover(data, day, tier, *, deadline=float("inf"), include_supplemental=True):
     """Run for a closed date only. Supplemental examples can supply weak priors only."""
     counts = Counter()
     result = dict(status="missing", promotion_eligible=False, rows=[], coverage=dict(counts=counts))
@@ -305,23 +333,30 @@ def recover(data, day, tier, *, deadline=float("inf")):
             raise ValueError("invalid auxiliary request")
         if datetime.now(EASTERN) < session.market_close + timedelta(minutes=20):
             return dict(result, status="pending")
-        if impaired(data, day):
-            return dict(result, status="impaired")
         data = Path(data)
         filename = day + ".jsonl"
         files = {k: data / folder / filename for k, folder in (
             ("main", "shadow"), ("fallback", "fallback"), ("primary", "."), ("learning", "learning"),
             ("supplemental", "supplemental"))}
-        files["manifest"] = files["supplemental"].with_suffix(".json")
+        if include_supplemental:
+            files["manifest"] = files["supplemental"].with_suffix(".json")
+        else:
+            del files["supplemental"]
+        files["health"] = gap_path(data, day)
+        files["writer"] = data / "learning" / "health" / filename
         before = [_signature(p) for p in files.values()]
+        cutoffs = scoped_gaps(data, session)
+        if cutoffs is None:
+            return dict(result, status="impaired")
         roster = _nominations(files, session, tier, deadline, counts)
         if not roster:
             return result
-        external = _external(files["supplemental"])
-        rows, bias = _measure(files, roster, session, tier, deadline, counts, external)
-        if before != [_signature(p) for p in files.values()] or impaired(data, day):
+        external = _external(files["supplemental"]) if include_supplemental else None
+        audit = Delivery(roster, session, cutoffs)
+        rows, bias = _measure(files, roster, session, tier, deadline, counts, external, audit)
+        if before != [_signature(p) for p in files.values()]:
             raise ValueError("observation changed during recovery")
-        result["coverage"].update(offered=len(roster), measured=len(rows), by_direction=bias)
+        result["coverage"].update(offered=len(roster), measured=len(rows), by_direction=bias, audit=audit.report())
         return dict(result, status="audited", rows=rows)
     except TimeoutError:
         return dict(result, status="processing")

@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite, log2
 from typing import TypeGuard
 
@@ -46,6 +46,8 @@ class MarketSnapshot:
     # Final completed premarket candle tested an earlier extreme. None means no verified test.
     premarket_high_rejected: bool | None = None
     premarket_low_rejected: bool | None = None
+    # Provenance only. Do not change candidate comparisons or scoring.
+    discovery_sources: tuple[str, ...] = field(default=(), compare=False, repr=False)
 
     @property
     def gap_percent(self) -> float | None:

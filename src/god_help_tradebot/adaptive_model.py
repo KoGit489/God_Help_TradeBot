@@ -4,10 +4,10 @@ The held-forward test uses a single bounded concordance per market day. If its
 conditional mean is nonpositive given past evidence, each product of (1 + b*x)
 for fixed b in (0,1) is a nonnegative supermartingale under that null. Their
 equal mixture is also one. Ville's inequality bounds the chance it ever reaches
-80 by 1/80 per direction, or <= .05 across the four direction/tier streams
-without requiring independence between streams. This applies to one immutable
-chronological run per stream, not to restarts on favorable samples, new
-experiments or the separate execution tests. The null concerns relative target
+80 by 1/80 per direction in one fixed run. Operational screening uses
+the stricter four-stream boundary assigned by research_quality.version,
+charging subsequent protocols and excluding previously tested dates.
+The separate execution tests have their own budget. The null concerns relative target
 ordering on measurable rosters. It says nothing about trading profitability.
 """
 
@@ -90,17 +90,14 @@ def _auxiliary(rows, tier):
         key = at, day, r["symbol"], r["side"], r.get("tier", tier)
         if panel.setdefault(key, r) != r:
             panel[key] = None
-    daily, sealed = defaultdict(list), {}
+    daily, sealed = defaultdict(lambda: defaultdict(list)), set()
     for key in sorted(panel):
         at, day = key[:2]
-        if panel[key] is None:
+        if panel[key] is None or key[1:] in sealed:
             continue
-        if day not in sealed:
-            sealed[day] = (at, [])
-            daily[at].append(sealed[day][1])
-        if sealed[day][0] == at:
-            sealed[day][1].append(panel[key])
-    return daily
+        sealed.add(key[1:])
+        daily[at][day].append(panel[key])
+    return {at: list(groups.values()) for at, groups in daily.items()}
 
 
 class _Moments:
@@ -163,8 +160,11 @@ class _History:
     def update(self, group, tier):
         self.days += 1
         columns = defaultdict(list)
-        w = 1 / len(group)
+        names = Counter(r["symbol"] for r in group)
         for r in group:
+            # One session of mass, then one equal share per security even
+            # when both directions and both strategies observed that name.
+            w = 1 / (len(names) * names[r["symbol"]])
             t, c = base._labels(r, r.get("tier", tier))
             self.target += w * t
             self.close += w * c
@@ -264,12 +264,12 @@ def _concordance(scores, labels, radii=None):
     return sum(values)/len(values) if values else 0.
 
 
-def _test(xs):
+def _test(xs, threshold=THRESHOLD):
     # Log-space accumulation keeps the process valid for long archives.
     logs = [sum(log1p(b*x) for x in xs) for b in BETS]
     top = max(logs)
     log_e = top + log(sum(exp(v-top) for v in logs)/len(logs))
-    return dict(log_e=log_e, e_value=exp(min(600, log_e)), threshold=THRESHOLD, passed=log_e >= log(THRESHOLD))
+    return dict(log_e=log_e, e_value=exp(min(600, log_e)), threshold=threshold, passed=log_e >= log(threshold))
 
 
 def _held(model, group, tier):
@@ -316,10 +316,11 @@ def _effective(xs):
     return len(xs) / (1 + 2 * max(0., rho))
 
 
-def _series(groups, tier, side, prior):
+def _series(groups, tier, side, prior, *, after=""):
     # Both sides on day d are scored before either is available as a prior.
     own, other, auxiliary = _History(primary=True), _History(), _History()
     held = []
+    dated = defaultdict(list)
     opposite = "long" if side == "short" else "short"
     by_day = {g[0]["day"]: g for g in groups[side]}
     peers = {g[0]["day"]: g for g in groups[opposite]}
@@ -328,7 +329,7 @@ def _series(groups, tier, side, prior):
         if day > last:
             break
         if day in by_day:
-            if own.days >= WARMUP:
+            if own.days >= WARMUP and day > after:
                 model, _ = _train(own, other, auxiliary)
                 held.append(_held(model, by_day[day], tier))
             own.update(by_day[day], tier)
@@ -337,7 +338,14 @@ def _series(groups, tier, side, prior):
         if day in prior:
             # One vote per original session, even when several years of
             # already observed history were imported on the same day.
+            rebuild = any(g[0]["day"] in dated for g in prior[day])
             for group in prior[day]:
+                dated[group[0]["day"]].extend(group)
+            # New names from a previous date replace that date's mass for
+            # future predictions only. Never add a second daily vote.
+            if rebuild:
+                auxiliary = _History()
+            for group in dated.values() if rebuild else prior[day]:
                 auxiliary.update(group, tier)
     model, pairs = _train(own, other, auxiliary)
     return model, pairs, held, auxiliary.days
@@ -369,12 +377,14 @@ def _diagnose(groups, held):
     return results, conflicts
 
 
-def _assess(groups, tier, side, prior, details):
-    model, pairs, held, auxiliary_days = _series(groups, tier, side, prior)
+def _assess(groups, tier, side, prior, details, after="", threshold=THRESHOLD):
+    from .research_quality import concentration, difficulty
+    model, pairs, held, auxiliary_days = _series(groups, tier, side, prior, after=after)
     sessions = groups[side]
+    tested = [g for g in sessions[WARMUP:] if g[0]["day"] > after]
     names, diverse = base._support(sessions, MIN_DAYS)
     contrasts = [h for h in held if h["contrast"] and h["tested"]]
-    test = _test([h["x"] for h in held])
+    test = _test([h["x"] for h in held], threshold)
     control = max(_test([h["null"][k] for h in held])["e_value"] for k in range(NULLS))
     regimes = {}
     for regime in REGIMES:
@@ -387,11 +397,14 @@ def _assess(groups, tier, side, prior, details):
     # Decisions use all dates, including negative gains in homogeneous target
     # groups and periods where a model could not yet produce a valid score.
     reasons = []
-    if len(sessions) < MIN_DAYS:
+    if len(sessions) < MIN_DAYS or len(held) < HOLD:
         reasons.append("minimum_dates")
-    if not diverse or not base._support(sessions[WARMUP:], HOLD)[1]:
+    if not diverse or not base._support(tested, HOLD)[1]:
         reasons.append("ticker_diversity")
-    informative = [g for g, h in zip(sessions[WARMUP:], held) if h["contrast"] and h["tested"]]
+    informative = [g for g, h in zip(tested, held, strict=True) if h["contrast"] and h["tested"]]
+    clusters = concentration(informative, held)
+    if not clusters["passed"]:
+        reasons.append("cluster_concentration")
     hits = base._subset(informative, lambda r: r["outcome"] == "target")
     misses = base._subset(informative, lambda r: r["outcome"] != "target")
     if not base._support(hits, MIN_SYMBOLS)[1] or not base._support(misses, MIN_SYMBOLS)[1]:
@@ -406,7 +419,7 @@ def _assess(groups, tier, side, prior, details):
         reasons.append("dependent_contrasts")
     if control >= THRESHOLD:
         reasons.append("negative_control")
-    if len(sessions) < base.MIN_DAYS + 2*base.BLOCK and len(supported) < 2:
+    if len(held) + WARMUP < base.MIN_DAYS + 2*base.BLOCK and len(supported) < 2:
         reasons.append("early_regime_coverage")
     if any(v["gain"] < 0 for v in supported):
         reasons.append("regime_regression")
@@ -417,28 +430,30 @@ def _assess(groups, tier, side, prior, details):
     model.update(days=len(sessions), symbols=names)
     report = dict(days=len(sessions), symbols=names, passed=not reasons, reasons=reasons,
                   auxiliary_days=auxiliary_days, held_days=len(held), contrast_days=len(contrasts),
+                  excluded_old_tests=len(sessions[WARMUP:])-len(held), concentration=clusters,
                   unscored_days=sum(not h["tested"] for h in held), effective_contrasts=effective,
                   regimes=regimes, sequential=test, strongest_null=control,
                   perturbation=PERTURBATION, worst_case_concordance=robust / len(held) if held else None)
     if details:
         signals, conflicts = _diagnose(sessions, held)
         report.update(signals=signals, contradictions=conflicts, redundancy=pairs,
+                      difficulty=difficulty(held, threshold, len(sessions)),
                       held_target_gain=sum(h["target_gain"] for h in held),
                       held_gain=sum(h["gain"] for h in held))
     return model, report
 
 
-def diagnostics(rows, tier, *, auxiliary=()):
+def diagnostics(rows, tier, *, auxiliary=(), after="", threshold=THRESHOLD):
     """Support and monitoring only. Neither repeated looks nor extra rows add dates."""
     if tier not in TARGET:
         raise ValueError("unknown strategy")
     groups, prior = _groups(rows, tier), _auxiliary(auxiliary, tier)
     return dict(version=VERSION, tier=tier, promotion_eligible=False, minimum_days=MIN_DAYS,
                 test_family=len(SIDES)*len(TARGET), null_controls=NULLS,
-                sides={s: _assess(groups, tier, s, prior, True)[1] for s in SIDES})
+                sides={s: _assess(groups, tier, s, prior, True, after, threshold)[1] for s in SIDES})
 
 
-def fit(rows, tier, *, auxiliary=()):
+def fit(rows, tier, *, auxiliary=(), after="", threshold=THRESHOLD):
     """Return a candidate for external evaluation only. Never promote it here."""
     try:
         if tier not in TARGET:
@@ -446,7 +461,7 @@ def fit(rows, tier, *, auxiliary=()):
         groups, prior = _groups(rows, tier), _auxiliary(auxiliary, tier)
         sides = {}
         for side in SIDES:
-            sides[side], result = _assess(groups, tier, side, prior, False)
+            sides[side], result = _assess(groups, tier, side, prior, False, after, threshold)
             if not result["passed"]:
                 return None
         table = dict(version=VERSION, tier=tier, fields=list(FIELDS), sides=sides)

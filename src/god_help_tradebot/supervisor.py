@@ -88,6 +88,26 @@ def reports(base, now):
                                   blockers=[str(v)[:64] for v in (doc.get("blockers") or [])[:10]])
         if label == "parallel" and doc.get("pending_days"):
             findings.append(issue("shadow_backlog", "Archived shadow sessions awaiting processing"))
+        if label == "parallel" and fresh(stamp, now, 5400):
+            learning = object_of(doc.get("adaptive_learning"))
+            if "signal_learning" in doc:
+                metrics[label]["learning"] = learning.get("status", "missing")
+                for tier in ("main", "fallback"):
+                    audit = object_of(object_of(learning.get("tiers")).get(tier))
+                    signals = object_of(object_of(doc.get("signal_learning")).get(tier))
+                    sealed = object_of(signals.get("coverage")).get("sealed_sessions")
+                    manifest = audit.get("manifest")
+                    if audit.get("status") == "processing":
+                        findings.append(issue("learning_pending", tier+" learning pass needs another cycle", "info"))
+                    elif (learning.get("promotion_eligible") is not False or audit.get("status") != "collecting"
+                          or audit.get("promotion_eligible") is not False or not isinstance(manifest, list)
+                          or type(sealed) is not int or len(manifest) != sealed):
+                        findings.append(issue("learning_unverified", tier+" learning journal is incomplete or invalid"))
+                    elif object_of(audit.get("watchdog")).get("decision") != "clear":
+                        findings.append(issue("learning_guard", tier+" adaptive ranking withheld"))
+            for key in ("capture_archive", "history_recovery"):
+                if object_of(doc.get(key)).get("status") in ("invalid", "low_space"):
+                    findings.append(issue("archive_unverified", key+" needs inspection"))
         if label == "parallel" and fresh(stamp, now, 5400) and "selection_diagnostics" in doc:
             diagnostics = object_of(doc["selection_diagnostics"])
             if diagnostics.get("promotion_eligible") is not False or diagnostics.get("status") not in (
@@ -112,6 +132,11 @@ def reports(base, now):
         findings.append(issue("research_failed", "Research error artifact requires a clean rerun"))
     session = get_trading_session(now.date())
     if session and session.market_open + timedelta(minutes=10) < now < session.market_close:
+        from .capture_audit import health
+        writer = health(base / "data", now)
+        metrics["learning_capture"] = writer["status"]
+        if writer["status"] == "degraded":
+            findings.append(issue("learning_capture", "Observation gaps: "+", ".join(writer["issues"])[:128]))
         if (root / "shadow" / "pause").exists():
             findings.append(issue("shadow_paused", "Manual pause respected"))
         else:

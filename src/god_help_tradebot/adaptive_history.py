@@ -21,8 +21,8 @@ from .schedule import EASTERN, get_trading_session
 from .screen import MarketSnapshot
 from .selection_signals import REACH_RULES, SELECTION_RULES, premarket_rejections
 
-RULES = "archived-signal-proxy-v1"
-MAX_SESSIONS = 40
+RULES = "archived-signal-proxy-v2"
+MAX_SESSIONS = 5 * 253
 ERRORS = (KeyError, AttributeError, ValueError, TypeError, ArithmeticError, OSError, RecursionError)
 
 
@@ -67,14 +67,13 @@ class Rosters:
                 for k in [k for k in self.rosters if k[:2] == (earliest, tier)]:
                     del self.rosters[k]
             dates.add(day)
-            group = self.rosters[day, tier, row["side"], row["time"]]
-            group.append(row)
-            group.sort(key=lambda r: (r["strategy"] == "participation", -r["score"], r["symbol"]))
-            del group[3:]
+            self.rosters[day, tier, row["side"], row["time"]].append(row)
 
-    def records(self):
+    def records(self, *, all_names=False):
+        def order(r):
+            return r["strategy"] == "participation", -r["score"], r["symbol"]
         return [dict(r, rank=i) for key in sorted(self.rosters)
-                for i, r in enumerate(self.rosters[key], 1)]
+                for i, r in enumerate(sorted(self.rosters[key], key=order), 1) if all_names or i <= 3]
 
 
 def _rosters(scans, now):
@@ -97,7 +96,7 @@ def _rosters(scans, now):
         if now >= session.market_close:
             groups[r["day"], tier, r["side"], int(minutes)].append(r)
     for g in groups.values():
-        if (not 1 <= len(g) <= 3 or len({r["symbol"] for r in g}) != len(g)
+        if (not g or len({r["symbol"] for r in g}) != len(g)
                 or [r["rank"] for r in g] != list(range(1, len(g)+1))):
             raise ValueError("invalid archived roster")
     return groups
@@ -138,10 +137,15 @@ def replay(root, data, now, *, deadline=float("inf"), study=None):
                 continue
             first.add((day, tier, side))
             counts["directional_rosters"] += 1
-            if any(r["outcome"] in ("ambiguous_stop", "unmeasured") for r in group):
+            counts["offered"] += len(group)
+            measured = [r for r in group if r["outcome"] not in ("ambiguous_stop", "unmeasured")]
+            if len(measured) != len(group):
                 counts["censored_rosters"] += 1
-                continue
-            selected[day, tier].extend(group)
+                counts["censored_names"] += len(group) - len(measured)
+            if measured:
+                counts["additional_measured"] += sum(r["rank"] > 3 for r in measured)
+                counts[f"{tier}/{side}"] += len(measured)
+                selected[day, tier].extend(measured)
         output = []
         for (day, tier), slate in sorted(selected.items()):
             if monotonic() >= deadline:
@@ -172,7 +176,7 @@ def _distance(row, other):
     return sum(abs(row[k]-other[k]) for k in keys)/len(keys) if len(keys) >= 5 else None
 
 
-def diagnostics(rows, *, trades=()):
+def diagnostics(rows, *, trades=(), archive=()):
     """Descriptive comparisons only. Do not infer a fill or causality from a sampled path."""
     groups, decisions = defaultdict(list), {}
     for row in rows:
@@ -185,6 +189,10 @@ def diagnostics(rows, *, trades=()):
             tier = trade.get("tier", "fallback" if trade.get("fallback") else "main")
             decisions[tier, side, opened.astimezone(EASTERN).date().isoformat()] = trade
     reports = {}
+    earlier = defaultdict(list)
+    for r in archive:
+        if r.get("promotion_eligible") is False and r.get("source") == "historical_bars":
+            earlier[r["tier"], r["side"]].append(r)
     for tier in TARGET:
         for side in SIDES:
             clocks, counts, causes = defaultdict(Counter), Counter(), Counter()
@@ -226,7 +234,7 @@ def diagnostics(rows, *, trades=()):
                 # One closest different name per previous date. No future
                 # examples or selection by realized outcome.
                 matches = []
-                for panel in history[-60:]:
+                for panel in history[-MAX_SESSIONS:]:
                     peers = [(d, r["symbol"], r["outcome"]) for r in panel
                              if r["symbol"] != probe["symbol"] and (d := _distance(probe, r)) is not None]
                     if peers:
@@ -235,6 +243,23 @@ def diagnostics(rows, *, trades=()):
                 latest = dict(day=key[2], symbol=probe["symbol"], similar_dates=len(neighbors),
                               outcomes=dict(Counter(v[2] for v in neighbors)))
                 history.append(slate)
+            if latest:
+                # Retrospective context only. An old session imported today
+                # must never masquerade as information known at the decision.
+                analogs = {}
+                for r in earlier[tier, side]:
+                    if (r["day"] >= latest["day"] or r["symbol"] == probe["symbol"]
+                            or r["regime"] != probe["regime"] or r["regime"] == "unknown"):
+                        continue
+                    d = _distance(probe, r)
+                    if d is not None:
+                        item = (d, r["symbol"], r["day"], r["outcome"], r["available_day"])
+                        analogs[r["day"]] = min(item, analogs.get(r["day"], item))
+                peers = sorted(analogs.values())[:10]
+                latest["historical_analogs"] = dict(
+                    dates=len(peers), years=sorted({r[2][:4] for r in peers}),
+                    outcomes=dict(Counter(r[3] for r in peers)),
+                    known_before_decision=sum(r[4] < latest["day"] for r in peers))
             reports[f"{tier}/{side}"] = dict(selection=dict(counts), timing={k: dict(v) for k,v in clocks.items()},
                                               attribution=dict(causes), latest=latest)
     return dict(promotion_eligible=False, groups=reports)

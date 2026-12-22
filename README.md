@@ -263,6 +263,10 @@ The sandbox strategy (`dual-session-v4`) seeks one paper trade every trading day
   auxiliary name, repeated replay, or single loss buys a validation day.
   Check `adaptive_learning` in the shadow, execution and strategy lab reports.
   The 20-date minimum gives no guarantee about qualification or profitability.
+- [Historical recovery](HISTORY_RECOVERY.md) covers off-hours Webull repairs,
+  dated listings, prior observations, fixed cohorts and optional licensed imports.
+  See [the 55 evidence and reliability upgrades](EVIDENCE_UPGRADES.md) for the
+  new coverage, timing, validation, replay and recovery checks.
 - **Joint signal research.** The separate, credential-free worker tests a predeclared
   3 x 3 x 3 grid: three ranking blends, three confirmation blends and
   `exit_chase_polls` (1, 2 or 4). The default blends retain the live strategy;

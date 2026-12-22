@@ -61,7 +61,8 @@ from .screen import (
     screen_prepop_candidates,
 )
 from .webull_history import MAX_M1_KEYS, M1_BUDGET, normalize_symbol
-from .selection_signals import BENCHMARKS, MAX_HISTORY, MIN_HISTORY, SELECTION_RULES, SelectionArchive, premarket_rejections
+from .selection_signals import (BENCHMARKS, MAX_HISTORY, MIN_HISTORY, SELECTION_RULES, SelectionArchive,
+                                _unusable, premarket_rejections)
 
 LAB_VERSION = 10
 ENTRY_RULES = "opening-cohort-single-buffered-limit-next-open-v2"
@@ -1606,6 +1607,9 @@ def _m1_days(folder: Path, symbol: str, wanted: dict[int, int], info: dict[str, 
     for path in folder.glob("*.json"):
         budget.check()
         try:
+            if folder.is_symlink() or path.is_symlink():
+                info["rejected_pages"] += 1
+                continue
             size = path.stat().st_size
             info["bytes_read"] += size
             if info["bytes_read"] > M1_BUDGET:
@@ -1617,11 +1621,12 @@ def _m1_days(folder: Path, symbol: str, wanted: dict[int, int], info: dict[str, 
         except (OSError, ValueError):
             info["rejected_pages"] += 1
             continue
-        if (not isinstance(page, dict) or page.get("source") != "Webull OpenAPI"
+        if (not isinstance(page, dict) or _unusable(page, live=False) or page.get("source") != "Webull OpenAPI"
                 or page.get("adjustment") != "unadjusted" or page.get("trading_sessions") != ["RTH"]
                 or page.get("timespan") != "M1" or page.get("symbol") != symbol
                 or not isinstance(page.get("bars"), list) or len(page["bars"]) > 1200
-                or any(not isinstance(r, dict) or r.get("symbol") != symbol or r.get("timespan") != "M1"
+                or any(not isinstance(r, dict) or _unusable(r, live=False)
+                       or r.get("symbol") != symbol or r.get("timespan") != "M1"
                        for r in page["bars"])):
             info["rejected_pages"] += 1
             continue

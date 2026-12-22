@@ -306,7 +306,6 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
         recorded["ranking_policy"] = ranking_policy.POLICY
         from .shadow_study import summary as shadow_summary
         from .learning_audit import summary as learning_summary
-        recorded["adaptive_learning"] = learning_summary(shadow_summary(pipeline.root), recorded)
         active = _live_config(pipeline.root)
         if active is None or fixed_fingerprint(active) != fixed_fingerprint(config):
             active = config
@@ -356,6 +355,20 @@ def run_recorded(pipeline: Any, state: dict[str, Any], config: BotConfig, now: d
         if state.get("ranking_since"):
             from .recorded_history import replay_days, replay_coverage
             recorded.update(replay_coverage(replay_days(store.days(), state["ranking_since"])))
+        from .recorded_history import replay_days
+        from .validation_health import detection, readiness
+        recorded["adaptive_learning"] = learning_summary(shadow_summary(pipeline.root), recorded)
+        recorded["detection_study"] = detection(pipeline.root, state)
+        check = readiness(replay_days(store.days(), state.get("ranking_since")))
+        lab = _read(pipeline.root / "strategy-lab.json", {})
+        lab = lab if isinstance(lab, dict) else {}
+        replay = lab.get("execution_readiness")
+        replay = replay if isinstance(replay, dict) else {}
+        if (lab.get("fixed_fingerprint") == fixed_fingerprint(config)
+                and replay.get("fingerprint") == check["fingerprint"]
+                and replay.get("promotion_eligible") is False):
+            check = dict(replay, source="strategy_lab", as_of=lab.get("generated_at"))
+        recorded["execution_readiness"] = check
     pending = summary["pending_compaction"]
     if pending:
         done = summary["compacted_now"]
@@ -458,6 +471,8 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
             problems.append("decision_reproduction")
         if base.get("logger_evidence", {}).get("missing_boards"):
             problems.append("missing_final_boards")
+        from .validation_health import readiness
+        recorded["execution_readiness"] = readiness(days, base, blockers=problems)
         if problems:
             recorded.update(baseline_trades=base["trades"], unverifiable_window=problems)
             return _finish(pipeline, state, "blocked_price_path",
@@ -597,6 +612,8 @@ def start(pipeline: Any, state: dict[str, Any], config: BotConfig, now: datetime
     state["ranking_tier"] = ranking_policy.change(baseline_knobs, parameters)
     if state["ranking_tier"]:
         state["ranking_attempt"] = ranking_evidence.reserve(pipeline.root, state["candidate"]["version"])
+        from .validation_health import detection
+        recorded["detection_study"] = detection(pipeline.root, state)
     state["tested_through"] = window["last_day"]  # the holdout is burned from selection on
     pipeline.save(state, "validating_walk_forward", reason="candidate selected on the training days; validating", progress=None)
     return advance(pipeline, state, config, now, recorded)

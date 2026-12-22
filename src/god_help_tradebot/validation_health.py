@@ -2,7 +2,7 @@
 from collections import Counter, defaultdict
 from datetime import date, datetime
 from functools import lru_cache
-from math import ceil, comb, fsum, isfinite
+from math import ceil, comb, fsum, isfinite, log2
 import json
 from random import Random
 
@@ -128,10 +128,31 @@ def forecast(state, replay=None):
                 limit="Volume estimates only. The paired wait excludes directional mix, data gaps, outcome gates and probation.")
 
 
-@lru_cache(maxsize=1)
-def power():
+def detection(root, state):
+    """Quote the reserved test or the next unspent attempt. Never reserve in a report."""
+    from .locked_validation import _load
+    from .research import TERMINAL_STAGES
+    versions = {}
+    try:
+        for i, path in enumerate(sorted((root / "ranking-trials").glob("*.json")), 1):
+            receipt = _load(path)
+            if (path.name != f"{i:07d}.json" or receipt["attempt"] != i or not receipt["version"]
+                    or receipt["version"] in versions):
+                raise ValueError("invalid ranking receipt")
+            versions[receipt["version"]] = i
+        active = state.get("ranking_attempt") if state.get("stage") not in TERMINAL_STAGES else None
+        if active is not None and versions.get(state["candidate"]["version"]) != active:
+            raise ValueError("missing ranking receipt")
+        return dict(power(active or len(versions)+1), reserved=bool(active), status="estimated")
+    except (TypeError, ValueError, KeyError, OSError, AttributeError):
+        return dict(status="unverified_trials", promotion_eligible=False)
+
+
+@lru_cache(maxsize=8)
+def power(attempt=1):
     """Fixed simulation of *necessary* sign tests, not a forecast of actual approvals."""
-    from .ranking_evidence import FAMILY
+    from .ranking_evidence import FAMILY, threshold
+    alpha = threshold(attempt)
     from .refinement_audit import HORIZON
     trials = 4096
     rng = Random(849103)
@@ -143,13 +164,45 @@ def power():
             promote = revert = 0
             for _ in range(trials):
                 wins = sum(rng.random() < p for _ in range(n))
-                promote += tails[wins] * FAMILY <= .05
+                promote += tails[wins] * FAMILY <= alpha
                 revert += tails[wins] * FAMILY * 4 <= .05
             result.append(dict(discordant=n, favorable_probability=p,
                                promotion_sign_pass=promote/trials, first_rollback_sign_pass=revert/trials))
     return dict(simulations_per_case=trials, horizon=HORIZON, family=FAMILY, scenarios=result,
+                attempt=attempt, threshold=alpha, minimum_unopposed_gains=ceil(log2(FAMILY/alpha)),
                 promotion_eligible=False, limit="Conditional sign-test sensitivity only. The 50% row models no edge. "
                 "Real promotions and rollbacks require every other gate, too.")
+
+
+def readiness(days, base=None, *, blockers=()):
+    """Explain observed eligibility separately from continuous baseline integrity."""
+    from .recorded_history import window_fingerprint
+    result = dict(promotion_eligible=False, status="not_replayed" if base is None else
+                  "blocked" if blockers else "checked", days={}, blockers=list(blockers),
+                  fingerprint=window_fingerprint({d["day"]:d["fingerprint"] for d in days}))
+    checks = (base or {}).get("replay_checks", {})
+    for item in days:
+        day = item["day"]
+        raw = checks.get(day)
+        reasons = []
+        if not item.get("band_entry_steps"):
+            reasons.append("no_in_band_entry_quote")
+        if not item.get("seeded_start"):
+            reasons.append("no_start_seed")
+        if not item.get("band_decisions"):
+            reasons.append("no_band_decisions")
+        if raw is not None:
+            reasons.extend(k for k in ("review_seed_gaps", "missing_signals", "entry_quote_gaps",
+                                        "exit_quote_gaps", "borrow_gaps","errors","gaps","missing") if raw.get(k))
+            if raw["matched"] != raw["checked"] or raw["checked"] < raw["entries"]:
+                reasons.append("decision_reproduction")
+        result["days"][day] = dict(entry_quote=bool(item.get("band_entry_steps")), issues=reasons, checks=raw,
+                                   trades=(base or {}).get("by_day", {}).get(day, {}).get("trades"))
+    result["entry_quote_days"] = sum(d["entry_quote"] for d in result["days"].values())
+    result["checked_days"] = len(set(checks).intersection(result["days"]))
+    if base is not None and result["checked_days"] != len(days) and not blockers:
+        result["status"] = "incomplete_checks"
+    return result
 
 
 def _stamp(value):

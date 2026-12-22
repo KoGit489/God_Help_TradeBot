@@ -108,7 +108,7 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
     if parallel:
         report["parallel_research"] = parallel
         log("adaptive_learning", f"{report['adaptive_learning']['status']} | "
-                                f"{report['adaptive_learning']['tiers']} | observations only")
+                                f"{inventory['eligible_days']} entry quote days | observations only")
         trials = parallel.get("finalist_research", {})
         if trials:
             log("finalist_research", f"{trials['status']} | A-G predeclared comparisons excluded from promotions")
@@ -175,8 +175,9 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
         report["status"] = "time_budget_exceeded"
         log("lab_progress", "recorded replay budget reached; completed windows cached for the next run")
     report["work"] = pipeline.work
-    from .validation_health import forecast, power
-    report["detection_study"] = power()
+    from .validation_health import detection, forecast, readiness
+    report["detection_study"] = detection(root, research if research.get("fixed_fingerprint") == fingerprint else {})
+    report["execution_readiness"] = readiness(window, report.get("baseline"), blockers=report.get("blockers", []))
     report["validation_progress"] = forecast(
         research if research.get("fixed_fingerprint") == fingerprint else {}, report.get("baseline"))
     report["joint_research"] = {key: research[key] for key in

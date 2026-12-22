@@ -6,6 +6,7 @@ stream and can affect prior estimates only. Execution dates start later.
 """
 from __future__ import annotations
 
+from collections import Counter
 from datetime import date, datetime
 import json
 from math import isfinite
@@ -26,7 +27,9 @@ def methods(original):
     return digest([signal_fit._methods(original), *(
         Path(__file__).with_name(k + ".py").read_text(encoding="utf8")
         for k in ("adaptive_fit", "adaptive_runtime", "adaptive_model", "market_context", "adaptive_coverage",
-                  "adaptive_capture", "adaptive_history", "learning_audit"))])
+                  "adaptive_capture", "adaptive_history", "learning_audit", "research_quality",
+                  "capture_audit", "main_research", "fallback_history", "opening_archive",
+                  "history_recovery", "history_partitions", "strategy_lab"))])
 
 
 def _folder(root, plan, method, tier):
@@ -77,25 +80,38 @@ def _key(r):
     return r["day"], r["tier"], r["side"], r["symbol"]
 
 
-def _aux(rows, seen, day, available):
+def _aux(rows, seen, day, available, counts=None, *, limit=None):
     from .adaptive_model import FIELDS
     from .historical_inputs import valid_symbol
     from .signal_features import REGIMES
+    counts = counts if counts is not None else Counter()
+    n = 0
     for row in rows:
         key = _key(row)
+        family = f'{row["tier"]}/{row["side"]}/{row.get("source")}'
+        counts["received/"+family] += 1
         if key in seen or row["day"] > day or row.get("available_day", day) > day:
+            counts[("duplicate/" if key in seen else "unavailable/")+family] += 1
             continue
         if (row.get("promotion_eligible") is not False or row["tier"] not in TARGET
                 or date.fromisoformat(row["day"]).isoformat() != row["day"]
                 or row["side"] not in SIDES or not valid_symbol(row["symbol"])
                 or row.get("regime") not in REGIMES or row["outcome"] not in ("target", "stop", "neither")
                 or type(row.get("net_return")) not in (int, float) or not isfinite(row["net_return"])
+                or not any(row.get(k) is not None for k in FIELDS)
+                or any(row.get(k) for k in ("synthetic","inferred","delayed","post_entry"))
                 or any(type(row[k]) not in (int, float) or not 0 <= row[k] <= 1
                        for k in FIELDS if row.get(k) is not None)):
+            counts["invalid/"+family] += 1
+            continue
+        if limit is not None and n >= limit:
+            counts["deferred/"+family] += 1
             continue
         item = {k: row.get(k) for k in ("day", "tier", "side", "symbol", "net_return", "outcome", "regime",
                                        "source", "time", "rank", *FIELDS)}
         seen.add(key)
+        counts["retained/"+family] += 1
+        n += 1
         yield dict(item, auxiliary=True, promotion_eligible=False, available_day=max(available, day))
 
 
@@ -104,26 +120,45 @@ def _source_stamps(data, day):
     # The originals are validated by signal_fit. Bind the additional scan and
     # quote files separately to detect corrections without changing a label.
     return [list(stamp) if (stamp := _signature(data / folder / (day+".jsonl"))) else None
-            for folder in (".", "learning")]
+            for folder in (".", "learning", "shadow/health", "learning/health")]
 
 
-def _late(data, day, tier, folder, deadline, eligible):
-    """Admit later book deliveries only at the next dated seal. No historical rewrite."""
+def _late(data, day, tier, folder, deadline, eligible, stats):
+    """Check unseen deliveries oldest first, including after today's seal."""
     from .adaptive_coverage import recover, _signature
-    paths = sorted((data / "supplemental").glob("????-??-??.json"), reverse=True)
-    for path in [p for p in paths if p.stem < day and p.stem in eligible][:10]:
-        stamp = digest([_signature(path), _signature(path.with_suffix(".jsonl")), path.stem])
+    paths = sorted((data / "supplemental").glob("????-??-??.json"))
+    for path in paths:
+        if path.stem not in eligible or path.stem > day:
+            continue
+        def signature():
+            return digest([_signature(path), _signature(path.with_suffix(".jsonl")), path.stem,
+                           _source_stamps(data, path.stem)])
+        stamp = signature()
         receipt = folder / ("late-" + stamp[:24] + ".json")
         if receipt.exists():
             saved = _load(receipt)
         else:
+            if stats["checked"] >= 10 or monotonic() >= deadline:
+                stats["pending"] += 1
+                continue
+            stats["checked"] += 1
+            if _signature(path)[0] <= 4096:
+                try:
+                    if date.fromisoformat(json.loads(path.read_bytes())["available_day"]).isoformat() > day:
+                        stats["future"] += 1
+                        stats["checked"] -= 1
+                        continue
+                except (ValueError, KeyError, TypeError):
+                    pass
             report = recover(data, path.stem, tier, deadline=deadline)
-            if report["status"] == "processing":
-                raise TimeoutError
+            if report["status"] in ("pending","processing") or stamp != signature():
+                stats["pending"] += 1
+                continue
             rows = report["rows"] if report["status"] == "audited" else []
-            saved = _seal(receipt, dict(stamp=stamp, rows=rows))
-        if saved["stamp"] != stamp:
+            saved = _seal(receipt, dict(stamp=stamp, received=day, status=report["status"], rows=rows))
+        if saved["stamp"] != stamp or saved["received"] > day:
             raise ValueError("changed recovery")
+        stats[saved["status"]] += 1
         yield from saved["rows"]
 
 
@@ -137,6 +172,21 @@ def _project(data, day, tier, rows, sectors, deadline):
     contexts = restore(data, day, requests, deadline=deadline, sectors=sectors)
     return [dict(row, **context, tier=tier, promotion_eligible=False)
             for row, context in zip(rows, contexts, strict=True)]
+
+
+def _identities(root, day, rows):
+    """Only use dated identifiers for concentration checks, never as predictors."""
+    directory = root / "webull"
+    if not (directory / "history-recovery-v1.sqlite3").is_file():
+        return
+    from .history_recovery import Archive
+    archive = Archive(directory, day)
+    for r in rows:
+        info = archive.metadata(r["symbol"]) if archive.safe(r["symbol"]) else {}
+        for k in ("issuer_id","event_id"):
+            v = info.get(k)
+            if type(v) is str and 0 < len(v) <= 128:
+                r[k] = v
 
 
 def _checked(saved, day, tier, label, rows):
@@ -155,10 +205,14 @@ def collect(root, data, payload, tier, now, history, deadline):
     """Publish new dates once, budgeted. Never replace a measured slate with supplemental names."""
     from .adaptive_coverage import recover
     from .market_context import load_sectors
+    from .research_quality import joint, version
 
     src = _source(root, payload, tier)
     plan, method = src[3:5]
     folder = _folder(root, plan, method, tier)
+    protocol = version(root, tier, plan, method, publish=True)
+    late_counts = Counter()
+    checked_late = False
     manifest, days, seen = [], [], set()
     chain = digest([plan, method, tier])
     sectors, budget = load_sectors(data), 10
@@ -174,10 +228,11 @@ def collect(root, data, payload, tier, now, history, deadline):
                 if not budget or monotonic() >= deadline:
                     raise TimeoutError
                 budget -= 1
-                if saved["rows"] != _project(data, day, tier, rows, sectors, deadline):
+                original = [{k:v for k,v in r.items() if k not in ("issuer_id","event_id")} for r in saved["rows"]]
+                if original != _project(data, day, tier, rows, sectors, deadline):
                     raise ValueError("original market context changed")
                 if saved["status"] == "audited":
-                    extra = recover(data, day, tier, deadline=deadline)
+                    extra = recover(data, day, tier, deadline=deadline, include_supplemental=False)
                     if extra["status"] == "processing":
                         raise TimeoutError
                     if extra["status"] != "audited" or digest(extra["rows"]) != saved["observations"]:
@@ -189,9 +244,11 @@ def collect(root, data, payload, tier, now, history, deadline):
             budget -= 1
             stamps = _source_stamps(data, day)
             primary = _project(data, day, tier, rows, sectors, deadline)
-            bad = record["exchange_closed"] or record["impaired"]
+            if primary:
+                _identities(root, day, primary)
+            bad = record["exchange_closed"]
             extra = (dict(status="impaired", rows=[], coverage={}, promotion_eligible=False)
-                     if bad else recover(data, day, tier, deadline=deadline))
+                     if bad else recover(data, day, tier, deadline=deadline, include_supplemental=False))
             if extra["status"] == "processing":
                 raise TimeoutError
             if extra["promotion_eligible"] is not False:
@@ -199,23 +256,36 @@ def collect(root, data, payload, tier, now, history, deadline):
             observed = extra["rows"] if extra["status"] == "audited" else []
             seen.update(map(_key, primary))
             # An older archive arriving today cannot support an earlier prediction.
-            auxiliary = list(_aux(observed, seen, day, today))
-            if day == today:
-                ready = {s["day"] for s in days if s["status"] != "impaired"}
-                late = _late(data, day, tier, folder, deadline, ready)
-                auxiliary.extend(_aux(late, seen, day, today))
-            auxiliary.extend(_aux(history, seen, day, today))
+            utilization = Counter()
+            auxiliary = list(_aux(observed, seen, day, today, utilization))
+            if not checked_late:
+                ready = {s["day"] for s in days} | {day}
+                late = _late(data, today, tier, folder, deadline, ready, late_counts)
+                auxiliary.extend(_aux(late, seen, today, today, utilization, limit=3000))
+                checked_late = True
+            # Bounded archive writes per seal. The remainder stays in the
+            # historical source for subsequent seals, in chronological order.
+            auxiliary.extend(_aux(history, seen, day, today, utilization, limit=6000))
             if stamps != _source_stamps(data, day):
                 raise ValueError("unstable scan")
+            comparison = folder / ("compare-"+day+".json")
             saved = _seal(path, dict(day=day, tier=tier, label=label, rows=primary, auxiliary=auxiliary,
+                                     comparison=digest(_load(comparison)) if comparison.exists() else None,
+                                     protocol=protocol["chain"], joint=joint(record, primary), utilization=utilization,
                                      source=stamps, observations=digest(observed),
                                      status=extra["status"], coverage=extra.get("coverage", {})))
         _checked(saved, day, tier, label, rows)
+        if saved["protocol"] != protocol["chain"]:
+            raise ValueError("protocol changed")
         seen.update(map(_key, saved["rows"] + saved["auxiliary"]))
         chain = digest([chain, saved])
         manifest.append([day, chain])
         days.append(saved)
+    if not checked_late:
+        waiting = _late(data, today, tier, folder, deadline, {d["day"] for d in days}, late_counts)
+        late_counts["awaiting_next_seal"] = len({_key(r) for r in waiting} - seen)
     return dict(plan=plan, methods=method, manifest=manifest, promotion_eligible=False,
+                protocol=protocol, deliveries=late_counts,
                 status="collecting", through=manifest[-1][0] if manifest else None), days
 
 
@@ -251,8 +321,12 @@ def _window(root, tier, before, *, read):
     if (payload["promotion_eligible"] is not False or study["promotion_eligible"] is not False
             or report["status"] != "collecting" or report["promotion_eligible"] is not False
             or report["plan"] != plan or report["methods"] != method
-            or report["watchdog"]["decision"] != "clear"):
+            or not read and report["watchdog"]["decision"] != "clear"):
         raise ValueError("unverified adaptive evidence")
+    from .research_quality import version
+    protocol = version(root, tier, plan, method)
+    if protocol != report["protocol"]:
+        raise ValueError("research version mismatch")
     manifest = [(d, h) for d, h in report["manifest"] if d < before]
     if not manifest or len({d for d, _ in manifest}) != len(manifest) or manifest != sorted(manifest):
         raise ValueError("incomplete dates")
@@ -265,6 +339,8 @@ def _window(root, tier, before, *, read):
                 break
             saved = _load(folder / (day+".json"))
             _checked(saved, day, tier, label, rows)
+            if saved["protocol"] != protocol["chain"]:
+                raise ValueError("unverified protocol")
             chain = digest([chain, saved])
             if manifest[len(days)] != (day, chain):
                 raise ValueError("changed evidence")
@@ -311,10 +387,11 @@ def freeze(root, tier, before):
     """Offline worker only. The exact version must be reproducible at handoff."""
     try:
         plan, method, manifest, days = _window(root, tier, before, read=True)
-        from . import adaptive_model
-        primary, auxiliary = sample(days)
-        table = adaptive_model.fit(primary, tier, auxiliary=auxiliary)
-        if table:
+        from .learning_audit import evaluate
+        from .research_quality import version
+        _, table, _, guard = evaluate(_folder(root, plan, method, tier), tier, days,
+                                      version(root, tier, plan, method))
+        if table and guard["decision"] == "clear":
             text = _encode(tier, table, plan, method, manifest)
             if valid_model(text, tier) and _seal(signal_fit._artifact(root, text), text) == text:
                 return text

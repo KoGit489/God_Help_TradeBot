@@ -92,6 +92,8 @@ def _snapshot_from(data: dict[str, Any], *, when: datetime | None = None) -> Mar
         raise ValueError("invalid observed mover rank")
     return validate_reach(validate(MarketSnapshot(
         symbol=str(data["symbol"]),
+        discovery_sources=tuple(s for s in data.get("discovery_sources", []) if isinstance(s, str))
+        if isinstance(data.get("discovery_sources"), list) else (),
         price=float(data["price"]),
         change_percent=float(data["change_percent"]),
         volume=int(data["volume"]),
@@ -1152,10 +1154,22 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     income = Decimal("0")
     overnight_known: dict[str, bool] = {}
     waits = _WaitCounter(sided=recorded)
+    daily_checks = {}
+    totals = {}
+
+    def close_audit(day):
+        current = dict(errors=errors, missing_signals=missing+loop.trend_gaps,
+                       entry_quote_gaps=entry_quote_gaps, exit_quote_gaps=exit_quote_gaps,
+                       review_seed_gaps=seed_gap, borrow_gaps=loop.borrow_gaps, **audit)
+        daily_checks[day.isoformat()] = {k:v-totals.get(k, 0) for k,v in current.items()}
+        totals.update(current)
+
     for index, (when, step) in enumerate(chain((first,), steps)):
         if recorded and config.timed_trailing_mode and index and _exit_in_flight(loop, broker, when):
             errors += _settle_recorded_end(loop, broker, waits)
             flat_by_day[broker.now.date().isoformat()] = not bool(ledger.data["active"] or ledger.data["orders"])
+        if when.date() != previous_day:
+            close_audit(previous_day)
         broker.now = when
         # Closed prior sessions no longer have orders to reconcile. Retain the entry references for the
         # fill audit, without revisiting months of terminal orders on every subsequent book.
@@ -1420,6 +1434,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
     elif recorded and _exit_in_flight(loop, broker):
         errors += _settle_recorded_end(loop, broker, waits)
         flat_by_day[broker.now.date().isoformat()] = not bool(ledger.data["active"] or ledger.data["orders"])
+    close_audit(previous_day)
     ledger.flush()
     for order, tier in entries:
         counts = entry_limits[tier]
@@ -1507,6 +1522,7 @@ def _run_observed_replay(timeline: Iterable[dict[str, Any]], config: BotConfig, 
             "execution_paths": campaign_report(loop.campaign_paths.completed if loop.campaign_paths else []),
             **({"logger_evidence": evidence, "review_seed_gaps": seed_gap} if evidence is not None else {}),
             "borrow_gaps": loop.borrow_gaps, "main_by_side": sides, "decision_audit": audit,
+            "replay_checks": daily_checks,
             "entry_requests_above_displayed": broker.requests_above_displayed,
             "protection_throttles": broker.protection_throttles,
             "protection_gap_alerts": protection_gaps,

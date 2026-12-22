@@ -264,6 +264,8 @@ class SessionRecorder:
             "day_low": snapshot.day_low,
             "day_high": snapshot.day_high,
             "live_quote_available": snapshot.live_quote_available,
+            **({"discovery_sources": list(snapshot.discovery_sources)}
+               if getattr(snapshot, "discovery_sources", ()) else {}),
             "overnight_price": snapshot.overnight_price,
             "overnight_change_ratio": snapshot.overnight_change_ratio,
             "overnight_volume": snapshot.overnight_volume,

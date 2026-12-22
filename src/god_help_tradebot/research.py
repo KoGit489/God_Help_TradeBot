@@ -36,7 +36,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "joint-selection-execution-v42"
+EXECUTION_RULES = "joint-selection-execution-v43"
 MIN_MAIN_TRADES = 5  # one complete main logger batch per evaluation period
 MIN_SIDE_PERIODS = 2  # across the three walk-forward periods, holdout and prospective shadow
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
@@ -55,7 +55,7 @@ STRESS_SCENARIOS = (
     ExecutionStress(share_limit=99_999, capital_multiplier=10),
     ExecutionStress(entry_spread_multiplier=3, entry_partial_fraction=0.25, slippage_bps=10),
 )
-POLICY = {"version": 13, "ranking": ranking_policy.POLICY, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
+POLICY = {"version": 14, "ranking": ranking_policy.POLICY, "approved": True, "bounds": {key: list(value) for key, value in BOUNDS.items()},
           "minimum_trades": MINIMUMS, "requires_positive_net_pnl": True, "no_worse_drawdown": True,
           "execution_only": False, "requires_flat_promotion": True,
           "signal_bounds": {key: list(value) for key, value in SIGNAL_BOUNDS.items()},
@@ -654,7 +654,7 @@ class ResearchPipeline:
         stamps = [(item["day"], item["hash"], item["compact_version"], item["fingerprint"]) for item in members]
         from .market_context import load_sectors
         key = self.cache.key(stamps, asdict(config), fixed_fingerprint(config), asdict(stress) if stress else None,
-                             starting_cash, "continuous-with-attempts-v2", load_sectors(self.live_data))
+                             starting_cash, "continuous-with-attempts-v3", load_sectors(self.live_data))
         cached = self.cache.get(key)
         if cached is not None:
             self.work["cache_hits"] = self.work.get("cache_hits", 0) + 1

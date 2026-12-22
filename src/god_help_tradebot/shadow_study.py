@@ -169,6 +169,15 @@ def refresh(root: Path, data: Path, now: datetime, *, seconds: float = 90):
                           "Sessions and symbols overlap across comparisons. No contribution to logger batches.")
     # Separate research budgets. Neither simulated path contributes fills to the promotion ledger.
     from . import fallback_study, main_research
+    from . import capture_audit
+    payload["capture_archive"] = capture_audit.archive(data, now, deadline=min(deadline, monotonic()+5))
+    try:
+        from . import history_recovery
+        payload["history_recovery"] = history_recovery.refresh(
+            root / "webull", data, now, deadline=min(deadline, monotonic()+10))
+    except Exception as error:
+        # An unavailable historical provider must not stall prospective journals.
+        payload["history_recovery"] = dict(status="invalid", error=type(error).__name__, promotion_eligible=False)
     if study["status"] == "measured":
         payload["main_research"] = main_research.build(root / "webull", seconds=min(30, max(0, deadline - monotonic())))
     else:

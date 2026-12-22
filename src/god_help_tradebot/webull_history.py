@@ -546,6 +546,16 @@ class WebullHistoryResearch:
                 return result
             from .history_backfill import track_roster
             result = track_roster(self.minute.root, now, self.minute.get_bars)
+            # Alternate spare slots with the regular collector. No historical
+            # repair is allowed to interrupt trading or fixed-roster tracking.
+            if (result is None and slot % 4 == 3 and getattr(loop.config, "paper_mode", False) is True
+                    and not getattr(getattr(loop, "broker", None), "live_mode", False)):
+                try:
+                    from .history_recovery import tick
+                    result = tick(self.minute.root, now, self.minute.get_bars)
+                except Exception as error:
+                    result = {"source": "history_recovery", "status": "retry",
+                              "reason": type(error).__name__, "promotion_eligible": False}
             if result is not None:
                 pause = 5 if result["status"] in ("rate_limited", "retry") else 1
                 shared["next_attempt"] = (now + timedelta(minutes=pause)).isoformat()

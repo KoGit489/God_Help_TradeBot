@@ -20,7 +20,7 @@ The paper loop still attempts a trade on each eligible session. It targets the f
 3. Borrow at most a fifth of a locally supported slope from related evidence with matching sign.
 4. Score each date using only earlier results before updating either direction.
 5. Allow a first evaluation after ten warm-up and ten later measured dates per side only with strong evidence. With sparse regime coverage the minimum rises to 40.
-6. Reuse the historical five-minute pass for the latest 40 available dates per strategy on symbols already known before the session. The opening reconstruction stops at 9:25 Eastern. Fallback compares 15, 30, 60 and 90 minutes after open.
+6. Reuse the five-minute pass for up to 1,265 available dates per strategy on symbols known before the session. The opening prior uses 9:25 Eastern. Fallback compares 15, 30, 60 and 90 minutes after open. See [the expanded evidence guide](EVIDENCE_UPGRADES.md).
 7. Record leader misses, other finalists reaching target, and the original, persistence, configured, frozen and current challenger choices on identical complete triples.
 8. Shrink estimates using observed local support. Limit individual weights and the combined weight of all signals.
 9. Freeze the first three names, then favor less represented setups using the original pre-book order.
@@ -72,7 +72,7 @@ The paper loop still attempts a trade on each eligible session. It targets the f
 
 A historical target is a bar crossing, with no claim about fills. A historical miss receives zero positive-close credit. Extra observations enter only as priors after their availability date and deduplication. Original prospective rosters alone supply validation dates. The score gives target ordering priority over profitable closes on misses with a 90/10 blend. It is a ranking measure, with no interpretation as the chance of profit.
 
-The sequential screen compares relative target ordering within measured dates. Under the conditional null described in `adaptive_model.py`, each of four predeclared streams needs an evidence value of 80. The bound depends on keeping one continuous sequence and the assumptions of that test. The paired execution screen uses a different sign test and its own assumptions. Missingness, selection effects, dependence, market changes and repeated research can still produce misleading results. No test guarantees future returns or eliminates overfitting.
+The sequential screen compares relative target ordering within measured dates. Under the conditional null described in `adaptive_model.py`, the operational threshold for each stream is four divided by the allowance for its registered protocol. The first allowance is 0.045. The second is 0.0025. The original single-run reference of 80 remains available for diagnostic tests. The paired execution screen uses its own sign test and sequence. Missingness, selection effects, dependence, market changes and repeated research can still produce misleading results. No test guarantees future returns or eliminates overfitting.
 
 ## Optional local inputs
 
