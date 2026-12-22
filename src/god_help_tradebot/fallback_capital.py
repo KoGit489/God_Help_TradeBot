@@ -17,8 +17,10 @@ ZERO = Decimal("0")
 
 
 class BudgetPath:
-    """One independent campaign per comparison. New chunks require distinct fresh books.
+    """One independent campaign per comparison. Orders can span multiple fresh books.
 
+    Size requests from available capital, then simulate only observed fills at the
+    opposing touch. No size rejection can be inferred from a small displayed book.
     Limit fills consume the target chunk first. After an exit starts, any remainder
     needs subsequent observed market depth. No fills can use the next session.
     """
@@ -27,6 +29,7 @@ class BudgetPath:
         self.sample = sample
         self.sign = sample.sign
         self.entries = self.exits = self.chunks = self.exit_books = 0
+        self.requested = self.first_requested = self.entry_books = 0
         self.spent = self.returned = ZERO
         self.sizes = set()
         self.target = self.stop = None
@@ -36,37 +39,72 @@ class BudgetPath:
         self.gap = self.adding_done = False
         self.latest_locate = None
 
+    def _borrow_lost(self):
+        if not self.adding_done and not self.reason:
+            # A lost locate does not tell us whether an outstanding market
+            # order was canceled or filled. Do not score an inferred outcome.
+            self.gap |= self.requested > self.entries
+            self.adding_done = True
+            self.allocation_halt = "borrow"
+
     def _entry(self, q, now):
         # The one-share path decides whether there was an admissible first book.
-        if self.adding_done or now >= self.sample.session.exit_time or not all(
-                CONFIG.accepts_price(float(x)) for x in (q.last, q.ask, q.bid)):
+        if self.adding_done or now >= self.sample.session.exit_time:
             return
         short = self.sample.short
-        if self.sample.anchor_lost(q):
-            self.adding_done = True
-            return
         if self.entries and short:
             # A dated profile or locate is not a permanent authorization.
             # Never add on a stale observation or after an explicit denial.
             locate = self.latest_locate or self.sample.locate
             if ((locate and observed_borrow(locate, now) is not True) or
                     (not locate and availability(self.sample.instrument, q.symbol, now) != "easy_to_borrow")):
-                self.adding_done = True
+                self._borrow_lost()
                 return
         price = (q.bid if short else q.ask) * (1 + self.sign * SLIP)
         remaining = BUDGET - self.spent
-        funded = allocation_quantity(remaining, max(q.ask, price), remaining)
-        if not funded:
+        if self.requested == self.entries:
+            # A setup change can veto a new order, but cannot cancel market
+            # shares already in flight. Existing exit checks run before fills.
+            if not all(CONFIG.accepts_price(float(x)) for x in (q.last, q.ask, q.bid)):
+                return
+            if self.sample.anchor_lost(q):
+                self.adding_done = True
+                return
+            # Only a fully filled order permits a fresh request. This tape has
+            # no broker rejection events, so it cannot justify a size reduction.
+            request = min(OPENING_CHUNK_LIMIT, allocation_quantity(remaining, q.ask, remaining))
+            while request in self.sizes:
+                request -= 1
+            if not request:
+                self.adding_done = True
+                return
+            if not self.chunks:
+                self.first_requested = request
+            self.requested += request
+            self.chunks += 1
+        # A repeated displayed quantity can legitimately fill another part of
+        # the same order. Never resize the outstanding request from that book.
+        size = depth_chunk(self.requested - self.entries, q.bid_volume if short else q.ask_volume)
+        if size * price > remaining:
+            # A price jump can strand an outstanding order. We cannot infer a
+            # smaller broker fill or its cancellation, so exclude this path.
+            self.gap = True
             self.adding_done = True
+            self.allocation_halt = "funding"
             return
-        size = depth_chunk(min(OPENING_CHUNK_LIMIT, funded), q.bid_volume if short else q.ask_volume)
-        while size in self.sizes:
-            size -= 1
         if not size:
             return
-        self.sizes.add(size)
+        # Equal partial fills are possible on the same market order. Like the
+        # monitor, split subsequent protection around existing leg sizes.
+        uncovered = size
+        while uncovered:
+            leg = uncovered
+            while leg > 1 and leg in self.sizes:
+                leg -= 1
+            self.sizes.add(leg)
+            uncovered -= leg
         self.entries += size
-        self.chunks += 1
+        self.entry_books += 1
         self.spent += size * price
         self.last_change = now
         if self.sample.policy != "close_only":
@@ -121,7 +159,7 @@ class BudgetPath:
                     and observed_borrow(event, now) is not None):
                 self.latest_locate = event
                 if event["shortable"] is False:
-                    self.adding_done = True
+                    self._borrow_lost()
             return
         if (not fresh(stamp, now, MAX_QUOTE_AGE_SECONDS)
                 or not self.sample.start <= stamp <= now < self.sample.session.market_close
@@ -175,7 +213,9 @@ class BudgetPath:
 
     def result(self):
         row = dict(budget_usd=float(BUDGET), entry_shares=self.entries, exit_shares=self.exits,
-                   entry_chunks=self.chunks, exit_books=self.exit_books, exit=self.reason,
+                   first_requested_shares=self.first_requested, requested_shares=self.requested,
+                   unfilled_shares=self.requested - self.entries, entry_chunks=self.chunks,
+                   entry_books=self.entry_books, exit_books=self.exit_books, exit=self.reason,
                    allocation_halt=self.allocation_halt,
                    allocated_fraction=float(self.spent / BUDGET), path_gap=self.gap,
                    status="unresolved" if self.entries else "no_entry_book")

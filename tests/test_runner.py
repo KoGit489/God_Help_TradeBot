@@ -567,7 +567,8 @@ def test_daily_startup_announces_the_regular_session_policy_and_opens_the_review
     assert ("[regular_session_mode] sandbox only; the pre-open scan starts 30 minutes before the open; CORE MARKET entries "
             "from 09:30 ET; cutoff 09:33, extended to 09:35 only after an entry share-limit rejection; "
             "fallback from 09:45, mandatory from 11:00 until the closing minute (holidays and early closes come from the exchange calendar)") in caplog.text
-    assert "[entry_chunk_policy] initial_cap=199999; definite share-limit reductions=6;" in caplog.text
+    assert ("[entry_chunk_policy] initial_cap=199999; definite share-limit reductions=6; "
+            "displayed_share_cap=disabled (both tiers);") in caplog.text
     assert ("main = highest ranked confirmed LONG or SHORT with 30% range evidence (prior-session median range >= 25% and premarket range "
             ">= 30%), full available buying power; fallback = two-sided reversal, continuation or breakout "
             "with mandatory participation from 11:00 ET") in caplog.text
@@ -583,7 +584,7 @@ def test_daily_startup_announces_the_regular_session_policy_and_opens_the_review
     assert ("[reach_gate_policy] rules=prior-rth-median-range-premarket-range-v1; main needs prior-session median "
             "range >= 25% and premarket range >= 30% from completed M5 bars; missing evidence never passes; "
             "two-sided main tier; the fallback is not gated") in caplog.text
-    assert ("[bracket_exit_ready] dual-bracket-30-10-4-2-v4; main: CORE GTC +30% "
+    assert ("[bracket_exit_ready] dual-bracket-30-10-4-2-v5; main: CORE GTC +30% "
             "take-profit limit and 10% stop-loss per filled chunk, priced from that chunk's fill and never repriced") in caplog.text
     assert "a refused pair degrades to a plain GTC stop-loss plus the software take-profit; fallback: CORE GTC +4% target and 2% stop" in caplog.text
     assert "contingency MARKET exit in the closing minute" in caplog.text

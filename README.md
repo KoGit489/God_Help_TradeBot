@@ -53,10 +53,15 @@ The sandbox strategy (`dual-session-v4`) seeks one paper trade every trading day
   across restarts. A small remainder or a protective-order reduction alone does not extend
   entry time. Timeouts and uncertain submissions are never retried automatically.
   Both tiers step below a matching working bracket-leg size to avoid duplicate orders.
-  Each entry order is also capped at the displayed shares at the ask for buys or the bid
-  for shorts. The next order waits for a newer book, confirmed fills and protection.
-  The 100% buying-power budget stays fixed across chunks. The funding buffer, whole shares,
-  depth and deadlines can leave cash unused. Watch for `entry_depth_slice`.
+  Main and fallback size long and short orders from buying power, independently
+  of the shares displayed at the best price. Each order needs a fresh two-sided
+  quote. A large market request can fill partly or at multiple prices. Replay
+  fills use only available book sizes and cannot assume a full fill.
+  The next order waits for completed fills, matching positions, protective
+  orders and an updated quote. The bot stops adding at an exit price or the
+  entry deadline. The 100% budget stays fixed. A 2% market-order buffer on
+  available buying power, whole shares or broker constraints can leave cash unused.
+  Compare `entry_order_accepted` with `entry_filled` and the final `allocation_summary`.
 - **Main exits: a broker-held bracket on every filled chunk.** As each main chunk fills, the
   bot places a CORE GTC **+30% take-profit LIMIT** and a **10% stop-loss STOP-MARKET** for
   exactly that chunk's shares. Long SELL orders use 130% and 90% of average fill, rounded

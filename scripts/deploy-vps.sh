@@ -128,7 +128,7 @@ for attempt in {1..30}; do
         $logs == *"4% target and 2% stop; closing-minute market exit"* &&
         $logs == *"scan_until=eligible_pick_or_cutoff; market_only=True; pages_per_poll=3; stop_chunks=distinct"* &&
         $logs == *"scan starts 30 minutes before the open; CORE MARKET entries from 09:30 ET; cutoff 09:33, extended to 09:35 only after an entry share-limit rejection"* &&
-        $logs == *"[entry_chunk_policy] initial_cap=199999; definite share-limit reductions=6;"* &&
+        $logs == *"[entry_chunk_policy] initial_cap=199999; definite share-limit reductions=6; displayed_share_cap=disabled (both tiers);"* &&
         $logs == *"main = highest ranked confirmed LONG or SHORT with 30% range evidence (prior-session median range >= 25% and premarket range >= 30%)"* &&
         $logs == *"fallback = two-sided reversal, continuation or breakout with mandatory participation from 11:00 ET"* &&
         $logs == *"MAIN holds a broker CORE GTC +30% take-profit and 10% stop-loss on every filled chunk; FALLBACK holds +4% and 2% protection"* &&
@@ -137,7 +137,7 @@ for attempt in {1..30}; do
         $logs == *"all four logger targets=4/5; positive fallback net expectancy"* &&
         $logs == *"[joint_research_ready] rules=joint-signal-blends-v2"* &&
         $logs == *'[entry_universe] $1-$20 inclusive; spread cap=disabled (both tiers)'* &&
-        $logs == *"[bracket_exit_ready] dual-bracket-30-10-4-2-v4; main: CORE GTC +30% take-profit limit and 10% stop-loss per filled chunk"* &&
+        $logs == *"[bracket_exit_ready] dual-bracket-30-10-4-2-v5; main: CORE GTC +30% take-profit limit and 10% stop-loss per filled chunk"* &&
         $logs == *"[reach_gate_policy] rules=prior-rth-median-range-premarket-range-v1; main needs prior-session median range >= 25% and premarket range >= 30%"* &&
         $logs == *"[selection_signal_policy] rules=matched-m5-volume-market-strength-v1"* ]] &&
       grep -Eq 'startup buying power \$[0-9,.]*[1-9][0-9,.]* ' <<<"$logs"; then

@@ -280,7 +280,7 @@ def test_session_scans_skip_open_market_and_bound_input(tmp_path):
 def test_actual_monitor_recorder_preserves_sizing_and_uses_distinct_shares(tmp_path, short):
     when = [NOW]
     recorder = SessionRecorder(tmp_path / "data")
-    account = PaperBroker(10000)
+    account = PaperBroker(5_000_000)
     account.get_buying_power = lambda: account.cash
     store = EquityPerformanceStore(tmp_path/"ledger.json", "paper")
     store.start_daily_reviews(NOW)
@@ -288,7 +288,7 @@ def test_actual_monitor_recorder_preserves_sizing_and_uses_distinct_shares(tmp_p
     monitor = MonitorLoop(account, regular_session_strategy(BotConfig()), recorder=recorder,
                           snapshot_provider=lambda: [snapshot], performance_store=store,
                           allow_entries=True, allow_shorts=True, now_provider=lambda: when[0])
-    qty = 31 if short else 23
+    qty = 199_999
     for i in range(2):
         account.process_quote(Quote("AAA", Decimal(10), Decimal(10), Decimal(10),
                                     Decimal(31), Decimal(23), asof=when[0]))
@@ -298,10 +298,12 @@ def test_actual_monitor_recorder_preserves_sizing_and_uses_distinct_shares(tmp_p
     rows = [json.loads(r) for r in recorder._path_for(NOW).read_text().splitlines()]
     evidence = [r["decision_trace"]["sizing"] for r in rows if r.get("decision_trace", {}).get("entry")]
     assert [s["distinct_adjustment"] for s in evidence] == [0, 1]
+    assert all(s["depth_capped"] is False and s["displayed"] == (31 if short else 23) for s in evidence)
     assert all(s["headroom_ok"] and s["full_allocation"] and "budget" not in s for s in evidence)
     result = ia.audit(store.data, recorder.data_dir, END, session_days=1)
     day, = result["sessions"]
     assert day["submissions"] == 2 and day["submitted_shares"] == 2 * qty - 1
+    assert day["above_displayed_submissions"] == 2 and day["depth_limited_submissions"] == 0
     assert day["entry_depth"] and day["review_seed"]
     assert not set(day["gaps"]) - {"no_settled_trade"}
 
@@ -344,10 +346,12 @@ def test_hold_and_allocation_records_cannot_replace_initial_submission(tmp_path,
     assert expected in report["sessions"][0]["gaps"]
 
 
-def split_entry(short=False):
+def split_entry(short=False, *, fallback=True):
     """A 1,530-share first slice, followed by 1,819 shares and an early exit."""
+    start = NOW if fallback else NOW.replace(hour=9, minute=31)
+
     def stamp(seconds):
-        return (NOW + timedelta(seconds=seconds)).isoformat()
+        return (start + timedelta(seconds=seconds)).isoformat()
 
     def decision(shares, price, age, followup):
         quote = dict(symbol="TEST", bid=price, ask=price, last=price, asof=stamp(age),
@@ -357,7 +361,7 @@ def split_entry(short=False):
         trace = dict(version=1, stages=[dict(stage=s, time=stamp(age), symbol="TEST", book=quote)
                                        for s in ("allocation" if followup else "validate", "submit")],
                      sizing=sizing, entry=dict(symbol="TEST", side="SHORT" if short else "BUY",
-                                               fallback=True, quantity=shares))
+                                               fallback=fallback, quantity=shares))
         return dict(time=stamp(age), allocation_check=followup, quotes=[quote],
                     selection_checks={}, decision_trace=trace)
 
@@ -368,7 +372,7 @@ def split_entry(short=False):
         for index in (2, 3):
             rows[index]["short_request"] = dict(token=str(index))
         rows.append(dict(time=stamp(15), short_fill=dict(symbol="TEST", token="3", quantity=1819)))
-    row = dict(trade(short=short, fallback=True), opened_at=stamp(5), closed_at=stamp(21),
+    row = dict(trade(short=short, fallback=fallback), opened_at=stamp(5), closed_at=stamp(21),
                entry_quantity=3349, entry_notional="4384.30",
                entry_average_price=str(Decimal("4384.30") / 3349),
                exit_quantity=3349, exit_notional="4320.21", exit_average_price="1.29",
@@ -381,6 +385,134 @@ def split_entry(short=False):
 def scan_split(tmp_path, state, rows):
     (tmp_path / f"{NOW.date()}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     return ia.audit(state, tmp_path, END, session_days=1)
+
+
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_large_submission_does_not_imply_a_large_fill(tmp_path, short, fallback):
+    state, rows = split_entry(short, fallback=fallback)
+    state["trades"][0]["entry_chunks"] = 1
+    trace = rows[2]["decision_trace"]
+    trace["sizing"].update(depth_capped=False, sent=199_999)
+    trace["entry"].update(quantity=199_999)
+    rows[2]["quotes"][0]["bid_volume" if short else "ask_volume"] += 0.75
+    rows[3] = dict(time=rows[3]["time"], quotes=rows[3]["quotes"])
+    if short:
+        rows[4]["short_fill"].update(token="2", quantity=3349)
+    result = scan_split(tmp_path, state, rows)
+    day, = result["sessions"]
+    assert day["trade_match"] == "matched" and not day["gaps"]
+    assert day["first_submitted_shares"] == 199_999 and day["followup_submitted_shares"] == 0
+    assert day["above_displayed_submissions"] == 1 and day["depth_limited_submissions"] == 0
+    assert day["allocation"]["filled_shares"] == 3349 and day["allocation"]["utilization_pct"] == 0.4871
+
+
+@pytest.mark.parametrize("continuation", [True, False])
+def test_uncapped_continuation_requires_priced_predecessor_but_fresh_attempt_does_not(tmp_path, continuation):
+    state, rows = split_entry()
+    for row in rows[2:4]:
+        trace = row["decision_trace"]
+        trace["sizing"].update(depth_capped=False, sent=199_999)
+        trace["entry"]["quantity"] = 199_999
+    if not continuation:
+        rows[3]["allocation_check"] = False
+        rows[3]["decision_trace"]["stages"][0]["stage"] = "validate"
+        state["trades"][0].update(entry_chunks=1, opened_at=(NOW + timedelta(seconds=13)).isoformat())
+        at = (NOW + timedelta(seconds=14)).isoformat()
+        rows.append(dict(time=at, quotes=[dict(rows[3]["quotes"][0], asof=at)]))
+    day, = scan_split(tmp_path, state, rows)["sessions"]
+    assert day["gaps"] == (["trade_unverified"] if continuation else [])
+    assert day["allocation"]["filled_shares"] == 3349
+
+
+@pytest.mark.parametrize("extra", [0, 100, 199_998])
+def test_uncapped_followup_may_be_unfilled_partial_or_complete(tmp_path, extra):
+    state, rows = split_entry()
+    for i, item in enumerate(rows[2:4]):
+        trace = item["decision_trace"]
+        trace["sizing"].update(depth_capped=False, sent=199_999 - i, distinct_adjustment=i)
+        trace["entry"]["quantity"] = 199_999 - i
+    shares = 199_999 + extra
+    cost = 199_999 * Decimal("1.32") + extra * Decimal("1.30")
+    proceeds = shares * Decimal("1.29")
+    settled = dict(state["trades"][0], entry_quantity=shares, exit_quantity=shares,
+                   entry_notional=str(cost), exit_notional=str(proceeds), realized_pnl_usd=str(proceeds - cost),
+                   entry_average_price=str(cost / shares), entry_chunks=2 if extra else 1)
+    report = scan_split(tmp_path, ledger(trades=[settled]), rows)
+    session, = report["sessions"]
+    assert not session["gaps"] and session["allocation"]["filled_shares"] == shares
+    assert session["submitted_shares"] == 399_997 and session["above_displayed_submissions"] == 2
+    assert codes(report["issues"]) == {"broker_unavailable"}
+
+
+@pytest.mark.parametrize("fault,gap", [
+    ("legacy", "submission_depth"), ("policy", "malformed_record"),
+    ("missing_depth", "displayed_depth_mismatch"), ("wrong_depth", "displayed_depth_mismatch"),
+    ("old_slice", "sizing_mismatch"), ("excess_cap", "sizing_mismatch"),
+    ("excess_sent", "sizing_mismatch"), ("invented_adjustment", "sizing_mismatch"),
+    ("cash", "sizing_mismatch"), ("headroom", "sizing_mismatch"),
+    ("allocation", "sizing_mismatch"), ("incorrect_halving", "share_limit_retry"),
+    ("unrelated_refusal", None), ("halved", None), ("cash_limited", None),
+])
+def test_uncapped_orders_still_require_verifiable_sizing(tmp_path, fault, gap):
+    path, rows = recording(tmp_path)
+    item = rows[2]
+    trace = item["decision_trace"]
+    sizing = trace["sizing"]
+    sizing.update(depth_capped=False, planned=199_999, affordable=199_999, displayed=40)
+    shares = 199_999
+    if fault == "legacy":
+        del sizing["depth_capped"]
+    elif fault == "policy":
+        sizing["depth_capped"] = 0
+    elif fault == "missing_depth":
+        del sizing["displayed"]
+    elif fault == "wrong_depth":
+        sizing["displayed"] = 20
+    elif fault == "old_slice":
+        shares = 40
+    elif fault == "excess_cap":
+        sizing["cap"] += 1
+    elif fault == "excess_sent":
+        shares += 1
+    elif fault == "invented_adjustment":
+        sizing["distinct_adjustment"] = 199_959
+        shares = 40
+    elif fault == "cash":
+        sizing["affordable"] -= 1
+    elif fault == "headroom":
+        sizing["headroom_ok"] = False
+    elif fault == "allocation":
+        sizing["full_allocation"] = False
+    elif fault in ("halved", "incorrect_halving"):
+        item["rejected_sizes"] = {"TEST:BUY": 199_999}
+        shares = sizing["cap"] = 99_999 if fault == "halved" else 100_000
+    elif fault == "unrelated_refusal":
+        item["rejected_sizes"] = {"OTHER:BUY": 99_999, "TEST:SHORT": 99_999}
+    elif fault == "cash_limited":
+        shares = sizing["affordable"] = 1800
+    sizing["sent"] = trace["entry"]["quantity"] = shares
+    state = ledger(trades=[trade(fallback=True)])
+    session, = scan_split(tmp_path, state, rows)["sessions"]
+    if gap is None:
+        assert not session["gaps"] and session["above_displayed_submissions"] == 1
+    else:
+        assert gap in session["gaps"]
+
+
+@pytest.mark.parametrize("field", ["chunk_limit", "quantity"])
+def test_independent_active_oversize_is_rejected(tmp_path, field):
+    state, broker = account()
+    state["allocation"] = dict(symbol="TEST", side="BUY", key="entry-id", quantity=10,
+                               budget="250", started_at=NOW.replace(hour=9, minute=31).isoformat(), fallback=False)
+    state["allocation"][field] = 200_000
+    if field == "quantity":
+        state["orders"]["entry-id"] = dict(symbol="TEST", role="ENTRY", side="BUY", quantity=200_000,
+                                             order_type="MARKET")
+    issues = codes(ia.audit(state, tmp_path, NOW, broker=broker, session_days=0)["issues"])
+    assert "allocation_mismatch" in issues
+    if field == "quantity":
+        assert "entry_terms" in issues
 
 
 @pytest.mark.parametrize("short", [False, True])

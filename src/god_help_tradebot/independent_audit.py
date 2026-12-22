@@ -19,6 +19,7 @@ from .schedule import EASTERN, get_trading_session
 _ERRORS = (ArithmeticError, LookupError, ValueError, TypeError, AttributeError, RuntimeError, OSError)
 _CENT = Decimal("0.01")
 _FEE = Decimal("0.005")  # per share, per leg, in the fallback review
+_MAX_ENTRY = 199_999  # Per submitted order, never a cap on cumulative priced fills.
 
 
 def _issue(code, detail, severity="critical"):
@@ -218,6 +219,8 @@ def _check_allocation(ledger, now, metrics):
         symbol, side = intent["symbol"], intent["side"]
         amount = _amount(intent["budget"])
         shares = _qty(intent["quantity"], 1)
+        if shares > _MAX_ENTRY or _qty(intent.get("chunk_limit", _MAX_ENTRY), 1) > _MAX_ENTRY:
+            raise ValueError("invalid order size or cap")
         if amount <= 0 or side not in ("BUY", "SHORT") or type(intent["fallback"]) is not bool:
             raise ValueError("invalid campaign")
         started = _stamp(intent["started_at"])
@@ -296,8 +299,8 @@ def _account(ledger, broker, now, metrics):
         if filled > total or row["role"] not in ("ENTRY", "EXIT", "PROTECTION"):
             issues.append(_issue("order_terms", "Order type or remaining quantity invalid"))
         if row["role"] == "ENTRY":
-            if row["side"] not in ("BUY", "SHORT") or row["order_type"] != "MARKET":
-                issues.append(_issue("entry_terms", "Entry is not a market buy or short"))
+            if total > _MAX_ENTRY or row["side"] not in ("BUY", "SHORT") or row["order_type"] != "MARKET":
+                issues.append(_issue("entry_terms", "Invalid market entry side, type or order quantity"))
         elif row["role"] == "EXIT":
             exits[symbol] += total - filled
             held = expected.get(symbol, 0)
@@ -468,6 +471,9 @@ def _decision(row, when, session, gaps):
         raise ValueError("invalid allocation flag")
     book_at = None
     limited = False
+    above_displayed = False
+    if shares > _MAX_ENTRY:
+        gaps.add("sizing_mismatch")
     prior = when - timedelta(seconds=120)
     last = None
     validated = False
@@ -489,27 +495,44 @@ def _decision(row, when, session, gaps):
             gaps.add("submission_book_conflict")
         size = last[2][5 if side == "BUY" else 4]
         book_at = last[2][0]
-        if shares > min(size, 199_999):
-            gaps.add("submission_depth")
         sizing = trace.get("sizing")
+        # The old contract limited every order to the opposing touch. New
+        # recordings retain the same book evidence without limiting requests.
+        depth_capped = True if sizing is None else sizing.get("depth_capped", True)
+        if type(depth_capped) is not bool:
+            raise ValueError("invalid depth policy")
+        above_displayed = shares > int(size)
+        if depth_capped and above_displayed:
+            gaps.add("submission_depth")
         if sizing is None:
             gaps.add("missing_sizing")
         else:
-            planned = min(_qty(sizing["planned"], 1), _qty(sizing["cap"], 1),
-                          _qty(sizing["affordable"], 1), 199_999)
-            limit = min(int(size), planned)
+            cap = _qty(sizing["cap"], 1)
+            bounds = _qty(sizing["planned"], 1), cap, _qty(sizing["affordable"], 1)
+            planned = min(*bounds, _MAX_ENTRY)
+            limit = min(int(size), planned) if depth_capped else planned
             limited = limit < planned
-            if "displayed" in sizing and _qty(sizing["displayed"], 1) != int(size):
+            if (not depth_capped and "displayed" not in sizing
+                    or "displayed" in sizing and _qty(sizing["displayed"], 1) != int(size)):
                 gaps.add("displayed_depth_mismatch")
-            if (sizing["headroom_ok"] is not True or sizing["full_allocation"] is not True
-                    or _qty(sizing["sent"], 1) != shares
-                    or limit - _qty(sizing["distinct_adjustment"]) != shares):
+            adjustment = _qty(sizing["distinct_adjustment"])
+            if (cap > _MAX_ENTRY or not depth_capped and max(bounds) > _MAX_ENTRY
+                    or sizing["headroom_ok"] is not True or sizing["full_allocation"] is not True
+                    or _qty(sizing["sent"], 1) != shares or limit - adjustment != shares
+                    or not depth_capped and not allocation and adjustment):
                 gaps.add("sizing_mismatch")
+            # The recorder retains just the last quantity refusal per ticker and side.
+            # It cannot reconstruct a full history of retries or earlier polls.
+            key = f"{name}:{side}"
+            if not depth_capped and key in row.get("rejected_sizes", {}):
+                rejected = _qty(row["rejected_sizes"][key], 2)
+                if rejected > _MAX_ENTRY or cap != rejected // 2:
+                    gaps.add("share_limit_retry")
     selected = [(r["symbol"], r["side"]) for r in trace.get("contenders", []) if r["status"] == "selected"]
     direction = "long" if side == "BUY" else "short"
     if selected and (name, direction) not in selected:
         gaps.add("selection_identity")
-    return name, direction, fallback, shares, book_at, limited
+    return name, direction, fallback, shares, book_at, limited, above_displayed
 
 
 def _scan(path, session, trades, deadline):
@@ -518,7 +541,7 @@ def _scan(path, session, trades, deadline):
     evidence = {"review_seed": False, "candidate_roster": False, "entry_depth": False,
                 "decision_checks": 0, "submissions": 0, "submitted_shares": 0,
                 "first_submitted_shares": None, "followup_submissions": 0, "followup_submitted_shares": 0,
-                "depth_limited_submissions": 0,
+                "depth_limited_submissions": 0, "above_displayed_submissions": 0,
                 "trade_match": "unknown", "post_entry_depth": False, "closing_depth": False,
                 "short_fill_observed": False, "rows": 0}
     trade = trades[0] if trades else None
@@ -535,6 +558,7 @@ def _scan(path, session, trades, deadline):
     seen_entries = set()
     primary = False
     matching = []
+    required_shares = required_chunks = 0
     last_submit = None
     last_depth = None
     requests = {}
@@ -590,7 +614,7 @@ def _scan(path, session, trades, deadline):
                         continue
                     entry = _decision(row, when, session, gaps)
                     if entry:
-                        symbol, direction, fallback, shares, book_at, limited = entry
+                        symbol, direction, fallback, shares, book_at, limited, above_displayed = entry
                         key = when, symbol, direction, fallback, shares
                         if key in seen_entries:
                             gaps.add("repeated_submission")
@@ -601,6 +625,7 @@ def _scan(path, session, trades, deadline):
                         evidence["submissions"] += 1
                         evidence["submitted_shares"] += shares
                         evidence["depth_limited_submissions"] += int(limited)
+                        evidence["above_displayed_submissions"] += int(above_displayed)
                         if row.get("allocation_check"):
                             evidence["followup_submissions"] += 1
                             evidence["followup_submitted_shares"] += shares
@@ -618,6 +643,13 @@ def _scan(path, session, trades, deadline):
                                 continue
                             if not row.get("allocation_check") and when <= opened:
                                 primary = True
+                            if (row.get("allocation_check") and matching
+                                    and (row["decision_trace"].get("sizing") or {}).get("depth_capped") is False):
+                                # Only an explicit continuation requires its immediate
+                                # predecessor to be fully priced. A canceled initial
+                                # attempt before a fresh pick need not have any fill.
+                                required_shares += matching[-1]
+                                required_chunks += 1
                             matching.append(shares)
                             if "short_request" in row and len(requests) < 1024:
                                 requests[row["short_request"]["token"]] = shares
@@ -638,8 +670,9 @@ def _scan(path, session, trades, deadline):
         # largest k submitted slices bound what k distinct priced orders can fill.
         filled_chunks = evidence["allocation"]["filled_chunks"]
         possible = sum(sorted(matching, reverse=True)[:filled_chunks])
-        consistent = primary and possible >= trade["entry_quantity"]
-        if filled_chunks is not None and filled_chunks > len(matching):
+        consistent = primary and required_shares <= trade["entry_quantity"] <= possible
+        minimum_chunks = required_chunks + int(trade["entry_quantity"] > required_shares)
+        if filled_chunks is not None and not minimum_chunks <= filled_chunks <= len(matching):
             consistent = False
         evidence["trade_match"] = "matched" if consistent else "unverified"
         if evidence["trade_match"] != "matched":

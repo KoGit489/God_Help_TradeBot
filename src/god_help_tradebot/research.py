@@ -36,7 +36,7 @@ RECORDED_MINIMUMS = {"training": 20, "validation": 10, "holdout": 8, "shadow": 8
 RECORDED_GATES = {"min_eligible_days": 10, "min_interval_days": 5, "min_effect_bps": 5.0, "bootstrap_resamples": 2000,
                   "max_shadow_days": 60, "max_training_days": 60, "search_every_days": 5}
 RUN_BUDGET_SECONDS = 240
-EXECUTION_RULES = "joint-selection-execution-v39"
+EXECUTION_RULES = "joint-selection-execution-v40"
 MIN_MAIN_TRADES = 5  # one complete main logger batch per evaluation period
 MIN_SIDE_PERIODS = 2  # across the three walk-forward periods, holdout and prospective shadow
 TERMINAL_STAGES = ("promoted", "rolled_back", "rejected_validation", "rejected_holdout", "rejected_significance",
@@ -176,7 +176,7 @@ def entry_policy(config: BotConfig) -> dict[str, Any]:
             if config.timed_trailing_mode else None,
             "ranking_trials": ranking_policy.POLICY if config.timed_trailing_mode else None,
             "opening_ranking": "range_room_direction_cost_v1" if config.timed_trailing_mode else None,
-            "chunk_at_opposing_depth": config.timed_trailing_mode,
+            "chunk_at_opposing_depth": False,
             "decision_trace_version": 1 if config.timed_trailing_mode else None,
             "initial_chunk_limit": OPENING_CHUNK_LIMIT if config.timed_trailing_mode else None,
             "share_limit_reductions": MAX_SHARE_REDUCTIONS if config.timed_trailing_mode else 0,

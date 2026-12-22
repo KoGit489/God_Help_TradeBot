@@ -45,7 +45,8 @@ def campaign(tmp_path, *, fallback=True, short=False):
         order = loop._submit_execution_order(SYMBOL, side, 199999, OrderType.MARKET, summary,
                                              trading_session="CORE", entry=True, fallback=fallback,
                                              campaign_value=float(BUDGET))
-    assert order.quantity == (200 if short else 1530)
+    assert order.quantity == 199_999
+    assert any(e.kind == "entry_order_accepted" and "requested=199999" in e.detail for e in summary.events)
     ledger.track_order(order, "ENTRY", fallback=fallback)
     loop._entry_order_ids.add(order.order_id)
     loop._begin_allocation(order, fallback, float(BUDGET), summary)
@@ -73,8 +74,8 @@ def test_prior_stop_blocks_second_buy_even_before_broker_confirms(tmp_path):
     trade = restored.data["active"][SYMBOL]
     assert restored.data["allocation"] is None
     assert "existing broker stop" in trade["allocation_stop_reason"]
-    assert trade["entry_quantity"] == 1530 and not trade["exit_quantity"]
-    assert D(trade["entry_notional"]) == D("2019.60")
+    assert trade["entry_quantity"] == 199_999 and not trade["exit_quantity"]
+    assert D(trade["entry_notional"]) == D("263998.68")
     assert D(trade["allocation_budget_usd"]) == BUDGET
     now[0] += timedelta(seconds=3)
     broker.process_quote(book(now[0]))
@@ -113,21 +114,21 @@ def test_late_buy_and_stop_in_same_poll_report_full_totals(tmp_path):
     loop, broker, ledger, now = campaign(tmp_path)
     broker.last_quotes[SYMBOL] = book(now[0])
     add, = poll(loop).entries
-    assert add.quantity == 1819
+    assert add.quantity == 199_998  # avoid an identical working protective leg
     # A price move *after* a safe second submission can still race the older stop.
     now[0] += timedelta(seconds=3)
     broker.process_quote(book(now[0], "1.29", "1.30"))
     result = poll(loop)
     stopped, = [e.detail for e in result.events if e.kind == "allocation_stopped"]
-    assert "priced fills=$4384.30" in stopped and "shares=3349" in stopped
-    assert "filled orders=2" in stopped and "used=0.4871%" in stopped
+    assert "priced fills=$523996.08" in stopped and "shares=399997" in stopped
+    assert "filled orders=2" in stopped and "used=58.2218%" in stopped
     assert ledger.data["allocation"] is None
     now[0] += timedelta(seconds=6)
     broker.process_quote(book(now[0], "1.29", "1.30"))
     completed = poll(loop)
     trade, = ledger.data["trades"]
-    assert trade["entry_quantity"] == trade["exit_quantity"] == 3349
-    assert trade["entry_chunks"] == 2 and trade["realized_pnl_usd"] == "-64.09"
+    assert trade["entry_quantity"] == trade["exit_quantity"] == 399_997
+    assert trade["entry_chunks"] == 2 and trade["realized_pnl_usd"] == "-7999.95"
     totals, = [e.detail for e in completed.events if e.kind == "allocation_summary"]
     assert totals == stopped.split("; campaign age=")[0]
     assert not ledger.data["paused"] and not ledger.data["orders"]
@@ -154,7 +155,7 @@ def test_open_add_is_canceled_on_touch_without_canceling_bracket(tmp_path, parti
     result = poll(loop)
     assert add.status is OrderStatus.CANCELED and not result.entries
     assert ledger.data["allocation"] is None and loop._pending_limit is None
-    assert ledger.data["active"][SYMBOL]["entry_quantity"] == 1530 + partial
+    assert ledger.data["active"][SYMBOL]["entry_quantity"] == 199_999 + partial
     assert sum(e.kind == "entry_filled" for e in result.events) == int(bool(partial))
     assert_bracketed(loop, broker, SYMBOL)
 
@@ -181,7 +182,7 @@ def test_partial_fill_and_repeated_poll_count_one_order(tmp_path):
         add.filled_quantity = qty
         ledger.record_fill(add, "ENTRY", now[0])
         active = ledger.data["active"][SYMBOL]
-        assert active["entry_chunks"] == 2 and active["entry_quantity"] == 1530 + qty
+        assert active["entry_chunks"] == 2 and active["entry_quantity"] == 199_999 + qty
 
 
 def test_recovered_submission_cannot_reopen_stopped_campaign(tmp_path):
@@ -197,12 +198,12 @@ def test_recovered_submission_cannot_reopen_stopped_campaign(tmp_path):
     order.status, order.filled_quantity, order.fill_price = OrderStatus.FILLED, 1819, D("1.30")
     restored.record_fill(order, "ENTRY", now[0])
     trade = restored.data["active"][SYMBOL]
-    assert trade["entry_quantity"] == 3349 and trade["entry_chunks"] == 2
+    assert trade["entry_quantity"] == 201_818 and trade["entry_chunks"] == 2
     assert "existing broker stop" in trade["allocation_stop_reason"]
 
 
 @pytest.mark.parametrize("field,value", [
-    ("entry_chunks", True), ("entry_chunks", 1531), ("entry_chunks", 0),
+    ("entry_chunks", True), ("entry_chunks", 200_000), ("entry_chunks", 0),
     ("allocation_budget_usd", "NaN"), ("allocation_budget_usd", "0"),
     ("allocation_stop_reason", False), ("allocation_stop_reason", ""),
 ])

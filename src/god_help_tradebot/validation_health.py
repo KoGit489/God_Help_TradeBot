@@ -275,7 +275,9 @@ def _sizes(rows):
     value = fsum(q * float(r["fill_price"]) for q, r in zip(fills, rows) if q)
     if not isfinite(value):
         raise ValueError("invalid entry notional")
-    return dict(attempts=len(rows), first_filled_shares=fills[0], later_filled_shares=sum(fills[1:]),
+    return dict(attempts=len(rows), first_requested_shares=rows[0]["quantity"],
+                rejected_order_quantities=[r["quantity"] for r in rows if r["event"] == "rejected"],
+                first_filled_shares=fills[0], later_filled_shares=sum(fills[1:]),
                 filled_shares=sum(fills), filled_notional_usd=round(value, 4),
                 terminal=all(r["event"] in _TERMINAL for r in rows))
 
@@ -287,7 +289,7 @@ def _allocation_fit(actual, campaign):
     paper = _sizes(actual)
     replay = None if campaign.get("truncated") else _sizes(predicted)
     if replay:
-        replay.update({k: campaign[k] for k in ("modeled_budget_fraction", "stop_reason", "depth_slices")
+        replay.update({k: campaign[k] for k in ("modeled_budget_fraction", "stop_reason", "requests_above_displayed")
                        if k in campaign})
     if not paper or not replay or not paper["terminal"] or not replay["terminal"]:
         reason = "unobserved_or_incomplete"
@@ -295,8 +297,14 @@ def _allocation_fit(actual, campaign):
         reason = "different_attempt_count"
     elif any(not _same_decision(a, p) for a, p in zip(actual, predicted)):
         reason = "different_decision_or_size"
+    elif any((a["event"] == "rejected") != (p["event"] == "rejected") for a, p in zip(actual, predicted)):
+        reason = "different_rejection_sequence"
     elif not any(p.get("residual") for p in predicted):
         reason = "no_followup"
+    elif campaign.get("recorded_submissions", {}).get("legacy_depth_capped"):
+        # Equal terms on deep books cannot establish how the paper policy
+        # handled a request larger than the opposing depth.
+        reason = "legacy_sizing"
     elif (not audit.get("entries") or audit["checked"] != audit["matched"] or audit["quantity_differences"]
           or audit["gaps"] or audit["missing"]
           or audit["entries"] != sum(p.get("residual", False) and p["event"] != "rejected" for p in predicted)):
@@ -311,7 +319,8 @@ def _allocation_fit(actual, campaign):
                 break
             if a["event"] != "rejected":
                 previous = a
-    return dict(paper=paper, replay=replay, comparison=reason)
+    return dict(paper=paper, replay=replay, comparison=reason,
+                recorded_submissions=campaign.get("recorded_submissions", {}))
 
 
 def execution_fit(path, predictions, days, *, allocations=None):

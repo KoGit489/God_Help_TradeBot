@@ -73,7 +73,7 @@ def affordable_buy_limit(ask: Decimal, *, buffer_percent: float, buying_power: D
 
 
 def depth_chunk(requested: int, displayed: Decimal | None) -> int:
-    """Size a single entry at the opposing touch. Leave the campaign budget unchanged."""
+    """Bound a simulated fill at the opposing touch. Never use to size a submission."""
     if displayed is None:
         return requested  # Legacy simulators without a displayed book.
     if not displayed.is_finite() or displayed < 1:

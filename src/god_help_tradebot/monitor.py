@@ -29,7 +29,7 @@ from .fallback import FallbackEngine, FallbackPick, phase
 from .confirm import confirm_candidate, confirm_candidate_bearish
 from .paper import STOP_LOSS_LEG, TAKE_PROFIT_LEG, OrderSide, OrderStatus, OrderType, PaperOrder, Position, Quote
 from .peak import BookSample, NewsSignal, PeakBar, PeakParams, PeakTracker, vwap_since
-from .risk import (MAX_ORDER_QUANTITY, MAX_SHARE_REDUCTIONS, OPENING_CHUNK_LIMIT, TradePlan,
+from .risk import (MARKET_ORDER_HEADROOM, MAX_ORDER_QUANTITY, MAX_SHARE_REDUCTIONS, OPENING_CHUNK_LIMIT, TradePlan,
                    affordable_buy_limit, buffered_limit_price, build_short_plan, build_trade_plan, exit_limit_price)
 from .schedule import (
     EASTERN,
@@ -1286,16 +1286,17 @@ class MonitorLoop:
                         if self.config.timed_trailing_mode and campaign.get("last_depth_at") and (
                                 quote.asof is None or quote.asof <= datetime.fromisoformat(campaign["last_depth_at"])):
                             raise _EntryPricingUnavailable("waiting for new depth after the preceding entry chunk")
+                    elif self.config.timed_trailing_mode and campaign_value is not None:
+                        # A refreshed balance during the first attempt or a size retry
+                        # cannot expand the budget frozen at the original decision.
+                        remaining = min(power, Decimal(str(campaign_value)))
                 affordable = allocation_quantity(power, price, remaining, order_type)
                 requested = min(requested, affordable)
                 if self.config.timed_trailing_mode:
-                    from .risk import depth_chunk
+                    # Displayed shares describe the book, not the broker's per-order
+                    # limit. Only a definite size refusal halves the requested size.
                     depth = quote.bid_volume if side is OrderSide.SHORT else quote.ask_volume
-                    sliced = depth_chunk(requested, depth)
-                    if sliced < requested:
-                        summary.events.append(LoopEvent("entry_depth_slice", symbol,
-                                                        f"requested={requested} displayed={depth} sending up to {sliced}"))
-                    requested = sliced
+                    funded = requested
                     # Leave room for a distinct protective stop for each successive full-sized fill.
                     working_sizes = {order.quantity for order in self._protection_orders(symbol)}
                     while requested > 0 and requested in working_sizes:
@@ -1304,9 +1305,9 @@ class MonitorLoop:
                         raise _EntryPricingUnavailable("no affordable distinct protective stop size")
                     if self._decision_books is not None:
                         # Diagnostic only. No cash balances or identifiers in the replay data.
-                        sizing = dict(planned=quantity, cap=cap, affordable=affordable,
-                                      sent=requested, distinct_adjustment=sliced - requested,
-                                      headroom_ok=(requested * price <= min(power * Decimal("0.98"), remaining)),
+                        sizing = dict(planned=quantity, cap=cap, affordable=affordable, depth_capped=False,
+                                      sent=requested, distinct_adjustment=funded - requested,
+                                      headroom_ok=(requested * price <= min(power * MARKET_ORDER_HEADROOM, remaining)),
                                       full_allocation=self.config.position_pct_of_account == 1)
                         if depth is not None and depth >= 1:
                             sizing["displayed"] = int(depth)
@@ -1375,6 +1376,11 @@ class MonitorLoop:
                     if isinstance(self.broker, WebullSandboxBroker):
                         self._decision_entry = placed
                 self._placement.accepted()
+                if entry and self.config.full_account_allocation and self.config.timed_trailing_mode:
+                    summary.events.append(LoopEvent(
+                        "entry_order_accepted", symbol,
+                        f"{side.value} requested={placed.quantity} cap={cap} displayed={depth} "
+                        f"distinct_adjustment={funded - requested} size_retries={reductions}; awaiting fills"))
                 return placed
             except Exception as exc:
                 if journal:
@@ -2064,19 +2070,19 @@ class MonitorLoop:
 
     @staticmethod
     def _is_quantity_rejection(exc: Exception) -> bool:
+        """Identify a per-order share ceiling, never a funding or borrow refusal."""
         code = webull_error_code(exc).upper().split(";")[0].strip()
-        if code.startswith("OPENAPI_") and code != "OPENAPI_SIM_REJECTION":
-            return code in {"OPENAPI_ORDER_RISK_RULE_SHARES", "OPENAPI_ORDER_QUANTITY_EXCEED_LIMIT"}
-        message = f"{code} {exc}".upper()
-        return any(
-            marker in message
-            for marker in (
-                "ORDER_RISK_RULE_SHARES",
-                "ORDER_QUANTITY_EXCEED_LIMIT",
-                "MAXIMUM QUANTITY",
-                "MAX ORDER QUANTITY",
-            )
-        )
+        size_codes = {"ORDER_RISK_RULE_SHARES", "ORDER_QUANTITY_EXCEED_LIMIT"}
+        if code.removeprefix("OPENAPI_") in size_codes:
+            return True
+        message = str(exc).upper().strip()
+        if message.startswith("OPENAPI_SIM_REJECTION: "):
+            return message.removeprefix("OPENAPI_SIM_REJECTION: ").removeprefix("OPENAPI_") in size_codes
+        # An explicit code takes precedence over any incidental wording.
+        if code not in {"", "HTTP_417", type(exc).__name__.upper()}:
+            return False
+        return bool(re.search(r"\b(?:MAXIMUM QUANTITY(?: VALUE)?(?: ALLOWED)? PER ORDER|"
+                              r"MAX(?:IMUM)? (?:ALLOWED )?ORDER QUANTITY EXCEEDED)\b", message))
 
     def _submit_exit_order(
         self,
@@ -3144,8 +3150,6 @@ class MonitorLoop:
         self._cohort_quotes: dict[str, Quote] = {}
         self._cohort_trends.clear()
         if self.config.account_price_priority or self.config.full_account_allocation:
-            from .risk import MARKET_ORDER_HEADROOM
-
             buying_power = self._account_value()
             if buying_power is None or not Decimal(str(buying_power)).is_finite() or buying_power <= 0:
                 summary.events.append(LoopEvent("sizing_blocked", "account", "current buying power unavailable"))
@@ -3952,7 +3956,7 @@ class MonitorLoop:
             )
             self._persist_plans()
         summary.events.append(
-            LoopEvent("entry_filled", order.symbol, f"filled {getattr(order, 'filled_quantity', 0) or order.quantity} @ {order.fill_price}; aggregate entry average {fill}")
+            LoopEvent("entry_filled", order.symbol, f"order total filled {getattr(order, 'filled_quantity', 0) or order.quantity} of {order.quantity} @ {order.fill_price}; aggregate entry average {fill}")
         )
 
     def _on_exit_filled(self, order: Any, summary: LoopSummary) -> None:
@@ -4522,7 +4526,8 @@ class MonitorLoop:
             )
             return False
         if (webull or quote.ask_volume is not None or quote.bid_volume is not None) and not all(
-                v is not None and v.is_finite() and v > 0 for v in (quote.bid_volume, quote.ask_volume)):
+                v is not None and v.is_finite() and v > 0 and (not self.config.timed_trailing_mode or v >= 1)
+                for v in (quote.bid_volume, quote.ask_volume)):
             summary.events.append(LoopEvent("quote_rejected", symbol, "positive two-sided depth unavailable; no entry submitted"))
             return False
         self._entry_quote = quote

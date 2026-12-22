@@ -141,10 +141,15 @@ installed bot.
   or a rejected protective order does not grant extra entry time. No blind retry after a
   timeout or uncertain write. Both tiers step below matching bracket-leg sizes to avoid duplicate orders.
   Split exits reconcile before the next order.
-  Each entry order is also capped at the displayed shares at the ask for buys or the bid
-  for shorts. The next order waits for a newer book, confirmed fills and protection.
-  The 100% buying-power budget stays fixed across chunks. The funding buffer, whole shares,
-  depth and deadlines can leave cash unused. Watch for `entry_depth_slice`.
+  Main and fallback size long and short orders from buying power, independently
+  of the shares displayed at the best price. Each order needs a fresh two-sided
+  quote. A large market request can fill partly or at multiple prices. Replay
+  fills use only available book sizes and cannot assume a full fill.
+  The next order waits for completed fills, matching positions, protective
+  orders and an updated quote. The bot stops adding at an exit price or the
+  entry deadline. The 100% budget stays fixed. A 2% market-order buffer on
+  available buying power, whole shares or broker constraints can leave cash unused.
+  Compare `entry_order_accepted` with `entry_filled` and the final `allocation_summary`.
   A fresh bid for a long or ask for a short reaching any existing broker stop or
   target ends further entries for that position. An observed trade can also trigger
   this check. A depth midpoint alone cannot. The bot checks again just before each
@@ -215,7 +220,7 @@ installed bot.
   entries until it is flat.
 - **Startup checks.** Verify `[daily_reviews_ready] strategy=dual-session-v4`,
   `[fallback_policy] enabled=True inverse=False starts=15m` and
-  `[bracket_exit_ready] dual-bracket-30-10-4-2-v4`. Check `[shadow_ready]`,
+  `[bracket_exit_ready] dual-bracket-30-10-4-2-v5`. Check `[shadow_ready]`,
   `[joint_research_ready]`, the paper account checks and the current invocation.
 - **Four review logs.** `win_rate.log` grades all trades. `top_mover.log` and
   `top3_mover.log` grade main picks against the final eligible Webull lists.
@@ -423,9 +428,10 @@ unmeasured. Bars alone cannot authorize a promotion.
 Startup must include `[joint_research_ready] rules=joint-signal-blends-v2`
 and `[ranking_research_ready]` with both active ranking letters.
 `research/report.json` explains the current blocker; `strategy-lab.json` includes
-logger metrics and joint-search progress. Research rules `joint-selection-execution-v39`
+logger metrics and joint-search progress. Research rules `joint-selection-execution-v40`
 and logger rules `four-loggers-net-fallback-v5` invalidate prior replay results.
-The replay tracks fallback attribution and every attempted addition, including partial fills.
+The replay distinguishes legacy depth-capped requests from current funded requests,
+records size refusals and counts only modeled fills in simulated positions.
 During opening and closing priority windows, optional candidate recording
 uses fresh, unambiguous sandbox stream quotes only. Missing observations
 remain gaps. A confirmed closing order rejection can be retried after the
@@ -2022,7 +2028,7 @@ journalctl --no-pager "_SYSTEMD_INVOCATION_ID=$invocation" |
 
 Review the fresh startup lines for `account_ready`, `regular_session_mode` (it must say
 `CORE MARKET entries from 09:30 ET; cutoff 09:33, extended to 09:35 only after an entry share-limit rejection`
-and `MAIN holds a broker CORE GTC +30% take-profit and 10% stop-loss on every filled chunk`), `entry_chunk_policy` (`initial_cap=199999; definite share-limit reductions=6;`),
+and `MAIN holds a broker CORE GTC +30% take-profit and 10% stop-loss on every filled chunk`), `entry_chunk_policy` (`initial_cap=199999; definite share-limit reductions=6; displayed_share_cap=disabled (both tiers);`),
 `account_buying_power`, `fallback_policy` (`market_only=True`),
 `review_logs`, `top_mover_ready`, `bracket_exit_ready`, `reach_gate_policy` and any errors. The updater checks
 these markers itself before reporting success. Do not print the service environment:

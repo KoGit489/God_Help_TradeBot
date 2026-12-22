@@ -79,10 +79,12 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
             "only observed decision polls are replayed; no end-of-day winner list or inferred depth; "
             "the best eligible affordable read is decided by the production monitor using simulated buying power",
             "the baseline must reproduce each paper selection using its separate ranking, validation and submission "
-            "books. Quantity differences from normalized capital are reported separately",
+            "books. Quantity differences can reflect normalized capital or the earlier depth-capped policy",
             "allocation calibration pairs follow-ups separately from first orders. Priced shares reflect observed "
             "fills, not requested size or a claim that the entire starting budget was invested",
-            "a placement stress refuses two consecutive bracket requests. Depth limits apply to each entry chunk",
+            "a placement stress refuses two consecutive bracket requests. Entry requests can exceed displayed "
+            "shares. Only confirmed size refusals trigger halving, with another submission check for each retry. "
+            "Simulated fills consume fresh available depth, and a pending remainder can remain unfilled",
             "five distinct fallback sessions in each direction across two or more periods are required for promotion",
             "missing held-price paths and positions still open at the data boundary are unresolved",
             "joint selection/execution promotions require all four logger targets, training, three folds, holdout, "
@@ -140,6 +142,7 @@ def run_execution_lab(root: Path, data: Path, config: BotConfig, moment: datetim
                                  f"realized +30% gross={base.get('realized_targets', 0)}/{base.get('main_trades', 0)}; "
                                  f"stops={base.get('stop_exits', 0)}; net_pnl={base['net_pnl']:.2f}; "
                                  f"share-limit retries={base.get('share_limit_retries', 0)}; "
+                                 f"entry requests above displayed depth={base.get('entry_requests_above_displayed', 0)}; "
                                  f"same-session exits={base['on_time_exit_rate']:.0%}; "
                                  f"unresolved={','.join(blockers) or 'none'}; no parameters published")
             for side, group in base.get("main_by_side", {}).items():

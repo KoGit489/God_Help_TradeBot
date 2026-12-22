@@ -7,6 +7,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from .execution_evidence import ENTRY_CHAIN_SECONDS, fresh, observed_quote, source_time
+from .risk import MAX_ORDER_QUANTITY
 
 
 class DecisionTrace:
@@ -14,6 +15,7 @@ class DecisionTrace:
                  allocation_context=None):
         self.gaps = 0
         self.entry = None
+        self.depth_capped = None
         self.books = defaultdict(deque)
         self.spread = spread
         self.alternates = {}
@@ -58,22 +60,34 @@ class DecisionTrace:
         if chosen is not None:
             if (not last or not last[2] or last[:2] != ("submit", chosen["symbol"])
                     or type(chosen["fallback"]) is not bool or chosen["side"] not in ("BUY", "SHORT")
-                    or type(chosen["quantity"]) is not int or chosen["quantity"] < 1
+                    or type(chosen["quantity"]) is not int or not 1 <= chosen["quantity"] <= MAX_ORDER_QUANTITY
                     or not self.books["allocation" if allocation else "validate", chosen["symbol"]]):
                 raise ValueError("entry does not match its checks")
             if final_books is not None:
                 books = [observed_quote(q, when) for q in final_books if q.get("symbol") == chosen["symbol"]]
                 if books != [last[2]]:
                     raise ValueError("paper submission book differs from final observed depth")
-            # Older recordings omit this field. A recorded depth assertion must
-            # correspond to the executable side at submission, not a ranking book.
+            # Older decisions capped orders at the opposing touch. A new order
+            # may exceed that depth, but cannot exceed the recorded funding limit.
             sizing = raw.get("sizing", {})
-            if "displayed" in sizing:
+            capped = sizing.get("depth_capped", True)
+            if type(capped) is not bool:
+                raise ValueError("invalid depth policy")
+            if not capped:
+                limits = (sizing["planned"], sizing["affordable"], sizing["cap"])
+                adjustment = sizing["distinct_adjustment"]
+                if (any(type(q) is not int or not 1 <= q <= MAX_ORDER_QUANTITY for q in limits)
+                        or type(adjustment) is not int or adjustment < 0 or (adjustment and not allocation)
+                        or min(limits) - adjustment != chosen["quantity"]
+                        or sizing["headroom_ok"] is not True or sizing["full_allocation"] is not True):
+                    raise ValueError("inconsistent uncapped order size")
+            if "displayed" in sizing or not capped:
                 displayed = sizing["displayed"]
                 depth = last[2].ask_volume if chosen["side"] == "BUY" else last[2].bid_volume
-                if (type(displayed) is not int or displayed != int(depth) or displayed < chosen["quantity"]
+                if (type(displayed) is not int or displayed != int(depth) or (capped and displayed < chosen["quantity"])
                         or type(sizing.get("sent")) is not int or sizing["sent"] != chosen["quantity"]):
                     raise ValueError("sizing differs from submitted order or observed depth")
+            self.depth_capped = capped
             self.entry = chosen
 
     def take(self, stage: str, symbol: str, when: datetime):

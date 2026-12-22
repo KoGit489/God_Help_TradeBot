@@ -7,7 +7,7 @@ from decimal import Decimal
 from .paper import Quote
 from .schedule import EASTERN, get_trading_session
 
-BRACKET_RULES = "dual-bracket-30-10-4-2-v4"
+BRACKET_RULES = "dual-bracket-30-10-4-2-v5"
 FALLBACK_STOP = Decimal("0.02")
 FALLBACK_TARGET = Decimal("0.04")
 MAX_QUOTE_AGE_SECONDS = 30

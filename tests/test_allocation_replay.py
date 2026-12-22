@@ -1,4 +1,5 @@
 """Multi-order execution evidence must never be inferred from one successful entry."""
+from copy import deepcopy
 from datetime import date
 import json
 
@@ -59,14 +60,96 @@ def test_deep_budget_shallow_book_and_no_additions_at_rounded_stop(tmp_path, bou
                                    starting_cash=500_000, recorded=True)
     assert not result["open_exposure"] and not result["errors"] and result["trades"] == 1
     day = result["allocation_by_day"][DAY]
-    expected = [1530, 1819] if boundary == "clear" else [1530]
+    # These old decisions were capped at 1,530 and 1,819. Today's entry policy
+    # submits the funded sizes and uses the later 100,000-share books to fill.
+    expected = [48133, 963] if boundary == "clear" else [48133]
     assert [a["filled_quantity"] for a in day["attempts"]] == expected
-    assert all(a["planned_quantity"] > a["displayed"] == a["quantity"] for a in day["attempts"])
-    assert day["depth_slices"] == len(expected)
+    assert [a["quantity"] for a in day["attempts"]] == expected
+    assert day["attempts"][0]["displayed"] == 1530
+    assert day["requests_above_displayed"] == 1
+    assert day["recorded_submissions"] == {"legacy_depth_capped": 1 if boundary == "held" else 2}
+    assert result["decision_audit"]["quantity_differences"] == 1
     assert day["modeled_budget_fraction"] == pytest.approx(sum(expected)*10.18 / 500_000)
     if boundary != "clear":
         assert "existing broker stop" in day["stop_reason"]
         assert day["audit"]["matched"] == 0
+
+
+def uncapped_recording(tmp_path):
+    steps = recording(tmp_path / "data")[:4]
+    trace = steps[2]["decision_trace"]
+    trace["entry"]["quantity"] = 199999
+    trace["sizing"] = dict(planned=199999, cap=199999, affordable=199999, sent=199999,
+                           depth_capped=False, displayed=1530, distinct_adjustment=0,
+                           headroom_ok=True, full_allocation=True)
+    trace["stages"][-1]["book"]["ask_volume"] = steps[2]["quotes"][0]["ask_volume"] = "1530"
+    steps[3]["quotes"][0]["ask_volume"] = "1530"
+    return steps
+
+
+@pytest.mark.parametrize("case", ["ordinary", "size", "unobserved_retry", "other", "partial_then_stop"])
+def test_large_request_retries_only_on_size_refusal_and_fills_on_fresh_books(tmp_path, case):
+    steps = uncapped_recording(tmp_path)
+    trace = steps[2]["decision_trace"]
+    if case == "size":
+        # Each attempt must use its own observed book, even when retrying immediately.
+        trace["stages"].insert(-1, deepcopy(trace["stages"][-1]))
+        initial = trace["stages"][-2]
+        initial["time"] = initial["book"]["asof"] = moment(3).isoformat()
+        initial["book"]["ask_volume"] = "1000"
+        trace["sizing"].update(cap=99999, sent=99999)
+        trace["entry"]["quantity"] = 99999
+        steps[2]["rejected_sizes"] = {"AA:BUY": 199999}
+    later = deepcopy(steps[3])
+    later["time"] = moment(6).isoformat()
+    if case == "partial_then_stop":
+        later["quotes"][0].update(asof=moment(6).isoformat(), ask_volume="1819", bid=9.98)
+    steps.append(later)  # A cached book must never refill the pending order.
+    stress = ExecutionStress(slippage_bps=0, fee_per_share=0, reject_every=int(case == "other"),
+                             share_limit=99999 if case == "unobserved_retry" else 199999)
+    result = run_research_backtest(steps, config("fallback", 0), tmp_path / "replay", stress,
+                                   starting_cash=3_000_000, recorded=True)
+    day = result["allocation_by_day"][DAY]
+    assert not result["errors"] and day["recorded_submissions"] == {"uncapped": 1}
+    attempts = day["attempts"]
+    assert [r["quantity"] for r in attempts] == ([199999, 99999] if case == "size" else [199999])
+    assert result["entry_requests_above_displayed"] == len(attempts)
+    assert result["share_limit_retries"] == int(case in ("size", "unobserved_retry"))
+    if case in ("ordinary", "size"):
+        raw = load_timeline(next((tmp_path / "data").glob("*.jsonl")))[:7]
+        raw[5].update(decision_trace=trace, quotes=steps[2]["quotes"],
+                      rejected_sizes=steps[2].get("rejected_sizes", {}))
+        raw[6]["quotes"] = steps[3]["quotes"]
+        standalone = run_backtest(raw, config("fallback", 0), starting_cash=3_000_000)
+        assert standalone.open_exposure and standalone.allocation_by_day[DAY] == day
+    if case == "size":
+        assert attempts[0]["size_rejection"] == "recorded" and attempts[0]["displayed"] == 1000
+        assert attempts[0]["event"] == "rejected" and not attempts[0]["filled_quantity"]
+    if case == "unobserved_retry":
+        assert attempts[0]["size_rejection"] == "stress" and result["decision_audit"]["gaps"]
+    if case in ("other", "unobserved_retry"):
+        assert attempts[0]["event"] == "rejected" and not result["fill_events"]
+        return
+    assert attempts[-1]["displayed"] == 1530
+    assert result["open_exposure"] and not result["decision_audit"]["gaps"]
+    assert result["entry_limits"]["fallback"] == {"submitted": 1, "any_fill": 1, "fully_filled": 0}
+    if case == "partial_then_stop":
+        assert attempts[-1]["event"] == "canceled" and attempts[-1]["filled_quantity"] == 3349
+        assert "existing broker stop" in day["stop_reason"]
+    else:
+        assert attempts[-1]["event"] == "partial" and attempts[-1]["filled_quantity"] == 1530
+
+
+@pytest.mark.parametrize("field,value", [
+    ("depth_capped", True), ("depth_capped", 0), ("sent", 1530), ("affordable", 49999),
+    ("cap", 99999), ("planned", 200000), ("displayed", 1819), ("displayed", False),
+    ("distinct_adjustment", 1), ("headroom_ok", False), ("full_allocation", False),
+])
+def test_corrupted_uncapped_size_cannot_validate_a_decision(tmp_path, field, value):
+    trace = uncapped_recording(tmp_path)[2]["decision_trace"]
+    assert not DecisionTrace(trace, moment(4)).gaps
+    trace["sizing"][field] = value
+    assert DecisionTrace(trace, moment(4)).gaps
 
 
 @pytest.mark.parametrize("side", ["BUY", "SHORT"])
@@ -126,9 +209,39 @@ def test_cumulative_priced_shares_include_followups_once_and_exclude_exit_legs(t
     fit = calibrate(tmp_path, rows, campaign)
     assert fit["matched"] == fit["allocations"]["paired"] == 1
     pair = fit["allocations"]["by_day"][DAY]
-    assert pair["paper"] == pair["replay"] == dict(attempts=2, first_filled_shares=1530,
+    assert pair["paper"] == pair["replay"] == dict(attempts=2, first_requested_shares=1530,
+                                                   rejected_order_quantities=[], first_filled_shares=1530,
                                                    later_filled_shares=1819, filled_shares=3349,
                                                    filled_notional_usd=4384.30, terminal=True)
+
+
+def test_matching_old_orders_do_not_validate_new_oversized_followups(tmp_path):
+    rows, campaign = journal()
+    campaign["recorded_submissions"] = {"legacy_depth_capped": 2}
+    fit = calibrate(tmp_path, rows, campaign)
+    assert fit["matched"] == 1 and not fit["allocations"]["paired"]
+    assert fit["allocations"]["by_day"][DAY]["comparison"] == "legacy_sizing"
+
+
+def test_rejection_then_halving_preserves_requested_and_actual_shares(tmp_path):
+    rows, campaign = journal()
+    campaign["recorded_submissions"] = {"uncapped": 2}
+    request = dict(rows[0], quantity=199999, client_order_id="private-rejection")
+    for r in rows[:4]:
+        r["quantity"] = 99999
+    rows[3]["filled_quantity"] = 99999
+    rows[:0] = [request, dict(request, event="rejected")]
+    campaign["attempts"][0].update(quantity=99999, filled_quantity=99999)
+    first = dict(request, event="rejected", residual=False)
+    campaign["attempts"].insert(0, first)
+    pair = calibrate(tmp_path, rows, campaign)["allocations"]["by_day"][DAY]
+    assert pair["comparison"] == "paired"
+    assert pair["paper"]["first_requested_shares"] == 199999
+    assert pair["paper"]["rejected_order_quantities"] == [199999]
+    assert pair["paper"]["first_filled_shares"] == 0 and pair["paper"]["filled_shares"] == 101818
+    first.update(event="canceled")
+    pair = calibrate(tmp_path, rows, campaign)["allocations"]["by_day"][DAY]
+    assert pair["comparison"] == "different_rejection_sequence"
 
 
 @pytest.mark.parametrize("damage", ["absent", "missing_intent", "missing_receipt", "uncertain", "accepted_only", "backwards",

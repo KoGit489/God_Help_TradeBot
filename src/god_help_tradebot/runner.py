@@ -380,6 +380,7 @@ def run_bot(
                         "the fallback is not gated", REACH_RULES, REACH_MIN_PRIOR_RANGE, REACH_MIN_PREMARKET_RANGE)
             from .risk import MAX_SHARE_REDUCTIONS, OPENING_CHUNK_LIMIT
             logger.info("[entry_chunk_policy] initial_cap=%s; definite share-limit reductions=%s; "
+                        "displayed_share_cap=disabled (both tiers); "
                         "fresh funding, book and deadline on each attempt", OPENING_CHUNK_LIMIT, MAX_SHARE_REDUCTIONS)
             logger.info("[entry_universe] $%g-$%g inclusive; spread cap=%s; "
                         "rank affordable picks; main favors volume-backed upside continuation",

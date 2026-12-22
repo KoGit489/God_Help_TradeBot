@@ -1,5 +1,6 @@
 """Dated instrument evidence, independent paper fills and fallback capital replays."""
 import json
+from decimal import Decimal
 from threading import Event
 from types import SimpleNamespace
 
@@ -7,7 +8,7 @@ import pytest
 import recorded_days as rd
 from test_fallback_study import CLOSE, DAY, SESSION, START, at, frame, leader, run
 
-from god_help_tradebot import borrow_evidence as be, fallback_study as study, shadow_capture
+from god_help_tradebot import borrow_evidence as be, fallback_capital, fallback_study as study, shadow_capture
 from god_help_tradebot.paper import WEBULL_DEPTH_BASIS
 
 
@@ -100,6 +101,124 @@ def test_budget_uses_depth_once_and_reports_idle_capital(tmp_path):
     assert baseline["capital_by_time_et"]["09:45-10:00"] == baseline["capital"]
 
 
+@pytest.mark.parametrize("side,end", [("long", 1.29), ("short", 1.35)])
+def test_full_size_request_uses_fresh_depth_for_partial_fills_only(tmp_path, monkeypatch, side, end):
+    monkeypatch.setattr(fallback_capital, "BUDGET", Decimal("900000"))
+    borrow = dict(ABC=dict(shortable=True, source="known_locate", asof=START.isoformat()))
+
+    def quote(t, size):
+        book = rd.quote_row("ABC", 1.32, at(t), size=10)
+        book["bid_volume" if side == "short" else "ask_volume"] = str(size)
+        return book
+
+    _, saved = run(tmp_path, [
+        frame(0, [leader(side=side)], quotes=[quote(0, 1530)], borrow=borrow),
+        frame(1, quotes=[quote(1, 1530)]),  # Same amount on a new book is real capacity.
+        frame(2, quotes=[quote(1, 100000)]),  # Reused source time cannot replenish depth.
+        frame(3, quotes=[quote(3, 1819)]),
+        frame(4, books=[("ABC", end)]),
+    ])
+    path = saved["reversal", "bracket", side]["capital"]
+    assert path["first_requested_shares"] == path["requested_shares"] == 199999
+    assert path["entry_chunks"] == 1 and path["entry_books"] == 3
+    assert path["entry_shares"] == path["exit_shares"] == 1530 + 1530 + 1819
+    assert path["unfilled_shares"] == 199999 - path["entry_shares"]
+    assert path["exit"] == "stop" and path["status"] == "closed"
+
+
+@pytest.mark.parametrize("side,end", [("long", 9.75), ("short", 10.25)])
+def test_funded_order_finishes_before_another_request_can_use_a_new_book(tmp_path, side, end):
+    borrow = dict(ABC=dict(shortable=True, source="known_locate", asof=START.isoformat()))
+    rows = [frame(0, [leader(side=side)], borrow=borrow, quotes=[rd.quote_row("ABC", 10, START, size=3)]),
+            frame(1, books=[("ABC", 10)])]
+    close = frame(3, books=[("ABC", end)])
+    _, saved = run(tmp_path / "filled", rows + [close])
+    path = saved["reversal", "bracket", side]["capital"]
+    # $100,000 reference budget with 2% market headroom. Entry slippage is
+    # charged to executed shares and cannot change an already submitted order.
+    assert path["first_requested_shares"] == path["requested_shares"] == path["entry_shares"] == 9800
+    assert path["entry_chunks"] == 1 and path["entry_books"] == 2
+    _, saved = run(tmp_path / "add", rows + [frame(2, books=[("ABC", 10)]), close])
+    path = saved["reversal", "bracket", side]["capital"]
+    assert path["entry_chunks"] == 2 and path["entry_books"] == 3
+    assert path["requested_shares"] == path["entry_shares"] == path["exit_shares"] > 9800
+    assert path["unfilled_shares"] == 0 and 0.99 < path["allocated_fraction"] <= 1
+
+
+@pytest.mark.parametrize("side,start,next_price,stop,anchor", [
+    ("long", 10, 9.99, 9.70, 10), ("short", 10, 10.01, 10.30, 10),
+    ("long", 20, 20.01, 19, None), ("short", 20, 20.01, 20.60, None),
+])
+def test_anchor_and_price_band_gate_new_submissions_only(tmp_path, side, start, next_price, stop, anchor):
+    borrow = dict(ABC=dict(shortable=True, source="known_locate", asof=START.isoformat()))
+    _, saved = run(tmp_path, [
+        frame(0, [dict(leader(side=side), anchor=anchor)], borrow=borrow,
+              quotes=[rd.quote_row("ABC", start, START, size=1)]),
+        frame(1, books=[("ABC", next_price)]),  # Fills the pending order.
+        frame(2, books=[("ABC", next_price)]),  # Cannot submit another.
+        frame(3, books=[("ABC", stop)]),
+    ])
+    path = saved["reversal", "bracket", side]["capital"]
+    assert path["entry_chunks"] == 1 and path["entry_books"] == 2
+    assert path["entry_shares"] == path["exit_shares"] == path["requested_shares"] == 98000 // start
+    assert path["exit"] == "stop" and path["net_usd"] < -2000
+
+
+@pytest.mark.parametrize("denied", [True, False])
+@pytest.mark.parametrize("pending", [True, False])
+def test_locate_loss_during_partial_fill_is_unscorable(tmp_path, denied, pending):
+    locate = dict(shortable=True, source="known_locate", asof=START.isoformat())
+    if not denied:
+        locate["expires_at"] = at(1).isoformat()
+    update = dict(ABC=dict(locate, shortable=False, asof=at(1).isoformat())) if denied else {}
+    report, saved = run(tmp_path, [
+        frame(0, [leader(side="short")], borrow=dict(ABC=locate),
+              quotes=[rd.quote_row("ABC", 10, START, size=1 if pending else 100000)]),
+        frame(1, books=[("ABC", 10)], borrow=update),
+        frame(2, books=[("ABC", 10.30)]),
+    ])
+    path = saved["reversal", "bracket", "short"]["capital"]
+    assert path["path_gap"] is pending and path["allocation_halt"] == "borrow"
+    assert path["entry_shares"] == (1 if pending else 9800)
+    assert report["reversal"]["bracket"]["short"]["capital"]["covered_sessions"] == int(not pending)
+
+
+def test_pending_order_crossing_budget_cannot_supply_covered_statistics(tmp_path):
+    report, saved = run(tmp_path, [
+        frame(0, [leader()], quotes=[rd.quote_row("ABC", 10, START, size=1)]),
+        frame(1, books=[("ABC", 10.30)]),  # Filling the rest would exceed available cash.
+        frame(2, books=[("ABC", 10.50)]),
+    ])
+    path = saved["reversal", "bracket", "long"]["capital"]
+    assert path["requested_shares"] == 9800 and path["entry_shares"] == 1
+    assert path["path_gap"] and path["allocation_halt"] == "funding"
+    assert report["reversal"]["bracket"]["long"]["capital"]["covered_sessions"] == 0
+
+
+def test_repeated_partial_fills_reserve_split_protection_sizes(tmp_path):
+    _, saved = run(tmp_path, [
+        frame(t, [leader()] if not t else [], quotes=[rd.quote_row("ABC", 10, at(t), size=n)])
+        for t, n in enumerate((194, 194, 9412, 2000))
+    ])
+    path = saved["reversal", "bracket", "long"]["capital"]
+    # The second 194-share fill is protected by 193 + 1. The affordable
+    # follow-up of 194 must step below both 194 and 193.
+    assert path["entry_chunks"] == 2 and path["entry_books"] == 4
+    assert path["requested_shares"] == path["entry_shares"] == 9800 + 192
+
+
+def test_full_follow_up_orders_respect_working_protection_sizes(tmp_path, monkeypatch):
+    monkeypatch.setattr(fallback_capital, "BUDGET", Decimal("900000"))
+    _, saved = run(tmp_path, [
+        frame(t, [leader()] if not t else [], quotes=[rd.quote_row("ABC", 1.32, at(t), size=250000)])
+        for t in range(3)
+    ])
+    path = saved["reversal", "bracket", "long"]["capital"]
+    assert path["entry_chunks"] == path["entry_books"] == 3
+    assert path["requested_shares"] == path["entry_shares"] == 199999 + 199998 + 199997
+    assert path["status"] == "unresolved" and path["exit_shares"] == 0
+
+
 @pytest.mark.parametrize("side,entry,bid,ask,last,boundary,exit_price", [
     # The executable side touches the rounded stop while the last print is inside.
     ("long", 1.32, 1.30, 1.32, 1.31, "stop", 1.29),
@@ -123,6 +242,7 @@ def test_budget_latches_exit_boundary_without_assuming_fill(
     row = saved["reversal", "bracket", side]
     capital = row["capital"]
     assert capital["entry_chunks"] == 1 and capital["entry_shares"] == capital["exit_shares"] == 1530
+    assert capital["unfilled_shares"] == capital["first_requested_shares"] - 1530 > 0
     assert capital["allocation_halt"] == boundary
     assert row["exit"] == capital["exit"] == "stop" and row["exit_time"] == at(3).isoformat()
     assert capital["net_usd"] == pytest.approx(1530 * row["net_per_share"])
@@ -140,7 +260,7 @@ def test_budget_accepts_only_observed_trade_prints_for_target_halt(tmp_path, sid
             frame(3, books=[("ABC", stop)]),
         ])
         capital = saved["reversal", "bracket", side]["capital"]
-        assert capital["entry_chunks"] == expected and capital["exit"] == "stop"
+        assert capital["entry_chunks"] == 1 and capital["entry_books"] == expected and capital["exit"] == "stop"
 
 
 def test_budget_ignores_midpoint_and_respects_earliest_stop_across_slices(tmp_path):
@@ -154,7 +274,8 @@ def test_budget_ignores_midpoint_and_respects_earliest_stop_across_slices(tmp_pa
         frame(3, books=[("ABC", 9.75)]),
     ])
     capital = saved["reversal", "bracket", "long"]["capital"]
-    assert (capital["entry_chunks"], capital["entry_shares"], capital["exit_shares"]) == (2, 7, 7)
+    assert capital["entry_chunks"] == 1
+    assert (capital["entry_books"], capital["entry_shares"], capital["exit_shares"]) == (2, 7, 7)
     assert capital["allocation_halt"] == capital["exit"] == "stop"
 
 
@@ -171,6 +292,7 @@ def test_budget_guard_applies_to_each_delay_and_preserves_unbracketed_control(tm
     for delay, shares in (("5", 15), ("15", 11), ("30", 6)):
         path = base["entry_delays"][delay]["capital"]
         assert path["allocation_halt"] == "stop" and path["entry_shares"] == path["exit_shares"] == shares
+        assert path["entry_chunks"] == 1 and path["first_requested_shares"] == 9800
     control = saved["paradox", "close_only", "long"]["capital"]
     assert control["allocation_halt"] is None and control["entry_shares"] > 18
 
